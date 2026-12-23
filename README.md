@@ -30,9 +30,9 @@ In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS
 |---|---|---|
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors. Links `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
-| `directory/` | `fdb.directory` | The directory layer, in progress: the high contention allocator that picks directory prefixes. |
+| `directory/` | `fdb.directory` | The directory layer, in progress: `DirectoryLayer` with `create_or_open`, `create`, `open`, `exists` and `list`, `DirectorySubspace`, and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, table (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `table` | Small programs that show the client. |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `table` | Small programs that show the client. |
 
 ## A first program
 
@@ -78,6 +78,7 @@ blood test
 blood run hello.main
 blood run counter.main
 blood run scan.main
+blood run directories.main
 blood run blob.main
 blood run table.main
 ```

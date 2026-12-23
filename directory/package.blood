@@ -1,7 +1,8 @@
 /// `fdb.directory`: the FoundationDB directory layer (`namespace fdb.directory`).
 ///
 /// Stores its metadata with the same layout as the other bindings, so a directory made by one of
-/// them opens here. For now it holds the high contention allocator that picks directory prefixes.
+/// them opens here. For now it creates, opens and lists directories; moving and removing them, and
+/// partitions, come next.
 Package {
     name: "fdb.directory"
     version: "0.1.0"
@@ -10,4 +11,7 @@ Package {
         Dep { name: "fdb", allow_ffi: true }
         Dep { name: "fdb.tuple" }
     ]
+    // No C code of its own. Without this, once another workspace member depends on this package,
+    // its tests may no longer provide `fdb.Sys` (blood 0.0.20).
+    ffi: Ffi {}
 }

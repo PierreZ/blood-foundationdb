@@ -1,0 +1,279 @@
+/// The directory layer, a port of `DirectoryLayer` in the Python bindings
+/// (`fdb/directory_impl.py`). It maps paths of names to short key prefixes, so that an
+/// application can give each kind of data its own subspace without long keys.
+///
+/// Layout under the node subspace, byte for byte the one of the other bindings, so a directory
+/// that one of them made opens here:
+///
+/// - the root node is `node_subspace[node_subspace.prefix]`;
+/// - `node[0][name]`: the prefix of the child directory `name` of `node`;
+/// - `node[b"layer"]`: the layer of the directory, empty when it has none;
+/// - `root[b"version"]`: the version of the layout, three little-endian `u32` (1, 0, 0);
+/// - `root[b"hca"]`: the high contention allocator that picks new prefixes.
+///
+/// The node of a directory is `node_subspace[prefix]`, and its contents live under `prefix`
+/// itself, inside the content subspace.
+namespace fdb.directory
+
+/// A directory layer: where directories keep their metadata, and where their prefixes go.
+pub struct DirectoryLayer {
+    priv node_subspace: fdb.tuple.Subspace
+    priv content_subspace: fdb.tuple.Subspace
+    priv allow_manual_prefixes: bool
+    priv root_node: fdb.tuple.Subspace
+    priv allocator: HighContentionAllocator
+}
+
+/// A directory layer that stores its nodes in `node_subspace` and gives out prefixes inside
+/// `content_subspace`. `allow_manual_prefixes` will let `create` take a prefix chosen by the
+/// caller.
+pub fn DirectoryLayer.new(node_subspace: fdb.tuple.Subspace, content_subspace: fdb.tuple.Subspace, allow_manual_prefixes: bool) -> DirectoryLayer {
+    let root_node = node_subspace.sub([.Bytes(node_subspace.prefix.clone())])
+    let allocator = HighContentionAllocator.new(root_node.sub([fdb.tuple.Element.bytes(b"hca")]))
+    DirectoryLayer { node_subspace: node_subspace.clone(), content_subspace: content_subspace.clone(), allow_manual_prefixes, root_node, allocator }
+}
+
+/// The directory layer every binding uses by default: nodes under the prefix `0xFE`, contents
+/// anywhere else.
+pub fn DirectoryLayer.default() -> DirectoryLayer {
+    DirectoryLayer.new(fdb.tuple.Subspace.from_bytes([0xfeu8]), fdb.tuple.Subspace.from_bytes([]), false)
+}
+
+/// The version of the layout this code reads and writes.
+priv const VERSION_MAJOR: u32 = 1
+priv const VERSION_MINOR: u32 = 0
+priv const VERSION_PATCH: u32 = 0
+
+/// The index of the subdirectories under a node.
+priv const SUBDIRS: i64 = 0
+
+/// The layer of a directory partition.
+priv const PARTITION: [u8; 9] = [0x70, 0x61, 0x72, 0x74, 0x69, 0x74, 0x69, 0x6f, 0x6e]
+
+/// The directory at `path`, created with its missing parents if it does not exist. A non-empty
+/// `layer` must match the layer of an existing directory, and is recorded on a new one.
+pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    try { create_or_open_in(dl, tr, path, layer, true, true)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// The directory at `path`, which must exist. A non-empty `layer` must match its layer.
+pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    try { create_or_open_in(dl, tr, path, layer, false, true)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// A new directory at `path`, with its missing parents. Fails with `AlreadyExists` if there is
+/// one. A non-empty `layer` is recorded on it.
+pub fn DirectoryLayer.create(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    try { create_or_open_in(dl, tr, path, layer, true, false)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// Whether a directory exists at `path`. The empty path is the root, which always exists.
+pub fn DirectoryLayer.exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    try { exists_in(dl, tr, path)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// The names of the subdirectories of the directory at `path`, in key order. The empty path
+/// lists the root.
+pub fn DirectoryLayer.list(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    try { list_in(dl, tr, path)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// `create_or_open` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.create_or_open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    run(db) { mut tr => try { dl.create_or_open(tr, path, layer)? } }?
+}
+
+/// `open` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    run(db) { mut tr => try { dl.open(tr, path, layer)? } }?
+}
+
+/// `create` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.create_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    run(db) { mut tr => try { dl.create(tr, path, layer)? } }?
+}
+
+/// `exists` in its own transaction, retried by `run`.
+pub fn DirectoryLayer.exists_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { dl.exists(tr, path)? } }?
+}
+
+/// `list` in its own transaction, retried by `run`.
+pub fn DirectoryLayer.list_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { dl.list(tr, path)? } }?
+}
+
+/// Where a path lookup stopped.
+priv struct Node {
+    /// The prefix of the directory, `.None` if it does not exist. The root has the prefix of
+    /// the node subspace.
+    prefix: Option<Vec<u8>>
+    /// Its layer (empty when it has none or does not exist).
+    layer: Vec<u8>
+    /// How many names of the path lead to it: fewer than the whole path when the lookup stopped
+    /// at a missing directory or a partition.
+    depth: u64
+}
+
+/// The node of the directory whose prefix is `prefix`.
+priv fn node_with_prefix(dl: DirectoryLayer, prefix: [u8]) -> fdb.tuple.Subspace {
+    dl.node_subspace.sub([.Bytes(prefix.to_vec())])
+}
+
+/// Follow `path` from the root, stopping at the first missing directory or partition.
+priv fn find(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Node needs { fdb.Sys } fails { fdb.Error } {
+    let current = dl.node_subspace.prefix.clone()
+    let layer: Vec<u8> = []
+    for i in 0..path.len() {
+        let child = node_with_prefix(dl, current.view_of()).pack([.Int(SUBDIRS), .String(path[i].clone())])
+        let .Some(prefix) = tr.get(child.view_of())? else {
+            return Node { prefix: .None, layer: [], depth: i + 1 }
+        }
+        layer = tr.get(node_with_prefix(dl, prefix.view_of()).pack([fdb.tuple.Element.bytes(b"layer")]).view_of())? ?? []
+        current = prefix
+        if layer.view_of().eq(PARTITION) {
+            return Node { prefix: .Some(current), layer, depth: i + 1 }
+        }
+    }
+    Node { prefix: .Some(current), layer, depth: path.len() }
+}
+
+/// Refuse a layout written by a newer version: entirely if its major version is newer, for
+/// writes if its minor version is. On the first write, record the version.
+priv fn check_version(dl: DirectoryLayer, tr: fdb.Transaction, write: bool) needs { fdb.Sys } fails { fdb.Error, Error } {
+    let key = dl.root_node.pack([fdb.tuple.Element.bytes(b"version")])
+    let .Some(v) = tr.get(key.view_of())? else {
+        if write { tr.set(key.view_of(), version_bytes().view_of()) }
+        return
+    }
+    if v.len() != 12 { fail .InvalidMetadata }
+    let major = std.bytes.load_u32_le(v.view_of(), 0)
+    let minor = std.bytes.load_u32_le(v.view_of(), 4)
+    let patch = std.bytes.load_u32_le(v.view_of(), 8)
+    if major > VERSION_MAJOR { fail .VersionTooNew(major, minor, patch) }
+    if write && minor > VERSION_MINOR { fail .VersionTooNew(major, minor, patch) }
+}
+
+/// The stored form of this code's version.
+priv fn version_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(VERSION_MAJOR)
+    b.push_u32_le(VERSION_MINOR)
+    b.push_u32_le(VERSION_PATCH)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], allow_create: bool, allow_open: bool) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    check_version(dl, tr, false)?
+    if path.is_empty() { fail .CannotOpenRoot }
+    let found = find(dl, tr, path)?
+    if found.prefix is .Some(existing) && found.depth == path.len() {
+        if found.layer.view_of().eq(PARTITION) { fail .PartitionUnsupported }
+        if !allow_open { fail .AlreadyExists }
+        if !layer.is_empty() && !found.layer.view_of().eq(layer) { fail .IncompatibleLayer }
+        return contents_of_node(dl, existing.view_of(), path, found.layer.view_of())
+    }
+    if found.prefix.is_some() { fail .PartitionUnsupported }
+    if !allow_create { fail .DoesNotExist }
+    check_version(dl, tr, true)?
+
+    let prefix = dl.content_subspace.prefix.clone()
+    prefix.append_move(dl.allocator.allocate(tr)?)
+    if !is_prefix_empty(tr, prefix.view_of())? { fail .PrefixNotEmpty }
+    if !is_prefix_free(dl, tr, prefix.view_of(), true)? { fail .PrefixInUse }
+
+    let n = path.len()
+    let parent = if n > 1 {
+        let p = create_or_open_in(dl, tr, path[0..n - 1], [], true, true)?
+        node_with_prefix(dl, p.subspace.prefix.view_of())
+    } else {
+        dl.root_node.clone()
+    }
+    let node = node_with_prefix(dl, prefix.view_of())
+    tr.set(parent.pack([.Int(SUBDIRS), .String(path[n - 1].clone())]).view_of(), prefix.view_of())
+    tr.set(node.pack([fdb.tuple.Element.bytes(b"layer")]).view_of(), layer)
+    contents_of_node(dl, prefix.view_of(), path, layer)
+}
+
+/// The directory whose prefix is `prefix`, opened at `path`.
+priv fn contents_of_node(dl: DirectoryLayer, prefix: [u8], path: [str], layer: [u8]) -> DirectorySubspace {
+    DirectorySubspace {
+        subspace: fdb.tuple.Subspace.from_bytes(prefix),
+        path: path.to_vec(),
+        layer: layer.to_vec(),
+        directory_layer: dl.clone(),
+    }
+}
+
+priv fn exists_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+    check_version(dl, tr, false)?
+    let found = find(dl, tr, path)?
+    if found.prefix.is_none() { return false }
+    if found.layer.view_of().eq(PARTITION) && found.depth < path.len() { fail .PartitionUnsupported }
+    true
+}
+
+priv fn list_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { fdb.Error, Error } {
+    check_version(dl, tr, false)?
+    let found = find(dl, tr, path)?
+    let .Some(prefix) = found.prefix else { fail .DoesNotExist }
+    if found.layer.view_of().eq(PARTITION) { fail .PartitionUnsupported }
+    let subdirs = node_with_prefix(dl, prefix.view_of()).sub([.Int(SUBDIRS)])
+    let (b, e) = subdirs.range([])
+    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})?
+    let names: Vec<str> = []
+    for row in rows {
+        let t = subdirs.unpack(row.key.view_of()) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+        let .Some(.String(name)) = t.get_cloned(0) else { fail .InvalidMetadata }
+        if t.len() != 1 { fail .InvalidMetadata }
+        names.push(name)
+    }
+    names
+}
+
+/// Whether no key starts with `prefix`.
+priv fn is_prefix_empty(tr: fdb.Transaction, prefix: [u8]) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+    let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    let rows = tr.get_range_keys(prefix, end.view_of(), fdb.RangeOptions { limit: 1 })?
+    rows.is_empty()
+}
+
+/// Whether `prefix` neither contains nor is contained in the prefix of a directory (or of the
+/// node subspace).
+priv fn is_prefix_free(dl: DirectoryLayer, tr: fdb.Transaction, prefix: [u8], snapshot: bool) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+    if prefix.is_empty() { return false }
+    if node_containing_key(dl, tr, prefix, snapshot)? { return false }
+    let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    let b = dl.node_subspace.pack([.Bytes(prefix.to_vec())])
+    let e = dl.node_subspace.pack([.Bytes(end)])
+    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions { limit: 1, snapshot })?
+    rows.is_empty()
+}
+
+/// Whether `key` starts with the node subspace or with the prefix of a directory.
+priv fn node_containing_key(dl: DirectoryLayer, tr: fdb.Transaction, key: [u8], snapshot: bool) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+    if dl.node_subspace.contains(key) { return true }
+    let (b, _) = dl.node_subspace.range([])
+    let e = dl.node_subspace.pack([.Bytes(key.to_vec())])
+    e.push(0)
+    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions { limit: 1, reverse: true, snapshot })?
+    if rows.is_empty() { return false }
+    let t = dl.node_subspace.unpack(rows[0].key.view_of()) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    let .Some(.Bytes(prev)) = t.get_cloned(0) else { fail .InvalidMetadata }
+    key.len() >= prev.len() && key[0..prev.len()].eq(prev.view_of())
+}

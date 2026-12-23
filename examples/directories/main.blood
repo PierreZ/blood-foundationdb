@@ -1,0 +1,77 @@
+/// Give each kind of data its own directory, then store and read keys in them.
+///
+/// A directory maps a readable path such as `("examples", "directories", "users")` to a short
+/// prefix that the directory layer picks, so keys stay short. Every binding stores directories
+/// the same way: the Python or Rust bindings open these ones too.
+///
+/// Run it in the dev shell, with a cluster up: `blood run directories.main`.
+namespace directories
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live } {
+        let r: Result<str, fdb.directory.Error> = try show()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+    let dl = fdb.directory.DirectoryLayer.default()
+
+    // Opens the directories, creating them (and their parents) the first time.
+    let app = dl.create_or_open_db(db, ["examples", "directories"], [])?
+    let users = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["users"], [])? } }?
+    let orders = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["orders"], [])? } }?
+
+    // The keys of each directory start with its own prefix.
+    fdb.directory.run(db) { mut tr =>
+        tr.set(users.pack([fdb.tuple.Element.str("ada")]).view_of(), b"Ada Lovelace")
+        tr.set(orders.pack([.Int(1), fdb.tuple.Element.str("ada")]).view_of(), b"1 analytical engine")
+        .Ok(())
+    }?
+
+    let out = ""
+    let names = dl.list_db(db, ["examples", "directories"])?
+    out.push("examples/directories holds: ${std.text.join(names, ", ")}\n")
+    out.push("users has prefix ${hex(users.key().view_of())}, orders ${hex(orders.key().view_of())}\n")
+    let name = fdb.directory.run(db) { mut tr => try { get(tr, users.pack([fdb.tuple.Element.str("ada")]).view_of())? } }?
+    if name is .Some(v) {
+        out.push("users/ada = ${std.text.from_utf8_lossy(v.view_of())}\n")
+    }
+    out
+}
+
+/// `tr.get`, failing as the directory operations do, so that one retry loop runs both.
+priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { fdb.directory.Error } {
+    tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// What went wrong, for a person.
+priv fn describe(e: fdb.directory.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .IncompatibleLayer => "a directory exists with another layer",
+        .VersionTooNew(major, minor, patch) => "the directories were written by version $major.$minor.$patch",
+        _ => "the directory layer refused the operation",
+    }
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b {
+        out.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        out.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    out
+}
