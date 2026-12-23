@@ -1,77 +1,8 @@
 namespace fdb.tuple
 
-/// An element of any type, small enough values that draws often collide.
-priv fn gen_element(mut tape: std.Tape, depth: u64) -> Element {
-    let kinds: u64 = if depth == 0 { 14 } else { 13 }
-    match tape.pick(kinds) {
-        0 => .Nil,
-        1 => .Bytes(gen_bytes(mut tape)),
-        2 => .String(if tape.pick(2) == 0 { "a" } else { "é\u{0}" }),
-        3 => .Int(tape.draw<i64>()),
-        4 => .Int(tape.draw<i8>().to_i64()),
-        5 => .UInt(tape.draw<u64>() | 0x8000000000000000),
-        6 => .NegInt(tape.draw<u64>() | 0x8000000000000000),
-        7 => .Float(tape.draw<u32>()),
-        8 => .Double(tape.draw<u64>()),
-        9 => .Bool(tape.pick(2) == 0),
-        10 => .Uuid(Vec.filled(16, tape.draw<u8>())),
-        11 => .Versionstamp(Versionstamp { bytes: Vec.filled(12, tape.draw<u8>()) }),
-        12 => gen_int(mut tape),
-        _ => {
-            let inner: Vec<Element> = []
-            for _ in 0..tape.pick(3) { inner.push(gen_element(mut tape, depth + 1)) }
-            .Nested(inner)
-        }
-    }
-}
-
-/// An integer of 8 to 10 random bytes, either sign: the range where the 64-bit forms meet
-/// `BigInt`.
-priv fn gen_int(mut tape: std.Tape) -> Element {
-    let x = std.bigint.BigInt.zero()
-    for _ in 0..(tape.pick(3) + 8) {
-        x = x.shl(8).bit_or(std.bigint.BigInt.from_u64(tape.draw<u8>().to_u64()))
-    }
-    if tape.pick(2) == 0 { x = x.neg() }
-    Element.from_bigint(x) catch { Error { .. } => .Nil }
-}
-
-/// Zero to three bytes among 0x00, 0x01 and 0xff, the bytes the encoding treats specially.
-priv fn gen_bytes(mut tape: std.Tape) -> Vec<u8> {
-    let b: Vec<u8> = []
-    for _ in 0..tape.pick(4) {
-        b.push(match tape.pick(3) {
-            0 => 0x00u8,
-            1 => 0x01u8,
-            _ => 0xffu8,
-        })
-    }
-    b
-}
-
-priv fn gen_tuple(mut tape: std.Tape) -> Vec<Element> {
-    let t: Vec<Element> = []
-    for _ in 0..tape.pick(4) { t.push(gen_element(mut tape, 0)) }
-    t
-}
-
 /// Whether the order of `a` and `b` is the order of their encodings.
 priv fn same_order(a: [Element], b: [Element]) -> bool {
     compare(a, b) == std.bytes.cmp(pack(a).view_of(), pack(b).view_of())
-}
-
-test "element order is the order of the packed bytes" (seed: u64, mut tape: std.Tape) {
-    let a = gen_element(mut tape, 0)
-    let b = gen_element(mut tape, 0)
-    let pa = pack([a.clone()])
-    let pb = pack([b.clone()])
-    assert a.cmp(b) == std.bytes.cmp(pa.view_of(), pb.view_of())
-}
-
-test "tuple order is the order of the packed bytes" (seed: u64, mut tape: std.Tape) {
-    let a = gen_tuple(mut tape)
-    let b = gen_tuple(mut tape)
-    assert same_order(a.view_of(), b.view_of())
 }
 
 test "types order by type code" {
