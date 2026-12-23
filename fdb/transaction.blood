@@ -5,7 +5,16 @@
 namespace fdb
 
 /// A transaction. `linear`: end it with `close`.
-pub linear struct Transaction { priv raw: u64 }
+///
+/// Tasks may share one transaction (`std.tasks.par_for` borrows it), as in the C API: each call
+/// is safe on its own. A sequence of calls is not atomic, though: another task's write can come
+/// between a read and the write that depends on it, and conflict detection cannot see it inside
+/// one transaction. Wrap such a sequence in `exclusive`. A `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`
+/// option applies to the next write of any task, so set it and write inside one `exclusive`.
+pub linear struct Transaction {
+    priv raw: u64
+    priv lock: std.sync.Mutex<()>
+}
 
 /// How a range read runs.
 @derive(Copy)
@@ -20,8 +29,20 @@ pub struct RangeOptions {
 
 /// Destroy the transaction. A transaction that was not committed is rolled back.
 pub fn Transaction.close(move tr: Transaction) needs { Sys } {
-    let Transaction { raw } = tr
+    let Transaction { raw, lock } = tr
+    std.sync.Mutex.into_inner(move lock)
     Sys.transaction_destroy(raw)
+}
+
+/// Run `body` while holding the transaction's own lock, so that no other `exclusive` body on
+/// this transaction runs at the same time: the Python bindings' per-transaction lock. The
+/// directory layer's allocator uses it. Calls outside `exclusive` are not held back.
+///
+/// Prefer starting reads inside `body` and waiting for them after it: a read returns what the
+/// transaction held when it was started, and the lock is then never held across a wait. The
+/// lock is not reentrant: `body` must not call `exclusive` on the same transaction.
+pub fn Transaction.exclusive<R: ?Discard>(tr: Transaction, body: |mut ()| -> R from { body } fails E) -> R fails E {
+    tr.lock.with_try(body)?
 }
 
 /// Forget everything the transaction did and start over, as a new transaction.

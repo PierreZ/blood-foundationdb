@@ -51,22 +51,20 @@ priv fn window_size(start: i64) -> i64 {
     if start < 255 { 64 } else if start < 65535 { 1024 } else { 8192 }
 }
 
+/// Tasks may share `tr`. Like every other binding, the two steps that read and then write
+/// depend on nothing else happening in between, so each runs under the transaction's lock
+/// (`exclusive`), which Python takes at the same two places. Reads start inside the lock and are
+/// waited for after it: a read returns what the transaction held when it started.
 priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng: std.rand.Rng) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
     loop {
         let start: i64 = latest_window(hca, tr)?
         let window: i64 = 0
         let advanced = false
         loop {
-            if advanced {
-                // Forget the older windows. Clearing the older markers needs no write conflict:
-                // only transactions that already saw the newer window touch them.
-                tr.clear_range(hca.counters.prefix.view_of(), hca.counters.pack([.Int(start)]).view_of())
-                tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
-                tr.clear_range(hca.recent.prefix.view_of(), hca.recent.pack([.Int(start)]).view_of())
-            }
             let counter = hca.counters.pack([.Int(start)])
-            tr.atomic_op(counter.view_of(), ONE, .Add)
-            let count = decode_count(tr.snapshot_get(counter.view_of())?)?
+            let counted: Result<fdb.ValueFuture, fdb.Error> = tr.exclusive { _ => try count_window(hca, tr, start, advanced, counter.view_of()) }
+            let count_f = counted?
+            let count = decode_count(count_f.wait()?)?
             window = window_size(start)
             if count * 2 < window { break }
             start += window
@@ -78,10 +76,13 @@ priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng
         loop {
             let candidate = rng.range_i64(start, start + window)
             let marker = hca.recent.pack([.Int(candidate)])
-            let latest = latest_window(hca, tr)?
-            let taken = tr.get(marker.view_of())?
-            tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
-            tr.set(marker.view_of(), [])
+            let claimed: Result<(fdb.RangeFuture, fdb.ValueFuture), fdb.Error> = tr.exclusive { _ => try claim(hca, tr, marker.view_of()) }
+            let pair = claimed?
+            let (latest_f, taken_f) = move pair
+            let latest_r: Result<fdb.RangePage, fdb.Error> = try latest_f.wait()
+            let taken_r: Result<Option<Vec<u8>>, fdb.Error> = try taken_f.wait()
+            let latest = latest_start(hca, latest_r?)?
+            let taken = taken_r?
             // Another transaction advanced the window: start over in the new one.
             if latest > start { break }
             if taken.is_none() {
@@ -94,14 +95,50 @@ priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng
     }
 }
 
+/// Under the lock: forget the older windows if the window just advanced, count one more
+/// allocation in the window at `start`, and start reading the count.
+priv fn count_window(hca: HighContentionAllocator, tr: fdb.Transaction, start: i64, advanced: bool, counter: [u8]) -> fdb.ValueFuture needs { fdb.Sys } fails { fdb.Error } {
+    if advanced {
+        // Clearing the older markers needs no write conflict: only transactions that already
+        // saw the newer window touch them.
+        tr.clear_range(hca.counters.prefix.view_of(), hca.counters.pack([.Int(start)]).view_of())
+        tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+        tr.clear_range(hca.recent.prefix.view_of(), hca.recent.pack([.Int(start)]).view_of())
+    }
+    tr.atomic_op(counter, ONE, .Add)
+    tr.get_future(counter, true)
+}
+
+/// Under the lock: start reading the newest window and the marker, then set the marker. The
+/// read of the marker sees it as it was before, and any later claim of the same transaction
+/// sees it set.
+priv fn claim(hca: HighContentionAllocator, tr: fdb.Transaction, marker: [u8]) -> (fdb.RangeFuture, fdb.ValueFuture) needs { fdb.Sys } fails { fdb.Error } {
+    // Set first, so that a failure leaves no future behind. Reads do not use up the option.
+    tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+    let latest_f = latest_window_future(hca, tr)
+    let taken_f = tr.get_future(marker, false)
+    tr.set(marker, [])
+    (latest_f, taken_f)
+}
+
 priv const ONE: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
 
 /// The start of the newest window, read at snapshot isolation: 0 before the first allocation.
 priv fn latest_window(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
+    latest_start(hca, latest_window_future(hca, tr).wait()?)?
+}
+
+/// The last counter, read at snapshot isolation.
+priv fn latest_window_future(hca: HighContentionAllocator, tr: fdb.Transaction) -> fdb.RangeFuture needs { fdb.Sys } {
     let (b, e) = hca.counters.range([])
-    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
-    if rows.is_empty() { return 0 }
-    let t = hca.counters.unpack(rows[0].key.view_of()) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    let opts = fdb.RangeOptions { limit: 1, reverse: true, snapshot: true, mode: .Exact }
+    tr.get_range_page(fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), opts, 1)
+}
+
+/// The window start in the page of `latest_window_future`.
+priv fn latest_start(hca: HighContentionAllocator, page: fdb.RangePage) -> i64 fails { Error } {
+    if page.items.is_empty() { return 0 }
+    let t = hca.counters.unpack(page.items[0].key.view_of()) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
     let .Some(.Int(start)) = t.get_cloned(0) else { fail .InvalidMetadata }
     if t.len() != 1 { fail .InvalidMetadata }
     start
