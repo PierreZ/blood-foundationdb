@@ -42,12 +42,33 @@ pub fn Versionstamp.incomplete(user_version: u16) -> Versionstamp {
     Versionstamp { bytes: b }
 }
 
-/// Whether the commit version is still unknown.
+/// The versionstamp of a known commit: `tr_version` is the 10-byte commit version (as
+/// `Transaction.get_versionstamp` returns it), `user_version` its last two bytes. Fails when
+/// `tr_version` is not 10 bytes long.
+pub fn Versionstamp.complete(tr_version: [u8], user_version: u16) -> Versionstamp fails { Error } {
+    if tr_version.len() != 10 { fail Error { msg: "a versionstamp's commit version must be 10 bytes" } }
+    let b: Vec<u8> = tr_version.to_vec()
+    b.push((user_version >> 8).to_u8())
+    b.push((user_version & 0xff).to_u8())
+    Versionstamp { bytes: b }
+}
+
+/// Whether the commit version is known, that is not all `0xff`.
 pub fn Versionstamp.is_complete(v: Versionstamp) -> bool {
     for i in 0..10 {
         if v.bytes[i] != 0xff { return true }
     }
     false
+}
+
+/// The 10-byte commit version: all `0xff` while incomplete.
+pub fn Versionstamp.transaction_version(v: Versionstamp) -> Vec<u8> {
+    v.bytes[0..10].to_vec()
+}
+
+/// The 2-byte user version, which orders the versionstamps of one commit.
+pub fn Versionstamp.user_version(v: Versionstamp) -> u16 {
+    (v.bytes[10].to_u16() << 8) | v.bytes[11].to_u16()
 }
 
 /// A tuple that cannot be decoded, or an element that cannot be encoded.
@@ -495,6 +516,13 @@ pub fn Subspace.pack(s: Subspace, t: [Element]) -> Vec<u8> {
 /// The tuple of a key in this subspace.
 pub fn Subspace.unpack(s: Subspace, key: [u8]) -> Vec<Element> fails { Error } {
     unpack_with_prefix(s.prefix.view_of(), key)?
+}
+
+/// The key of `t` in this subspace for `SetVersionstampedKey`: `t` must hold exactly one
+/// incomplete versionstamp, and the key is followed by its 4-byte little-endian offset (see
+/// `pack_with_versionstamp`).
+pub fn Subspace.pack_with_versionstamp(s: Subspace, t: [Element]) -> Vec<u8> fails { Error } {
+    fdb.tuple.pack_with_versionstamp(s.prefix.view_of(), t)?
 }
 
 /// Whether `key` starts with the prefix of this subspace.

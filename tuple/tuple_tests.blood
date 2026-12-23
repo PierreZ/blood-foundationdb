@@ -132,3 +132,30 @@ test "strinc skips trailing 0xff" {
     assert (try strinc(c.view_of())).is_err()
     assert (try strinc([])).is_err()
 }
+
+test "complete versionstamps" {
+    let tv: Vec<u8> = []
+    for i in 0..10 { tv.push((i + 1).to_u8()) }
+    let v = Versionstamp.complete(tv.view_of(), 0x0203)?
+    assert v.is_complete()
+    assert v.transaction_version() == tv
+    assert v.user_version() == 0x0203u16
+    assert round_trip([.Versionstamp(v.clone())], "330102030405060708090a0203")
+    // A complete stamp is a plain value: pack_with_versionstamp still wants an incomplete one.
+    assert (try pack_with_versionstamp([], [.Versionstamp(v)])).is_err()
+    let short: Vec<u8> = [0x01]
+    assert (try Versionstamp.complete(short.view_of(), 0)).is_err()
+
+    let inc = Versionstamp.incomplete(0x0a0b)
+    assert !inc.is_complete()
+    assert inc.user_version() == 0x0a0bu16
+    assert inc.transaction_version() == Vec.filled(10, 0xffu8)
+}
+
+test "subspaces pack versionstamped keys" {
+    let s = Subspace.from_tuple([Element.str("a")])
+    let k = s.pack_with_versionstamp([.Versionstamp(Versionstamp.incomplete(1))])?
+    // 02 'a' 00, then 33 and the stamp at offset 4, then the offset as u32 LE.
+    assert hex(k.view_of()) == "02610033ffffffffffffffffffff000104000000"
+    assert (try s.pack_with_versionstamp([.Int(1)])).is_err()
+}
