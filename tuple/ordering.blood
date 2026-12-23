@@ -1,0 +1,92 @@
+/// The order of tuple elements: the order of their encodings, as the Python `fdb.tuple.compare`.
+namespace fdb.tuple
+
+/// Elements compare by type first, in the order of their type codes (nil, bytes, string,
+/// nested, integers, float, double, bool, UUID, versionstamp), then by value:
+///
+/// - bytes, strings (as UTF-8), UUIDs and versionstamps byte by byte;
+/// - nested tuples element by element, a shorter prefix first;
+/// - integers by numeric value, across `Int`, `UInt` and `NegInt`;
+/// - floats and doubles by their encoded bytes, so `-0.0 < 0.0` and NaNs have a place;
+/// - `false < true`.
+///
+/// So `a.cmp(b)` is the order of `pack([a])` and `pack([b])`.
+impl std.Ord for Element {
+    fn cmp(a: Element, b: Element) -> std.Ordering {
+        let ra = type_rank(a)
+        let rb = type_rank(b)
+        if ra != rb { return ra.cmp(rb) }
+        match (a, b) {
+            (.Bytes(x), .Bytes(y)) => std.bytes.cmp(x.view_of(), y.view_of()),
+            (.String(x), .String(y)) => std.bytes.cmp(std.bytes.of_str(x).view_of(), std.bytes.of_str(y).view_of()),
+            (.Nested(x), .Nested(y)) => compare(x.view_of(), y.view_of()),
+            (.Float(x), .Float(y)) => float_key(x).cmp(float_key(y)),
+            (.Double(x), .Double(y)) => double_key(x).cmp(double_key(y)),
+            (.Bool(x), .Bool(y)) => x.cmp(y),
+            (.Uuid(x), .Uuid(y)) => std.bytes.cmp(x.view_of(), y.view_of()),
+            (.Versionstamp(x), .Versionstamp(y)) => std.bytes.cmp(x.bytes.view_of(), y.bytes.view_of()),
+            _ => {
+                if type_rank(a) == INT_ZERO {
+                    let (sa, ka) = int_key(a)
+                    let (sb, kb) = int_key(b)
+                    sa.cmp(sb).then(ka.cmp(kb))
+                } else {
+                    // Nil.
+                    .Equal
+                }
+            }
+        }
+    }
+
+    fn unordered(v: Element) -> bool { false }
+}
+
+/// Compare two tuples element by element; a tuple that is a prefix of the other comes first.
+/// The order of `pack(a)` and `pack(b)`.
+pub fn compare(a: [Element], b: [Element]) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let c = a[i].cmp(b[i])
+        if c != .Equal { return c }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The type code that orders `e` among the types; every integer counts as `INT_ZERO`.
+priv fn type_rank(e: Element) -> u8 {
+    match e {
+        .Nil => NIL,
+        .Bytes(_) => BYTES,
+        .String(_) => STRING,
+        .Nested(_) => NESTED,
+        .Int(_) => INT_ZERO,
+        .UInt(_) => INT_ZERO,
+        .NegInt(_) => INT_ZERO,
+        .Float(_) => FLOAT,
+        .Double(_) => DOUBLE,
+        .Bool(_) => FALSE,
+        .Uuid(_) => UUID,
+        .Versionstamp(_) => VERSIONSTAMP,
+    }
+}
+
+/// An integer as (sign, key): negatives (sign 0) before the rest (sign 1), and within a sign the
+/// key in the numeric order. A negative value `v` is keyed by the complement of `-1 - v`.
+priv fn int_key(e: Element) -> (u8, u64) {
+    match e {
+        .Int(n) => if n >= 0 { (1u8, n.to_u64()) } else { (0u8, ~(-(n + 1)).to_u64()) },
+        .UInt(n) => (1u8, n),
+        .NegInt(m) => (0u8, ~m),
+        _ => (0u8, 0u64),
+    }
+}
+
+/// The big-endian value of the encoding of a float: sign bit flipped, or every bit if negative.
+priv fn float_key(bits: u32) -> u32 {
+    if (bits >> 31) == 1 { ~bits } else { bits ^ 0x80000000u32 }
+}
+
+/// The big-endian value of the encoding of a double.
+priv fn double_key(bits: u64) -> u64 {
+    if (bits >> 63) == 1 { ~bits } else { bits ^ 0x8000000000000000u64 }
+}
