@@ -135,3 +135,43 @@ test "get_key and versionstamps" {
         assert tr.get_committed_version()? > 0
     }
 }
+
+test "versionstamped keys read back as complete versionstamps" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "versionstamps")?
+
+        let tr = db.create_transaction()?
+        defer tr.close()
+        // Two keys of one commit, told apart and ordered by their user versions.
+        for uv in [1u16, 0u16] {
+            let key = s.pack_with_versionstamp([.Versionstamp(fdb.tuple.Versionstamp.incomplete(uv)), .Int(uv.to_i64())]) catch {
+                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+            }
+            tr.atomic_op(key.view_of(), bytes("v").view_of(), .SetVersionstampedKey)
+        }
+        let stamp = tr.get_versionstamp()
+        let committed = try tr.commit()
+        if committed is .Err(e) {
+            stamp.cancel()
+            fail e
+        }
+        let tr_version = stamp.wait()?
+
+        let (b, e) = s.range([])
+        let rows = db.run { mut r => try { r.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
+        assert rows.len() == 2
+        for i in 0..2 {
+            let uv: u16 = i.to_u16()
+            let want = fdb.tuple.Versionstamp.complete(tr_version.view_of(), uv) catch {
+                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+            }
+            assert want.is_complete()
+            let got = s.unpack(rows[i].key.view_of()) catch {
+                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+            }
+            assert got == [.Versionstamp(want), .Int(uv.to_i64())]
+        }
+    }
+}
