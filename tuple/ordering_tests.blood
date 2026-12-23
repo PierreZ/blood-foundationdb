@@ -11,14 +11,14 @@ test "types order by type code" {
         Element.bytes([0xff]),
         Element.str(""),
         .Nested([]),
-        .NegInt(std.u64.MAX),
+        neg_int(std.u64.MAX),
         .Int(0),
-        .UInt(std.u64.MAX),
+        Element.from_u64(std.u64.MAX),
         Element.float(-1.0),
         Element.double(-1.0),
         .Bool(false),
         .Bool(true),
-        .Uuid(Vec.filled(16, 0x00u8)),
+        .Uuid(Uuid.from_bytes(Vec.filled(16, 0x00u8).view_of())?),
         .Versionstamp(Versionstamp.incomplete(0)),
     ]
     for i in 1..ordered.len() {
@@ -31,14 +31,14 @@ test "types order by type code" {
 test "integers order by value across representations" {
     // -2^64 < -2^63 - 1 < i64 min < -1 < 0 < i64 max < 2^63 < u64 max
     let ordered: Vec<Element> = [
-        .NegInt(std.u64.MAX),
-        .NegInt(9223372036854775808),
+        neg_int(std.u64.MAX),
+        neg_int(9223372036854775808),
         .Int(std.i64.MIN),
         .Int(-1),
         .Int(0),
         .Int(std.i64.MAX),
-        .UInt(9223372036854775808),
-        .UInt(std.u64.MAX),
+        Element.from_u64(9223372036854775808),
+        Element.from_u64(std.u64.MAX),
     ]
     for i in 1..ordered.len() {
         assert ordered[i - 1] < ordered[i]

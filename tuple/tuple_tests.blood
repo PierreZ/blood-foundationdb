@@ -41,14 +41,14 @@ test "packs integers like the Python binding" {
     assert round_trip([.Int(-256)], "12feff")
     assert round_trip([.Int(std.i64.MAX)], "1c7fffffffffffffff")
     assert round_trip([.Int(std.i64.MIN)], "0c7fffffffffffffff")
-    assert round_trip([.UInt(9223372036854775808)], "1c8000000000000000")
-    assert round_trip([.UInt(18446744073709551614)], "1cfffffffffffffffe")
-    assert round_trip([.UInt(std.u64.MAX)], "1d08ffffffffffffffff")
+    assert round_trip([Element.from_u64(9223372036854775808)], "1c8000000000000000")
+    assert round_trip([Element.from_u64(18446744073709551614)], "1cfffffffffffffffe")
+    assert round_trip([Element.from_u64(std.u64.MAX)], "1d08ffffffffffffffff")
     // -2^63 - 1, -(2^64 - 2), -(2^64 - 1), -2^64
-    assert round_trip([.NegInt(9223372036854775808)], "0c7ffffffffffffffe")
-    assert round_trip([.NegInt(18446744073709551613)], "0c0000000000000001")
-    assert round_trip([.NegInt(18446744073709551614)], "0bf70000000000000000")
-    assert round_trip([.NegInt(std.u64.MAX)], "0bf6feffffffffffffffff")
+    assert round_trip([neg_int(9223372036854775808)], "0c7ffffffffffffffe")
+    assert round_trip([neg_int(18446744073709551613)], "0c0000000000000001")
+    assert round_trip([neg_int(18446744073709551614)], "0bf70000000000000000")
+    assert round_trip([neg_int(std.u64.MAX)], "0bf6feffffffffffffffff")
 }
 
 test "packs floats like the Python binding" {
@@ -61,7 +61,35 @@ test "packs floats like the Python binding" {
 test "packs uuids" {
     let u: Vec<u8> = []
     for i in 0..16 { u.push(i.to_u8()) }
-    assert round_trip([.Uuid(u)], "30000102030405060708090a0b0c0d0e0f")
+    assert round_trip([.Uuid(Uuid.from_bytes(u.view_of())?)], "30000102030405060708090a0b0c0d0e0f")
+}
+
+test "uuids and versionstamps have a fixed length" {
+    for n in [0u64, 3, 15, 17, 32] {
+        assert (try Uuid.from_bytes(Vec.filled(n, 0x01u8).view_of())).is_err()
+    }
+    for n in [0u64, 10, 11, 13, 16] {
+        assert (try Versionstamp.from_bytes(Vec.filled(n, 0x01u8).view_of())).is_err()
+    }
+    let u = Uuid.from_bytes(Vec.filled(16, 0x01u8).view_of())?
+    assert u.bytes() == Vec.filled(16, 0x01u8)
+    let v = Versionstamp.from_bytes(Vec.filled(12, 0xffu8).view_of())?
+    assert !v.is_complete()
+    assert v == Versionstamp.incomplete(0xffff)
+    assert v.bytes() == Vec.filled(12, 0xffu8)
+    assert (try Versionstamp.complete(Vec.filled(9, 0x00u8).view_of(), 0)).is_err()
+}
+
+test "an integer has one element whatever builds it" {
+    assert Element.from_u64(5) == .Int(5)
+    assert Element.from_u64(std.i64.MAX.to_u64()) == .Int(std.i64.MAX)
+    assert Element.from_u64(std.i64.MAX.to_u64() + 1) is .UInt(_)
+    assert Element.from_bigint(std.bigint.BigInt.from_u64(5))? == Element.from_u64(5)
+    assert neg_int(5) == .Int(-6)
+    assert neg_int(9223372036854775807) == .Int(std.i64.MIN)
+    assert neg_int(9223372036854775808) is .NegInt(_)
+    assert (Element.from_u64(std.u64.MAX) is .UInt(u) && u.value() == std.u64.MAX)
+    assert (neg_int(std.u64.MAX) is .NegInt(n) && n.abs_minus_one() == std.u64.MAX)
 }
 
 test "rejects malformed tuples" {
@@ -180,8 +208,8 @@ test "packs big integers like the Python binding" {
 test "big integers are normalized" {
     let one = std.bigint.BigInt.one()
     assert Element.from_bigint(std.bigint.BigInt.from_i64(-7))? == .Int(-7)
-    assert Element.from_bigint(pow2(64).sub(one))? == .UInt(std.u64.MAX)
-    assert Element.from_bigint(pow2(64).neg())? == .NegInt(std.u64.MAX)
+    assert Element.from_bigint(pow2(64).sub(one))? == Element.from_u64(std.u64.MAX)
+    assert Element.from_bigint(pow2(64).neg())? == neg_int(std.u64.MAX)
     assert Element.from_bigint(pow2(64))? is .BigInt(_)
     assert Element.from_bigint(pow2(64).add(one).neg())? is .BigInt(_)
     // Big-integer codes holding small values decode to the small forms.
