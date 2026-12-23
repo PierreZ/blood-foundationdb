@@ -1,0 +1,278 @@
+/// The hierarchical documents recipe: JSON-like documents, stored one key per leaf.
+///
+/// https://apple.github.io/foundationdb/hierarchical-documents.html. A document is a tree: maps
+/// of string keys, lists, and scalar leaves. It is flattened into one key per path from the root
+/// to a leaf, `(subspace, id, step, step, ..)`, and the key's value is the leaf, packed as a
+/// one-element tuple. A map step is the key's string, a list step is the element's index, so tuple
+/// order keeps the paths of one subdocument next to each other, lists in order: any subdocument
+/// is one range read, the whole document included.
+///
+/// An empty map or list has no leaf, so it gets a marker step instead, the integer
+/// `DOC_EMPTY_MAP` (-2) or `DOC_EMPTY_LIST` (-1), with a `Nil` value, as in the Python recipe.
+/// List indices are never negative and map steps are strings, so a marker can't be mistaken for
+/// either.
+///
+/// Blood has no JSON library, so a document is a `Doc` value rather than a parsed JSON string.
+/// The ids are integers, picked at random by `insert_new` as in the Python recipe.
+namespace fdb.recipes
+
+/// The step that stands for an empty map.
+pub const DOC_EMPTY_MAP: i64 = -2
+/// The step that stands for an empty list.
+pub const DOC_EMPTY_LIST: i64 = -1
+
+/// A document, or a part of one.
+pub enum Doc {
+    Null
+    Bool(bool)
+    Int(i64)
+    Double(f64)
+    Str(str)
+    List(Vec<Doc>)
+    /// Read back with its keys in tuple order (byte order of their UTF-8). When a key appears
+    /// twice, the last value is the one stored.
+    Map(Vec<DocEntry>)
+}
+
+/// One key of a `Doc.Map`.
+pub struct DocEntry {
+    key: str
+    value: Doc
+}
+
+/// `key: value`, for building maps: `Doc.Map([doc_entry("name", .Str("Ada"))])`.
+pub fn doc_entry(key: str, move value: Doc) -> DocEntry {
+    DocEntry { key: key.clone(), value }
+}
+
+/// The step of a path that enters the map key `key`.
+pub fn doc_key(key: str) -> fdb.tuple.Element {
+    fdb.tuple.Element.str(key)
+}
+
+/// The step of a path that enters the list element at `index`.
+pub fn doc_index(index: i64) -> fdb.tuple.Element {
+    .Int(index)
+}
+
+/// The documents stored under `space`, which it owns: nothing else should write there.
+pub struct Documents {
+    space: fdb.tuple.Subspace
+}
+
+pub fn Documents.new(move space: fdb.tuple.Subspace) -> Documents {
+    Documents { space }
+}
+
+/// Store `doc` as document `id`, replacing what `id` held. Only writes, so it never conflicts.
+pub fn Documents.insert(d: Documents, tr: fdb.Transaction, id: i64, doc: Doc) needs { fdb.Sys } {
+    d.delete(tr, id)
+    let root: Vec<fdb.tuple.Element> = [.Int(id)]
+    d.write_doc(tr, root, doc)
+}
+
+/// Store `doc` under a new random id, and return the id. Reads the id's range to check that it is
+/// free, so two transactions that pick the same id conflict and one of them retries.
+pub fn Documents.insert_new(d: Documents, tr: fdb.Transaction, doc: Doc) -> i64 needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let seed = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Random(code) }
+    let rng = std.rand.seeded(std.bytes.load_u64_le(seed.view_of(), 0))
+    loop {
+        // A non-negative i64, so ids sort in numeric order.
+        let id = (rng.next() / 2).to_i64()
+        if !d.exists(tr, id)? {
+            d.insert(tr, id, doc)
+            return id
+        }
+    }
+}
+
+/// Document `id`, or `.None` when there is none.
+pub fn Documents.get(d: Documents, tr: fdb.Transaction, id: i64) -> Option<Doc> needs { fdb.Sys } fails { Error } {
+    d.get_at(tr, id, [])?
+}
+
+/// The subdocument of document `id` at `path` (made of `doc_key` and `doc_index` steps), or
+/// `.None` when nothing is there. One point read when `path` leads to a leaf, else one range read.
+pub fn Documents.get_at(d: Documents, tr: fdb.Transaction, id: i64, path: [fdb.tuple.Element]) -> Option<Doc> needs { fdb.Sys } fails { Error } {
+    let prefix: Vec<fdb.tuple.Element> = [.Int(id)]
+    for step in path { prefix.push(step.clone()) }
+    let leaf = doc_get(tr, d.space.pack(prefix.view_of()).view_of())?
+    if leaf is .Some(v) { return .Some(doc_leaf(v.view_of())?) }
+
+    let (begin, end) = d.space.range(prefix.view_of())
+    let kvs = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })?
+    if kvs.len() == 0 { return .None }
+    let rows: Vec<DocRow> = []
+    for kv in kvs {
+        let t = unpack(d.space, kv.key.view_of())?
+        rows.push(DocRow { path: t[prefix.len()..].to_vec(), value: kv.value.view_of().to_vec() })
+    }
+    .Some(doc_build(rows.view_of(), 0)?)
+}
+
+/// Whether document `id` exists. A normal read of its range: it conflicts with writes to it.
+pub fn Documents.exists(d: Documents, tr: fdb.Transaction, id: i64) -> bool needs { fdb.Sys } fails { Error } {
+    if doc_get(tr, d.space.pack([.Int(id)]).view_of())? is .Some(_) { return true }
+    let (begin, end) = d.space.range([.Int(id)])
+    range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?.len() > 0
+}
+
+/// Remove document `id`. Only clears, so it never conflicts.
+pub fn Documents.delete(d: Documents, tr: fdb.Transaction, id: i64) needs { fdb.Sys } {
+    // The range of `(id)` leaves out the key `(id)` itself, where a scalar document lives.
+    tr.clear(d.space.pack([.Int(id)]).view_of())
+    let (begin, end) = d.space.range([.Int(id)])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// Write one key per leaf of `doc`, each under `path` followed by the steps to that leaf.
+priv fn Documents.write_doc(d: Documents, tr: fdb.Transaction, path: Vec<fdb.tuple.Element>, doc: Doc) needs { fdb.Sys } {
+    match doc {
+        .List(items) => {
+            if items.len() == 0 { return d.write_marker(tr, path, DOC_EMPTY_LIST) }
+            for i in 0..items.len() {
+                let p = path.clone()
+                p.push(.Int(i.to_i64()))
+                d.write_doc(tr, p, items[i])
+            }
+        }
+        .Map(entries) => {
+            if entries.len() == 0 { return d.write_marker(tr, path, DOC_EMPTY_MAP) }
+            for e in entries {
+                let p = path.clone()
+                p.push(fdb.tuple.Element.str(e.key))
+                d.write_doc(tr, p, e.value)
+            }
+        }
+        _ => {
+            let leaf: Vec<fdb.tuple.Element> = [doc_element(doc)]
+            tr.set(d.space.pack(path.view_of()).view_of(), fdb.tuple.pack(leaf.view_of()).view_of())
+        }
+    }
+}
+
+priv fn Documents.write_marker(d: Documents, tr: fdb.Transaction, path: Vec<fdb.tuple.Element>, marker: i64) needs { fdb.Sys } {
+    let p = path.clone()
+    p.push(.Int(marker))
+    tr.set(d.space.pack(p.view_of()).view_of(), fdb.tuple.pack([.Nil]).view_of())
+}
+
+/// A key of a subdocument: the steps after the subdocument's root, and the packed leaf.
+priv struct DocRow {
+    path: Vec<fdb.tuple.Element>
+    value: Vec<u8>
+}
+
+/// Rebuild the subdocument of `rows`, which share their first `depth` steps and come in key
+/// order. Each map key or list index is one run of rows with the same step at `depth`.
+priv fn doc_build(rows: [DocRow], depth: u64) -> Doc fails { Error } {
+    let first = rows[0]
+    if first.path.len() == depth {
+        if rows.len() != 1 { fail .InvalidData }
+        return doc_leaf(first.value.view_of())?
+    }
+    let step = first.path[depth].clone()
+    if first.path.len() == depth + 1 && rows.len() == 1 {
+        if step == .Int(DOC_EMPTY_MAP) { return .Map([]) }
+        if step == .Int(DOC_EMPTY_LIST) { return .List([]) }
+    }
+    let is_list = match step {
+        .Int(i) => {
+            if i < 0 { fail .InvalidData }
+            true
+        }
+        .String(_) => false,
+        _ => fail .InvalidData,
+    }
+    let items: Vec<Doc> = []
+    let entries: Vec<DocEntry> = []
+    let start: u64 = 0
+    while start < rows.len() {
+        let s = rows[start].path[depth].clone()
+        let stop = start + 1
+        while stop < rows.len() && rows[stop].path[depth] == s { stop = stop + 1 }
+        let value = doc_build(rows[start..stop], depth + 1)?
+        match s {
+            .Int(_) if is_list => items.push(value),
+            .String(k) if !is_list => entries.push(DocEntry { key: k, value }),
+            _ => fail .InvalidData,
+        }
+        start = stop
+    }
+    if is_list { .List(items) } else { .Map(entries) }
+}
+
+/// The tuple element a scalar is stored as.
+priv fn doc_element(doc: Doc) -> fdb.tuple.Element {
+    match doc {
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Double(x) => fdb.tuple.Element.double(x),
+        .Str(s) => fdb.tuple.Element.str(s),
+        _ => .Nil,
+    }
+}
+
+/// The scalar packed in `value`, a one-element tuple.
+priv fn doc_leaf(value: [u8]) -> Doc fails { Error } {
+    let t = fdb.tuple.unpack(value) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+    if t.len() != 1 { fail .InvalidData }
+    match t[0] {
+        .Nil => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Double(bits) => .Double(std.f64.from_bits(bits)),
+        .String(s) => .Str(s.clone()),
+        _ => fail .InvalidData,
+    }
+}
+
+/// The document as JSON text, keys in the order they are held.
+pub fn Doc.to_json(doc: Doc) -> str {
+    let out: str = ""
+    doc_json(doc, mut out)
+    out
+}
+
+priv fn doc_json(doc: Doc, mut out: str) {
+    match doc {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(i) => out.push("$i"),
+        .Double(x) => out.push("$x"),
+        .Str(s) => doc_json_str(s, mut out),
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                doc_json(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Map(entries) => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 { out.push(", ") }
+                doc_json_str(entries[i].key, mut out)
+                out.push(": ")
+                doc_json(entries[i].value, mut out)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// `s` as a JSON string. Escapes quotes and backslashes only: enough for the tests and examples.
+priv fn doc_json_str(s: str, mut out: str) {
+    out.push("\"")
+    for c in s.chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        out.push_char(c)
+    }
+    out.push("\"")
+}
+
+/// Read one key, failing with `Error`.
+priv fn doc_get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { Error } {
+    tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
