@@ -6,7 +6,7 @@ namespace fdb.tuple
 ///
 /// - bytes, strings (as UTF-8), UUIDs and versionstamps byte by byte;
 /// - nested tuples element by element, a shorter prefix first;
-/// - integers by numeric value, across `Int`, `UInt` and `NegInt`;
+/// - integers by numeric value, across `Int`, `UInt`, `NegInt` and `BigInt`;
 /// - floats and doubles by their encoded bytes, so `-0.0 < 0.0` and NaNs have a place;
 /// - `false < true`.
 ///
@@ -27,6 +27,7 @@ impl std.Ord for Element {
             (.Versionstamp(x), .Versionstamp(y)) => std.bytes.cmp(x.bytes.view_of(), y.bytes.view_of()),
             _ => {
                 if type_rank(a) == INT_ZERO {
+                    if a is .BigInt(_) || b is .BigInt(_) { return int_value(a).cmp(int_value(b)) }
                     let (sa, ka) = int_key(a)
                     let (sb, kb) = int_key(b)
                     sa.cmp(sb).then(ka.cmp(kb))
@@ -62,6 +63,7 @@ priv fn type_rank(e: Element) -> u8 {
         .Int(_) => INT_ZERO,
         .UInt(_) => INT_ZERO,
         .NegInt(_) => INT_ZERO,
+        .BigInt(_) => INT_ZERO,
         .Float(_) => FLOAT,
         .Double(_) => DOUBLE,
         .Bool(_) => FALSE,
@@ -79,6 +81,11 @@ priv fn int_key(e: Element) -> (u8, u64) {
         .NegInt(m) => (0u8, ~m),
         _ => (0u8, 0u64),
     }
+}
+
+/// The value of an integer element; zero for any other element, which never reaches here.
+priv fn int_value(e: Element) -> std.bigint.BigInt {
+    e.to_bigint() catch { Error { .. } => std.bigint.BigInt.zero() }
 }
 
 /// The big-endian value of the encoding of a float: sign bit flipped, or every bit if negative.
