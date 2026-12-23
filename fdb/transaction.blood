@@ -5,7 +5,16 @@
 namespace fdb
 
 /// A transaction. `linear`: end it with `close`.
-pub linear struct Transaction { priv raw: u64 }
+///
+/// Tasks may share one transaction (`std.tasks.par_for` borrows it), as in the C API: each call
+/// is safe on its own. A sequence of calls is not atomic, though: another task's write can come
+/// between a read and the write that depends on it, and conflict detection cannot see it inside
+/// one transaction. Wrap such a sequence in `exclusive`. A `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`
+/// option applies to the next write of any task, so set it and write inside one `exclusive`.
+pub linear struct Transaction {
+    priv raw: u64
+    priv lock: std.sync.Mutex<()>
+}
 
 /// How a range read runs.
 @derive(Copy)
@@ -20,8 +29,20 @@ pub struct RangeOptions {
 
 /// Destroy the transaction. A transaction that was not committed is rolled back.
 pub fn Transaction.close(move tr: Transaction) needs { Sys } {
-    let Transaction { raw } = tr
+    let Transaction { raw, lock } = tr
+    std.sync.Mutex.into_inner(move lock)
     Sys.transaction_destroy(raw)
+}
+
+/// Run `body` while holding the transaction's own lock, so that no other `exclusive` body on
+/// this transaction runs at the same time: the Python bindings' per-transaction lock. The
+/// directory layer's allocator uses it. Calls outside `exclusive` are not held back.
+///
+/// Prefer starting reads inside `body` and waiting for them after it: a read returns what the
+/// transaction held when it was started, and the lock is then never held across a wait. The
+/// lock is not reentrant: `body` must not call `exclusive` on the same transaction.
+pub fn Transaction.exclusive<R: ?Discard>(tr: Transaction, body: |mut ()| -> R from { body } fails E) -> R fails E {
+    tr.lock.with_try(body)?
 }
 
 /// Forget everything the transaction did and start over, as a new transaction.
@@ -173,11 +194,17 @@ pub fn Transaction.get_approximate_size_future(tr: Transaction) -> I64Future nee
     I64Future { raw: Sys.transaction_get_approximate_size(tr.raw) }
 }
 
-pub fn Transaction.commit_future(tr: Transaction) -> UnitFuture needs { Sys } {
-    UnitFuture { raw: Sys.transaction_commit(tr.raw) }
+/// Start the commit. See `CommitFuture` for what a cancelled wait reports.
+pub fn Transaction.commit_future(tr: Transaction) -> CommitFuture needs { Sys } {
+    CommitFuture { raw: Sys.transaction_commit(tr.raw) }
 }
 
 /// Commit, once, with no retry.
+///
+/// When the task is cancelled while the commit is in flight (a lost `race`, a `with_timeout` that
+/// ran out), this fails with `commit_unknown_result` (1021): the commit was sent and usually lands.
+/// Like any error for which `Error.is_maybe_committed` is true, it means the writes may be in the
+/// database, so a caller that tries again must make its writes idempotent.
 pub fn Transaction.commit(tr: Transaction) needs { Sys } fails { Error } {
     tr.commit_future().wait()?
 }
@@ -195,4 +222,16 @@ pub fn Transaction.on_error_future(tr: Transaction, e: Error) -> UnitFuture need
 /// `e` again.
 pub fn Transaction.on_error(tr: Transaction, e: Error) needs { Sys } fails { Error } {
     tr.on_error_future(e).wait()?
+}
+
+/// `on_error` after a failed commit, as the retry loops (`Database.run`) use it: in a task that
+/// was cancelled, fail with `e` at once and start no new attempt; when the backoff itself is
+/// cancelled, fail with `e` if it says the commit may have landed (`Error.is_maybe_committed`),
+/// so that the caller still learns it.
+pub fn Transaction.on_commit_error(tr: Transaction, e: Error) needs { Sys } fails { Error } {
+    if std.tasks.scope_cancelled() { fail e }
+    let retried: Result<(), Error> = try tr.on_error(e)
+    let .Err(next) = retried else { return }
+    if next.code == OPERATION_CANCELLED && e.is_maybe_committed() { fail e }
+    fail next
 }

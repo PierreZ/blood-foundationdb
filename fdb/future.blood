@@ -6,7 +6,8 @@
 /// On a cluster (`Sys.Live`), when the task is cancelled while it waits (a lost `race`, a cancelled
 /// scope), the wait destroys the future, which cancels the operation, and fails with
 /// `operation_cancelled` (1101). An error of the poller itself fails with `internal_error` (4100).
-/// In memory (`Sys.Memory`), futures are ready at once.
+/// A commit is the exception: see `CommitFuture`. In memory (`Sys.Memory`), futures are ready at
+/// once.
 ///
 /// # Waiting through a callback
 ///
@@ -46,6 +47,9 @@
 /// 4. Read the result. The signal means the callback ran, so the future is ready.
 /// 5. Destroy the future. When it is not ready this posts its cancellation, and the callback
 ///    still runs later on the network thread with `operation_cancelled`.
+///    The wait then fails with `operation_cancelled`, except for a commit (`wait_commit`), which
+///    may land anyway: it fails with `commit_unknown_result`, or with its own outcome when it
+///    became ready meanwhile.
 /// 6. Release: drop the waiter's reference. Never free the handoff directly: after a cancelled
 ///    park the callback may not have run yet.
 ///
@@ -54,8 +58,16 @@
 /// future never fires.
 namespace fdb
 
-/// A future with no value (commit, on_error, watch).
+/// A future with no value (on_error, watch).
 pub linear struct UnitFuture { priv raw: u64 }
+/// The future of a commit.
+///
+/// Cancelling the task that waits on it cannot take back a commit that was already sent, so a
+/// wait interrupted by a cancelled task (a lost `race`, a `with_timeout` that ran out) fails with
+/// `commit_unknown_result` (1021), for which `Error.is_maybe_committed` is true, and not with
+/// `operation_cancelled`: the commit usually did land. When the commit finished anyway before the
+/// wait noticed the cancellation, the wait reports its real outcome.
+pub linear struct CommitFuture { priv raw: u64 }
 /// A future of a value that may be absent (get).
 pub linear struct ValueFuture { priv raw: u64 }
 /// A future of a key (get_key, versionstamps).
@@ -83,6 +95,13 @@ pub struct RangePage {
 pub fn UnitFuture.wait(move f: UnitFuture) needs { Sys } fails { Error } {
     let UnitFuture { raw } = f
     Sys.wait_unit(raw)?
+}
+
+/// Wait until the commit is done and destroy `f`, failing with its error, or with
+/// `commit_unknown_result` when the task is cancelled while it waits.
+pub fn CommitFuture.wait(move f: CommitFuture) needs { Sys } fails { Error } {
+    let CommitFuture { raw } = f
+    Sys.wait_commit(raw)?
 }
 
 /// Wait until `f` is ready: the value, or `.None` when the key is absent.
@@ -121,6 +140,11 @@ pub fn UnitFuture.is_ready(f: UnitFuture) -> bool needs { Sys } {
 }
 
 /// Whether `f` is ready, without blocking.
+pub fn CommitFuture.is_ready(f: CommitFuture) -> bool needs { Sys } {
+    Sys.future_is_ready(f.raw)
+}
+
+/// Whether `f` is ready, without blocking.
 pub fn KeyFuture.is_ready(f: KeyFuture) -> bool needs { Sys } {
     Sys.future_is_ready(f.raw)
 }
@@ -133,6 +157,12 @@ priv fn cancel_raw(raw: u64) needs { Sys } {
 /// Cancel `f` and destroy it.
 pub fn UnitFuture.cancel(move f: UnitFuture) needs { Sys } {
     let UnitFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Cancel the commit and destroy `f`. A commit already sent may still land.
+pub fn CommitFuture.cancel(move f: CommitFuture) needs { Sys } {
+    let CommitFuture { raw } = f
     cancel_raw(raw)
 }
 

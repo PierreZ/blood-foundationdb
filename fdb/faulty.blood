@@ -122,11 +122,13 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
         std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => { let _ = fault_take(mut s, f) } })
         Sys.future_destroy(f)
     }
-    fn wait_unit(f: u64) fails { Error } {
+    fn wait_unit(f: u64) fails { Error } { Sys.wait_unit(f)? }
+    fn wait_commit(f: u64) fails { Error } {
         let code: i32 = 0
         std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => code = fault_take(mut s, f) })
-        if code == 0 { return Sys.wait_unit(f)? }
-        let r: Result<(), Error> = try Sys.wait_unit(f)
+        if code == 0 { return Sys.wait_commit(f)? }
+        // The commits of 1021 wait as commits, the others are read version futures.
+        let r: Result<(), Error> = if code == COMMIT_UNKNOWN_RESULT { try Sys.wait_commit(f) } else { try Sys.wait_unit(f) }
         // A real commit that failed did not commit: its own error wins over 1021.
         if code == COMMIT_UNKNOWN_RESULT && r is .Err(e) { fail e }
         fail Error { code }

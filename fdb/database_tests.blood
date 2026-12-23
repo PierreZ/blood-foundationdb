@@ -467,3 +467,109 @@ priv fn faulty_commits() needs { Sys, Faults } fails { Error } {
 
 test "injected commit errors (memory)" { provide { Sys.Memory, Sys.Faulty } { faulty_commits()? } }
 test "injected commit errors (cluster)" { provide { Cluster, Sys.Faulty } { faulty_commits()? } }
+
+/// One write of `key` under a time limit of `us` microseconds, in its own database (a borrowed
+/// `Database` cannot enter `with_timeout`). `outcome` gets 0 when the write committed, else its
+/// error code; `attempts` counts the runs of the body. Returns whether the time ran out, which
+/// the test only counts: what the write itself reported is what it checks.
+priv fn timed_write(key: Vec<u8>, us: i64, outcome: std.sync.Shared<std.sync.Atomic<i32>>, attempts: std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs { Sys, std.tasks.Tasks } {
+    try {
+        with_timeout(std.time.Duration { ns: us * 1000 }) {
+            let code = write_once(key.clone(), attempts)
+            outcome.with { a => a.store(code, .SeqCst) }
+        }
+        false
+    } catch {
+        std.tasks.Timeout { .. } => true,
+    }
+}
+
+priv fn write_once(key: Vec<u8>, attempts: std.sync.Shared<std.sync.Atomic<u64>>) -> i32 needs { Sys } {
+    try {
+        let db = Database.open_default()?
+        defer db.close()
+        db.write { mut tr =>
+            let _ = attempts.with { a => a.fetch_add(1, .SeqCst) }
+            tr.set(key.view_of(), [1u8])
+        }?
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+// Cancellation needs a cluster: in memory, a commit is done before anything can cancel its wait.
+
+test "a commit interrupted by a cancelled task is reported as maybe committed" {
+    provide { Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "cancelled-commit")?
+        let n: u64 = 400
+        let committed: u64 = 0
+        let maybe: u64 = 0
+        let timeouts: u64 = 0
+        for i in 0..n {
+            let k = s.pack([.Int(i.to_i64())])
+            let outcome = std.sync.Shared.new_atomic<i32>(-1)
+            let attempts = std.sync.Shared.new_atomic<u64>(0)
+            // From 0.2 to 6 ms: some writes finish, some are cut off before the commit starts,
+            // and some while it is in flight.
+            if timed_write(k, 200 + (i % 30).to_i64() * 200, outcome, attempts) { timeouts += 1 }
+            let code = outcome.with { a => a.load(.SeqCst) }
+            let runs = attempts.with { a => a.load(.SeqCst) }
+            outcome.release_atomic()
+            attempts.release_atomic()
+            // A cancelled `run` never starts a second attempt (nothing conflicts here).
+            assert runs <= 1
+            let landed = db.run { mut tr => try { tr.get(k.view_of())? } }?.is_some()
+            if code == 0 {
+                committed += 1
+                assert landed
+            } else if code == COMMIT_UNKNOWN_RESULT {
+                maybe += 1
+            } else {
+                // Cut off before the commit (code -1: the body never reported) or failed for
+                // another reason: then the write must not be there.
+                if landed { dbg("write $i landed but reported $code") }
+                assert !landed
+            }
+        }
+        dbg("of $n writes: $committed committed, $maybe maybe committed, $timeouts timed out")
+        // The timer must have cut some commits off, or the test proves nothing.
+        assert maybe > 0
+    }
+}
+
+/// `write` in a task that is already cancelled, with its commit failing `not_committed`: the
+/// error comes back, and the body ran once.
+priv fn write_in_cancelled_scope() needs { Sys, Faults, std.tasks.Tasks } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "cancelled-retry")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    Faults.fail_commits([NOT_COMMITTED])
+    let attempts: u64 = 0
+    let code: i32 = 0
+    scope {
+        std.tasks.scope_token().cancel()
+        code = try {
+            db.write { mut tr =>
+                attempts += 1
+                tr.set(k.view_of(), [1u8])
+            }?
+            0
+        } catch {
+            Error { code } => code,
+        }
+    }
+    expect(code == NOT_COMMITTED, "the cancelled write fails with not_committed")?
+    expect(attempts == 1, "a cancelled write starts no new attempt")?
+}
+
+test "a cancelled run starts no new attempt (memory)" {
+    provide { Sys.Memory, Sys.Faulty, std.tasks.Tasks = std.tasks.PoolTasks } { write_in_cancelled_scope()? }
+}
+test "a cancelled run starts no new attempt (cluster)" {
+    provide { Cluster, Sys.Faulty, std.tasks.Tasks = std.tasks.PoolTasks } { write_in_cancelled_scope()? }
+}

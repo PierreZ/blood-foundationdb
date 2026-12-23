@@ -1,0 +1,92 @@
+namespace fdb.directory
+
+// Tasks sharing one transaction (#69). Each test runs against the in-memory FoundationDB and
+// against the cluster.
+
+/// Fail with `.InvalidMetadata`, after printing `what`, unless `ok`.
+priv fn check(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidMetadata
+    }
+}
+
+/// One allocation on the shared `tr`, pushed to `out`; -1 if it failed.
+priv fn allocate_into(hca: HighContentionAllocator, tr: fdb.Transaction, out: std.sync.Mutex<Vec<i64>>) needs { fdb.Sys, std.sys.Random } {
+    let r: Result<i64, Error> = try hca.allocate_int(tr)
+    let n: i64 = match r { .Ok(n) => n, .Err(_) => -1 }
+    out.with { mut v => v.push(n) }
+}
+
+/// `rounds` transactions, each shared by 8 tasks that allocate at the same time, then
+/// committed: every integer is new.
+priv fn shared_allocations(rounds: u64) needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let hca = HighContentionAllocator.new(fresh(db, "shared-transaction")?)
+    let workers: Vec<u64> = [i for i in 0..8]
+    let seen: Set<i64> = Set.new()
+    for _ in 0..rounds {
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let out: std.sync.Mutex<Vec<i64>> = std.sync.Mutex.new([])
+        std.tasks.par_for(workers.view_of()) { _ => allocate_into(hca, tr, out) }
+        let got = std.sync.Mutex.into_inner(move out)
+        tr.commit()?
+        check(got.len() == 8, "one integer per task")?
+        for n in got {
+            check(n >= 0, "every allocation succeeds")?
+            check(seen.insert(n), "no integer is given out twice")?
+        }
+    }
+}
+
+test "tasks sharing a transaction never get the same integer (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { shared_allocations(1000)? }
+}
+test "tasks sharing a transaction never get the same integer (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { shared_allocations(1000)? }
+}
+
+/// Task `i` creates directory `name-i` in the shared `tr` and pushes its prefix to `out`; an
+/// empty prefix if it failed.
+priv fn create_into(dl: DirectoryLayer, tr: fdb.Transaction, name: str, i: u64, out: std.sync.Mutex<Vec<Vec<u8>>>) needs { fdb.Sys, std.sys.Random } {
+    let r: Result<DirectorySubspace, Error> = try dl.create_or_open(tr, ["$name-$i"], [])
+    let key: Vec<u8> = match r { .Ok(d) => d.key(), .Err(_) => [] }
+    out.with { mut v => v.push(key.clone()) }
+}
+
+/// `rounds` transactions, each shared by 8 tasks that create a directory each: the
+/// directories get distinct prefixes and open again with them.
+priv fn shared_creations(rounds: u64) needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "shared-transaction")?
+    let workers: Vec<u64> = [i for i in 0..8]
+    let seen: Set<Vec<u8>> = Set.new()
+    for round in 0..rounds {
+        let name = "round-$round"
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let out: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+        std.tasks.par_for(workers.view_of()) { i => create_into(dl, tr, name, i, out) }
+        let got = std.sync.Mutex.into_inner(move out)
+        tr.commit()?
+        check(got.len() == 8, "one directory per task")?
+        for k in got {
+            check(!k.is_empty(), "every creation succeeds")?
+            check(seen.insert(k.clone()), "no prefix is given out twice")?
+        }
+        for i in 0..8 {
+            let d = dl.open_db(db, ["$name-$i"], [])?
+            check(seen.contains(d.key()), "a directory opens with its prefix")?
+        }
+    }
+}
+
+test "tasks sharing a transaction create directories with distinct prefixes (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { shared_creations(100)? }
+}
+test "tasks sharing a transaction create directories with distinct prefixes (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { shared_creations(100)? }
+}

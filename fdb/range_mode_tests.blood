@@ -1,0 +1,152 @@
+namespace fdb
+
+// Range reads in every streaming mode, forward and reverse, over several pages, with limits on and
+// off a page boundary. Each body runs on `Sys.Memory` and on a cluster.
+
+priv const RANGE_ROWS: u64 = 300
+
+/// `RANGE_ROWS` rows of 1 KB under `s`, so that a read without a limit takes several pages on a
+/// cluster too.
+priv fn seed_range(db: Database, s: fdb.tuple.Subspace) needs { Sys } fails { Error } {
+    let filler: Vec<u8> = Vec.filled(1000, 0x2au8)
+    for chunk in 0..3 {
+        db.write { mut tr =>
+            for j in 0..100 {
+                let i: i64 = (chunk * 100 + j).to_i64()
+                tr.set(s.pack([.Int(i)]).view_of(), filler.view_of())
+            }
+        }?
+    }
+}
+
+/// The row numbers of `rows`, in order.
+priv fn row_numbers(s: fdb.tuple.Subspace, rows: [KeyValue]) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    for r in rows {
+        let t = s.unpack(r.key.view_of()) catch {
+            fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+        }
+        match t[0] {
+            .Int(i) => out.push(i),
+            _ => fail Error { code: CLIENT_INVALID_OPERATION },
+        }
+    }
+    out
+}
+
+/// The row numbers a read of `limit` rows (0 for all) must return.
+priv fn expected_rows(limit: u64, reverse: bool) -> Vec<i64> {
+    let n: u64 = if limit == 0 || limit > RANGE_ROWS { RANGE_ROWS } else { limit }
+    let out: Vec<i64> = []
+    for i in 0..n {
+        let v: u64 = if reverse { RANGE_ROWS - 1 - i } else { i }
+        out.push(v.to_i64())
+    }
+    out
+}
+
+priv fn mode_name(m: StreamingMode) -> str {
+    match m {
+        .WantAll => "want_all",
+        .Iterator => "iterator",
+        .Exact => "exact",
+        .Small => "small",
+        .Medium => "medium",
+        .Large => "large",
+        .Serial => "serial",
+    }
+}
+
+priv fn all_modes() -> Vec<StreamingMode> { [.WantAll, .Iterator, .Exact, .Small, .Medium, .Large, .Serial] }
+
+priv fn every_mode() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "range-modes")?
+    seed_range(db, s)?
+    let (b, e) = s.range([])
+    // 0 is no limit; 100 is the first page of the memory layer's `.Iterator`; 299, 300 and 301
+    // are around the end of the range.
+    for mode in all_modes() {
+        for reverse in [false, true] {
+            for limit in [0u64, 1, 99, 100, 101, 299, 300, 301] {
+                if mode == .Exact && limit == 0 { continue }
+                let rows = db.run { mut tr =>
+                    try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit, reverse, mode })? }
+                }?
+                let got = row_numbers(s, rows.view_of())?
+                let m = mode_name(mode)
+                expect(got == expected_rows(limit, reverse), "$m reverse=$reverse limit=$limit: rows in order")?
+            }
+        }
+    }
+}
+
+test "every streaming mode reads every row in order (memory)" { provide { Sys.Memory } { every_mode()? } }
+test "every streaming mode reads every row in order (cluster)" { provide { Cluster } { every_mode()? } }
+
+/// Read the whole range page by page as `get_range` does; returns the rows and the page count.
+priv fn read_pages(db: Database, b: Vec<u8>, e: Vec<u8>, mode: StreamingMode, reverse: bool) -> (Vec<KeyValue>, u64) needs { Sys } fails { Error } {
+    db.run { mut tr =>
+        try {
+            let out: Vec<KeyValue> = []
+            let begin = KeySelector.first_greater_or_equal(b.view_of())
+            let end = KeySelector.first_greater_or_equal(e.view_of())
+            let pages: u64 = 0
+            loop {
+                pages += 1
+                let page = tr.get_range_page(begin, end, RangeOptions { mode, reverse }, pages).wait()?
+                let n = page.items.len()
+                if n > 0 {
+                    let last = page.items[n - 1].key.clone()
+                    if reverse {
+                        end = KeySelector.first_greater_or_equal(last.view_of())
+                    } else {
+                        begin = KeySelector.first_greater_than(last.view_of())
+                    }
+                }
+                out.append_move(page.items)
+                if !page.more || n == 0 { break }
+            }
+            (out, pages)
+        }
+    }?
+}
+
+priv fn pages_continue() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "range-pages")?
+    seed_range(db, s)?
+    let (b, e) = s.range([])
+    for mode in [StreamingMode.Iterator, StreamingMode.Small] {
+        for reverse in [false, true] {
+            let (rows, pages) = read_pages(db, b, e, mode, reverse)?
+            let m = mode_name(mode)
+            // 300 KB do not fit in one page of these modes: the pages must join up exactly.
+            expect(pages > 1, "$m reverse=$reverse: more than one page")?
+            expect(row_numbers(s, rows.view_of())? == expected_rows(0, reverse), "$m reverse=$reverse: pages join up")?
+        }
+    }
+    // Exact returns its limit in one page and says whether more is left.
+    for reverse in [false, true] {
+        for limit in [10u64, 300, 301] {
+            let page = db.run { mut tr =>
+                try {
+                    tr.get_range_page(KeySelector.first_greater_or_equal(b.view_of()), KeySelector.first_greater_or_equal(e.view_of()), RangeOptions { limit, reverse, mode: .Exact }, 1).wait()?
+                }
+            }?
+            expect(row_numbers(s, page.items.view_of())? == expected_rows(limit, reverse), "exact reverse=$reverse limit=$limit: one page of limit rows")?
+            // At exactly the number of rows left, a cluster may still answer `more`.
+            if limit != RANGE_ROWS { expect(page.more == (limit < RANGE_ROWS), "exact reverse=$reverse limit=$limit: more")? }
+        }
+    }
+    // Exact without a limit is refused.
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let r = try tr.get_range_page(KeySelector.first_greater_or_equal(b.view_of()), KeySelector.first_greater_or_equal(e.view_of()), RangeOptions { mode: .Exact }, 1).wait()
+    expect(r.err() == .Some(Error { code: EXACT_MODE_WITHOUT_LIMITS }), "exact without a limit fails with 2210")?
+}
+
+test "range pages join up and exact mode keeps to its limit (memory)" { provide { Sys.Memory } { pages_continue()? } }
+test "range pages join up and exact mode keeps to its limit (cluster)" { provide { Cluster } { pages_continue()? } }
