@@ -1,0 +1,290 @@
+namespace fdb.directory
+
+// Directory partitions (#20). Each test runs against the in-memory FoundationDB and against the
+// cluster.
+
+/// The partition at `path` of `dl`, created if missing.
+priv fn partition_at(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> DirectoryPartition needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let .DirectoryPartition(p) = dl.create_or_open_db(db, path, b"partition")? else { fail .InvalidMetadata }
+    p
+}
+
+/// `p.prefix`, which tests read to check where the directories inside it live.
+priv fn prefix_of(p: DirectoryPartition) -> Vec<u8> {
+    p.prefix.clone()
+}
+
+/// Whether `key` starts with `prefix` and is longer.
+priv fn strictly_under(key: [u8], prefix: [u8]) -> bool {
+    key.len() > prefix.len() && key[0..prefix.len()].eq(prefix)
+}
+
+/// A partition opens as a `DirectoryPartition` and refuses to be used as a subspace.
+priv fn partition_is_not_a_subspace() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (base, dl) = fresh_layer(db, "partition-open")?
+    let created = dl.create_db(db, ["p"], b"partition")?
+    check(created.is_partition(), "create with the layer `partition` makes a partition")?
+    check(created.path() == ["p"], "the partition's path")?
+    check(created.layer() == std.bytes.of_str("partition"), "the partition's layer")?
+    let opened = dl.open_db(db, ["p"], [])?
+    check(opened.is_partition(), "a partition opens as a partition")?
+    check(dl.open_db(db, ["p"], b"partition")?.is_partition(), "and with its layer asked for")?
+    check((try dl.open_db(db, ["p"], b"other")).err() == .Some(.IncompatibleLayer), "another layer is refused")?
+    check((try opened.key()).err() == .Some(.CannotUsePartitionAsSubspace), "no key")?
+    check((try opened.pack([.Int(1)])).err() == .Some(.CannotUsePartitionAsSubspace), "no pack")?
+    check((try opened.range([])).err() == .Some(.CannotUsePartitionAsSubspace), "no range")?
+    check((try opened.contains(base.prefix.view_of())).err() == .Some(.CannotUsePartitionAsSubspace), "no contains")?
+    check((try opened.subspace()).err() == .Some(.CannotUsePartitionAsSubspace), "no subspace")?
+    check((try opened.as_subspace()).err() == .Some(.CannotUsePartitionAsSubspace), "no as_subspace")?
+    let p = partition_at(dl, db, ["p"])?
+    check(base.contains(prefix_of(p).view_of()), "the partition's prefix comes from its parent's layer")?
+    check(dl.list_db(db, ["p"])?.is_empty(), "a new partition is empty")?
+    check(dl.exists_db(db, ["p"])?, "the partition exists")?
+}
+
+test "a partition is not a subspace (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_is_not_a_subspace()? }
+}
+test "a partition is not a subspace (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_is_not_a_subspace()? }
+}
+
+/// Directories inside a partition get prefixes under the partition's, whether they are reached
+/// through the outer layer or through the partition.
+priv fn directories_inside() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "partition-inside")?
+    let p = partition_at(dl, db, ["p"])?
+    let pp = prefix_of(p)
+    let a = dl.create_db(db, ["p", "a"], b"lay")?
+    check(a.path() == ["p", "a"], "paths start at the outer root")?
+    check(a.layer() == std.bytes.of_str("lay"), "the layer of a directory inside")?
+    check(strictly_under(a.key()?.view_of(), pp.view_of()), "a directory's prefix is under the partition's")?
+    let via = run(db) { mut tr => try { p.open(tr, ["a"], [])? } }?
+    check(via.key()? == a.key()?, "the partition opens its directories with paths relative to it")?
+    check(via.path() == ["p", "a"], "and gives them their full path")?
+    let b = run(db) { mut tr => try { p.create(tr, ["b"], [])? } }?
+    check(dl.open_db(db, ["p", "b"], [])?.key()? == b.key()?, "what the partition creates opens from outside")?
+    check(dl.list_db(db, ["p"])? == ["a", "b"], "list goes into the partition")?
+    check(run(db) { mut tr => try { p.list(tr, [])? } }? == ["a", "b"], "the partition lists its root")?
+    check(dl.list_db(db, [])? == ["p"], "the outer layer only sees the partition")?
+    check(dl.exists_db(db, ["p", "a"])?, "exists goes into the partition")?
+    check(!dl.exists_db(db, ["p", "nope"])?, "a missing directory inside")?
+    check((try dl.open_db(db, ["p", "nope"], [])).err() == .Some(.DoesNotExist), "open of a missing directory inside")?
+    check((try dl.list_db(db, ["p", "nope"])).err() == .Some(.DoesNotExist), "list of a missing directory inside")?
+    check((try dl.create_db(db, ["p", "a"], [])).err() == .Some(.AlreadyExists), "create of an existing directory inside")?
+    // Parents inside the partition are made as outside.
+    let deep = dl.create_or_open_db(db, ["p", "x", "y", "z"], [])?
+    check(deep.path() == ["p", "x", "y", "z"], "a deep path inside")?
+    check(strictly_under(deep.key()?.view_of(), pp.view_of()), "deep directories live under the partition too")?
+    check(dl.list_db(db, ["p", "x"])? == ["y"], "the parents were made")?
+    // A directory inside a partition works relative to itself, inside the partition's layer.
+    let x = dl.open_db(db, ["p", "x"], [])?.as_subspace()?
+    let w = run(db) { mut tr => try { x.create(tr, ["w"], [])? } }?
+    check(w.path() == ["p", "x", "w"], "relative paths under a directory inside")?
+    check(run(db) { mut tr => try { x.list(tr, [])? } }? == ["w", "y"], "a directory inside lists itself")?
+    check(x.directory_layer().open_db(db, ["x", "w"], [])?.key()? == w.key()?, "its layer is the partition's, rooted at the partition")?
+    check(p.directory_layer().exists_db(db, ["x", "y", "z"])?, "the partition's layer")?
+}
+
+test "directories inside a partition live under its prefix (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { directories_inside()? }
+}
+test "directories inside a partition live under its prefix (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { directories_inside()? }
+}
+
+/// The partition's own layer stores its nodes under `prefix + 0xFE`, with the layout of the
+/// other bindings.
+priv fn partition_layout() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "partition-layout")?
+    let p = partition_at(dl, db, ["p"])?
+    let a = dl.create_db(db, ["p", "a"], [])?
+    let nodes = prefix_of(p)
+    nodes.push(0xfe)
+    let root = fdb.tuple.Subspace.from_bytes(nodes.view_of()).sub([.Bytes(nodes.clone())])
+    let link = root.pack([.Int(0), fdb.tuple.Element.str("a")])
+    let version = root.pack([fdb.tuple.Element.bytes(b"version")])
+    let got = db.run { mut tr => try { (tr.get(link.view_of())?, tr.get(version.view_of())?) } }?
+    let (stored, v) = got
+    check(stored == .Some(a.key()?), "the partition's root node links to its directory")?
+    check(v == .Some([1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec()), "the partition's layer records its version")?
+}
+
+test "a partition stores its directories with the layout of the other bindings (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_layout()? }
+}
+test "a partition stores its directories with the layout of the other bindings (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_layout()? }
+}
+
+/// Partitions inside partitions.
+priv fn nested_partitions() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "partition-nested")?
+    let outer = partition_at(dl, db, ["p"])?
+    let inner = partition_at(dl, db, ["p", "q"])?
+    check(inner.path == ["p", "q"], "a nested partition's path")?
+    check(strictly_under(prefix_of(inner).view_of(), prefix_of(outer).view_of()), "a nested partition lives under its parent")?
+    let d = dl.create_db(db, ["p", "q", "d"], [])?
+    check(d.path() == ["p", "q", "d"], "a directory in the nested partition has its full path")?
+    check(strictly_under(d.key()?.view_of(), prefix_of(inner).view_of()), "a directory in the nested partition")?
+    let via = run(db) { mut tr => try { outer.open(tr, ["q", "d"], [])? } }?
+    check(via.key()? == d.key()?, "through the outer partition")?
+    check(dl.list_db(db, ["p"])? == ["q"], "the outer partition lists the inner one")?
+    check(dl.list_db(db, ["p", "q"])? == ["d"], "the inner partition lists its directory")?
+    check(dl.move_directory_db(db, ["p", "q", "d"], ["p", "q", "e"])?.key()? == d.key()?, "a move inside the inner partition")?
+    check((try dl.move_directory_db(db, ["p", "q", "e"], ["p", "e"])).err() == .Some(.CannotMoveBetweenPartitions), "out of the inner partition")?
+    check(dl.remove_if_exists_db(db, ["p", "q"])?, "the inner partition is removed from the outer one")?
+    check(dl.list_db(db, ["p"])?.is_empty(), "the outer partition is empty again")?
+}
+
+test "partitions nest (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { nested_partitions()? }
+}
+test "partitions nest (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { nested_partitions()? }
+}
+
+/// Moves inside a partition go to its layer; moves across a partition's boundary are refused.
+priv fn partition_moves() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "partition-move")?
+    let p = partition_at(dl, db, ["p"])?
+    partition_at(dl, db, ["q"])?
+    let a = dl.create_db(db, ["p", "a"], [])?
+    dl.create_db(db, ["out"], [])?
+    let moved = dl.move_directory_db(db, ["p", "a"], ["p", "b"])?
+    check(moved.path() == ["p", "b"], "a move inside a partition")?
+    check(moved.key()? == a.key()?, "keeps the prefix")?
+    check(dl.list_db(db, ["p"])? == ["b"], "the partition sees the move")?
+    let between = Error.CannotMoveBetweenPartitions
+    check((try dl.move_directory_db(db, ["p", "b"], ["q", "b"])).err() == .Some(between), "to another partition")?
+    check((try dl.move_directory_db(db, ["p", "b"], ["b"])).err() == .Some(between), "out of a partition")?
+    check((try dl.move_directory_db(db, ["out"], ["p", "out"])).err() == .Some(between), "into a partition")?
+    check((try dl.move_directory_db(db, ["p", "b"], ["p"])).err() == .Some(between), "onto the partition itself")?
+    check((try dl.move_directory_db(db, ["p", "nope"], ["p", "c"])).err() == .Some(.DoesNotExist), "a missing directory inside")?
+    // move_to takes a path from the outer root, inside the same partition.
+    let b = dl.open_db(db, ["p", "b"], [])?
+    let c = run(db) { mut tr => try { b.move_to(tr, ["p", "c"])? } }?
+    check(c.path() == ["p", "c"], "move_to inside the partition")?
+    check((try run(db) { mut tr => try { c.move_to(tr, ["c"])? } }).err() == .Some(between), "move_to out of the partition")?
+    // The partition moves as a whole, from the outer layer.
+    let p2 = run(db) { mut tr => try { p.move_to(tr, ["p2"])? } }?
+    check(p2.path() == ["p2"] && p2.is_partition(), "a moved partition is still a partition")?
+    check(dl.open_db(db, ["p2", "c"], [])?.key()? == a.key()?, "with its directories")?
+    check(!dl.exists_db(db, ["p"])?, "the old path is free")?
+    let p3 = dl.move_directory_db(db, ["p2"], ["out", "p3"])?
+    check(p3.path() == ["out", "p3"], "a partition moves under a plain directory")?
+    check(dl.list_db(db, ["out", "p3"])? == ["c"], "and is still listed through")?
+}
+
+test "moves stay inside a partition (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_moves()? }
+}
+test "moves stay inside a partition (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_moves()? }
+}
+
+/// Removes inside a partition go to its layer; the partition removes itself with everything in it.
+priv fn partition_removes() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (_, dl) = fresh_layer(db, "partition-remove")?
+    let p = partition_at(dl, db, ["p"])?
+    let a = dl.create_db(db, ["p", "a"], [])?.as_subspace()?
+    let b = dl.create_db(db, ["p", "b"], [])?.as_subspace()?
+    db.write { mut tr =>
+        tr.set(a.pack([.Int(0)]).view_of(), b"a")
+        tr.set(b.pack([.Int(0)]).view_of(), b"b")
+    }?
+    dl.remove_db(db, ["p", "a"])?
+    check(count_under(db, a.key().view_of())? == 0, "remove inside a partition clears the contents")?
+    check(dl.list_db(db, ["p"])? == ["b"], "and the link")?
+    check((try dl.remove_db(db, ["p", "a"])).err() == .Some(.DoesNotExist), "a missing directory inside")?
+    check(!dl.remove_if_exists_db(db, ["p", "a"])?, "remove_if_exists of a missing directory inside")?
+    check(run(db) { mut tr => try { p.exists(tr, [])? } }?, "the partition exists, seen from itself")?
+    check(run(db) { mut tr => try { p.exists(tr, ["b"])? } }?, "a directory inside, seen from the partition")?
+    check(run(db) { mut tr => try { p.remove_if_exists(tr, ["nope"])? } }? == false, "the partition removes inside itself")?
+    run(db) { mut tr => try { p.remove(tr, [])? } }?
+    check(!dl.exists_db(db, ["p"])?, "the empty path removes the partition")?
+    check(count_under(db, prefix_of(p).view_of())? == 0, "with everything inside it, nodes included")?
+    check(!run(db) { mut tr => try { p.exists(tr, [])? } }?, "the partition is gone, seen from itself")?
+    check(dl.list_db(db, [])?.is_empty(), "the outer layer is empty")?
+}
+
+test "a partition removes inside itself, and itself whole (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_removes()? }
+}
+test "a partition removes inside itself, and itself whole (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_removes()? }
+}
+
+/// Manual prefixes: refused inside a partition, as in the Python bindings, but a partition
+/// itself can take one.
+priv fn partition_manual_prefixes() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (base, dl) = fresh_manual_layer(db, "partition-manual")?
+    let mine = base.pack([fdb.tuple.Element.str("mine")])
+    let p = dl.create_with_prefix_db(db, ["p"], b"partition", mine.view_of())?
+    let .DirectoryPartition(part) = p else { fail .InvalidMetadata }
+    check(prefix_of(part) == mine, "a partition takes a manual prefix")?
+    let other = base.pack([fdb.tuple.Element.str("other")])
+    check(manual_error(dl, db, ["p", "x"], other.view_of()) == .Some(.ManualPrefixInPartition), "no manual prefix inside a partition")?
+    check((try run(db) { mut tr => try { part.create_with_prefix(tr, ["x"], [], other.view_of())? } }).err() == .Some(.ManualPrefixInPartition), "nor through the partition")?
+    check(!dl.exists_db(db, ["p", "x"])?, "nothing was created")?
+    let inside = dl.create_db(db, ["p", "x"], [])?
+    check(strictly_under(inside.key()?.view_of(), mine.view_of()), "automatic prefixes inside a manual partition")?
+    // A layer without manual prefixes refuses them before it looks at the path.
+    let (base2, plain) = fresh_layer(db, "partition-manual-off")?
+    partition_at(plain, db, ["p"])?
+    check(manual_error(plain, db, ["p", "x"], base2.pack([.Int(1)]).view_of()) == .Some(.ManualPrefixesDisabled), "manual prefixes disabled outside")?
+}
+
+test "no manual prefix inside a partition (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_manual_prefixes()? }
+}
+test "no manual prefix inside a partition (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_manual_prefixes()? }
+}
+
+/// A partition in a layer whose node and content subspaces are unrelated (as the bindingtester's
+/// `DIRECTORY_CREATE_LAYER` builds them): the partition only uses its own prefix.
+priv fn partition_in_custom_layer() needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let (base, _) = fresh_layer(db, "partition-custom")?
+    let nodes = base.sub([fdb.tuple.Element.str("nodes")])
+    let contents = base.sub([fdb.tuple.Element.str("contents")])
+    let dl = DirectoryLayer.new(nodes, contents, true)
+    let p = partition_at(dl, db, ["p"])?
+    check(contents.contains(prefix_of(p).view_of()), "the partition's prefix is in the content subspace")?
+    let d = dl.create_db(db, ["p", "d"], [])?
+    check(strictly_under(d.key()?.view_of(), prefix_of(p).view_of()), "its directories are under its prefix")?
+    let partition_nodes = prefix_of(p)
+    partition_nodes.push(0xfe)
+    let (nb, ne) = nodes.range([])
+    let outer_rows = db.run { mut tr => try { tr.get_range_keys(nb.view_of(), ne.view_of(), fdb.RangeOptions {})? } }?
+    for row in outer_rows {
+        check(!row.key.view_of().eq(partition_nodes.view_of()) && !strictly_under(row.key.view_of(), partition_nodes.view_of()), "no node of the partition in the outer node subspace")?
+    }
+    check(count_under(db, partition_nodes.view_of())? > 0, "the partition's nodes are under its prefix")?
+    check(dl.move_directory_db(db, ["p", "d"], ["p", "e"])?.path() == ["p", "e"], "moves inside work")?
+    check(dl.remove_if_exists_db(db, ["p"])?, "and the partition goes whole")?
+    check(count_under(db, prefix_of(p).view_of())? == 0, "leaving nothing under its prefix")?
+}
+
+test "a partition in a layer with custom subspaces (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { partition_in_custom_layer()? }
+}
+test "a partition in a layer with custom subspaces (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { partition_in_custom_layer()? }
+}

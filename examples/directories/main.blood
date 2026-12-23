@@ -30,8 +30,10 @@ priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Er
 
     // Opens the directories, creating them (and their parents) the first time.
     let app = dl.create_or_open_db(db, ["examples", "directories"], [])?
-    let users = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["users"], [])? } }?
-    let orders = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["orders"], [])? } }?
+    // An operation returns a `DirectoryOutput`: a directory, or a partition (below), which has no
+    // keys of its own. `as_subspace` keeps the directory and refuses a partition.
+    let users = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["users"], [])? } }?.as_subspace()?
+    let orders = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["orders"], [])? } }?.as_subspace()?
 
     // The keys of each directory start with its own prefix.
     fdb.directory.run(db) { mut tr =>
@@ -52,11 +54,24 @@ priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Er
     // Moving a directory changes its path, not its prefix: its keys stay where they are.
     let drafts = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["drafts"], [])? } }?
     let published = fdb.directory.run(db) { mut tr => try { drafts.move_to(tr, ["examples", "directories", "published"])? } }?
-    out.push("drafts moved to ${std.text.join(published.path, "/")}, prefix still ${hex(published.key().view_of())}\n")
+    out.push("drafts moved to ${std.text.join(published.path(), "/")}, prefix still ${hex(published.key()?.view_of())}\n")
 
     // Removing a directory clears its keys and its subdirectories.
     let removed = dl.remove_if_exists_db(db, ["examples", "directories", "published"])?
     out.push("removed published: $removed\n")
+
+    // A partition (layer `partition`) holds a directory layer of its own: every directory inside
+    // it gets a prefix under the partition's, so the whole partition moves or goes at once.
+    let tenant = dl.create_or_open_db(db, ["examples", "directories", "tenant"], b"partition")?
+    let .DirectoryPartition(partition) = tenant else { fail .IncompatibleLayer }
+    let carts = fdb.directory.run(db) { mut tr => try { partition.create_or_open(tr, ["carts"], [])? } }?
+    out.push("${std.text.join(carts.path(), "/")} has prefix ${hex(carts.key()?.view_of())}\n")
+    let refused: Result<Vec<u8>, fdb.directory.Error> = try tenant.key()
+    if refused is .Err(.CannotUsePartitionAsSubspace) {
+        out.push("the partition itself has no keys\n")
+    }
+    let gone = dl.remove_if_exists_db(db, ["examples", "directories", "tenant"])?
+    out.push("removed the partition and carts with it: $gone\n")
     out
 }
 
@@ -71,6 +86,7 @@ priv fn describe(e: fdb.directory.Error) -> str needs { fdb.Sys } {
         .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
         .IncompatibleLayer => "a directory exists with another layer",
         .AlreadyExists => "a directory already exists at the destination",
+        .CannotMoveBetweenPartitions => "a directory cannot leave its partition",
         .VersionTooNew(major, minor, patch) => "the directories were written by version $major.$minor.$patch",
         _ => "the directory layer refused the operation",
     }

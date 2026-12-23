@@ -28,6 +28,9 @@ pub enum Error {
     PrefixInUse
     /// `create_with_prefix` on a layer built without `allow_manual_prefixes`.
     ManualPrefixesDisabled
+    /// `create_with_prefix` of a path inside a directory partition: the layer of a partition
+    /// gives out every prefix itself.
+    ManualPrefixInPartition
     /// The root directory holds the layer's metadata: it cannot be moved.
     CannotMoveRoot
     /// The root directory holds the layer's metadata: it cannot be removed.
@@ -36,8 +39,12 @@ pub enum Error {
     MoveIntoItself
     /// `move_directory` to a path whose parent directory does not exist.
     ParentDoesNotExist
-    /// The path goes through a directory partition, which this version does not open yet.
-    PartitionUnsupported
+    /// `key`, `pack`, `unpack`, `range`, `contains` or `subspace` of a directory partition: the
+    /// root of a partition holds the partition's own directory layer, not application keys.
+    CannotUsePartitionAsSubspace
+    /// A move from one directory partition to another, or into or out of one: the prefixes of a
+    /// partition's directories all live under the partition's prefix.
+    CannotMoveBetweenPartitions
 }
 
 /// Run `body` in a transaction and commit it: `fdb.Database.transact` for this package's

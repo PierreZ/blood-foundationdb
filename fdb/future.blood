@@ -5,9 +5,9 @@
 ///
 /// On a cluster (`Sys.Live`), when the task is cancelled while it waits (a lost `race`, a cancelled
 /// scope), the wait destroys the future, which cancels the operation, and fails with
-/// `operation_cancelled` (1101). An error of the poller itself fails with `internal_error` (4100).
-/// A commit is the exception: see `CommitFuture`. In memory (`Sys.Memory`), futures are ready at
-/// once.
+/// `operation_cancelled` (1101). A commit is the exception: see `CommitFuture`. When the process
+/// is out of descriptors, the wait blocks its thread instead and cannot be cancelled (see below).
+/// In memory (`Sys.Memory`), futures are ready at once.
 ///
 /// # Waiting through a callback
 ///
@@ -52,6 +52,11 @@
 ///    became ready meanwhile.
 /// 6. Release: drop the waiter's reference. Never free the handoff directly: after a cancelled
 ///    park the callback may not have run yet.
+///
+/// Out of descriptors (for the signal in step 2 or the poller in step 3), the handoff signals
+/// through a condition variable (or its own descriptor) and the waiter blocks its thread on it
+/// in step 3: such a wait needs no new descriptor and still wakes at the stop, but it cannot be
+/// cancelled. Failing would fail the transaction with an error that is not retryable (#71).
 ///
 /// The callback's steps: set the signal, then drop its reference (freeing the handoff if the
 /// waiter is gone). A cancelled waiter never waits for the callback, so it finishes even when the
