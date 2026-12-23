@@ -1,0 +1,121 @@
+{
+  "nodes": {
+    "blood-nightly": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798050406,
+        "narHash": "sha256-BnWSA+8LBOULFd7YURdQUUw22sWglN0NIIXr9EjnwY4=",
+        "owner": "anomalyco",
+        "repo": "blood",
+        "rev": "8ff722f06a8181ef92418ea0b21fd1f00c88ec1b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anomalyco",
+        "ref": "dev",
+        "repo": "blood",
+        "type": "github"
+      }
+    },
+    "blood-nix": {
+      "inputs": {
+        "blood-nightly": "blood-nightly",
+        "flake-compat": "flake-compat",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "tree-sitter-blood": "tree-sitter-blood"
+      },
+      "locked": {
+        "lastModified": 1798053512,
+        "narHash": "sha256-DSabd+bQ8RIC/YQ7G5UlbWI3iz+Drp6gxkZLmjAZyvw=",
+        "owner": "sakompella",
+        "repo": "blood.nix",
+        "rev": "c5c26d15418da3750246526957ebe7665783ce66",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sakompella",
+        "repo": "blood.nix",
+        "type": "github"
+      }
+    },
+    "fdb-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797929778,
+        "narHash": "sha256-uKfYQK5MgZZDfM/ms3pww9Z6vYPn+aiE/AgU6H0lPfw=",
+        "owner": "foundationdb-rs",
+        "repo": "overlay",
+        "rev": "1ee10d2376dbd491bc1ded20b56b552b74125f81",
+        "type": "github"
+      },
+      "original": {
+        "owner": "foundationdb-rs",
+        "repo": "overlay",
+        "type": "github"
+      }
+    },
+    "flake-compat": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767039857,
+        "narHash": "sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns=",
+        "owner": "NixOS",
+        "repo": "flake-compat",
+        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "flake-compat",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797493581,
+        "narHash": "sha256-HMxPvn+E8xe2pPmMSAfY5wTMsLiTMo8adcwFCTZ0T9A=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "blood-nix": "blood-nix",
+        "fdb-overlay": "fdb-overlay",
+        "nixpkgs": "nixpkgs"
+      }
+    },
+    "tree-sitter-blood": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797937257,
+        "narHash": "sha256-5QUow1++wPsIuoDDuCIO/WQfLENPzgGqlgAFRE8BxIc=",
+        "owner": "anomalyco",
+        "repo": "tree-sitter-blood",
+        "rev": "53868306130cb4039580b2d12bf9d57684f93ab8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anomalyco",
+        "repo": "tree-sitter-blood",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
