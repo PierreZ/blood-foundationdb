@@ -74,7 +74,7 @@ network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009)
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial` | Small programs that show the client. |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `transfer` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -106,7 +106,13 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `db.run` retries the closure and the commit on retryable errors. The closure returns a `Result`
 (`try { ... }`), because Blood cannot forward a callback's failures to a concrete `fails` row and
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
-body that only writes.
+body that only writes. A body that returns `.Err` commits nothing.
+
+A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
+that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
+`transact` retries those, and stops on any other error without committing, as Python and Java
+do on an exception (`examples/transfer`). It is the one retry loop: `run`, `write`,
+`fdb.directory.run` and `fdb.recipes.run` call it.
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
@@ -176,6 +182,7 @@ blood run table.main
 blood run documents.main
 blood run vector.main
 blood run spatial.main
+blood run transfer.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and

@@ -1,0 +1,108 @@
+/// Move money between two accounts with `db.transact`, whose body fails with an error type of
+/// the program's own, `BankError`:
+///
+/// - `Fdb` holds FoundationDB errors: `transact` retries them, like `db.run`;
+/// - `Overdrawn` is the program's: the transaction stops, commits nothing, and `transact`
+///   returns it. The body has already debited one account when it finds out; that write is
+///   dropped.
+///
+/// Run it in the dev shell, with a cluster up: `blood run transfer.main`.
+namespace transfer
+
+/// Why a transfer failed.
+@derive(Copy, Eq)
+enum BankError {
+    Fdb(fdb.Error)
+    /// The account holds less than the amount.
+    Overdrawn(u64)
+}
+
+/// `transact` tells FoundationDB errors, which it retries, from the program's own.
+impl fdb.Failure for BankError {
+    fn from_fdb(e: fdb.Error) -> BankError { .Fdb(e) }
+    fn to_fdb(e: BankError) -> Option<fdb.Error> {
+        match e {
+            .Fdb(f) => .Some(f),
+            .Overdrawn(_) => .None,
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
+        let report = try { bank()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn bank() -> str needs { fdb.Sys } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("transfer")])
+    let ada = space.pack([fdb.tuple.Element.str("ada")])
+    let bob = space.pack([fdb.tuple.Element.str("bob")])
+    db.write { mut tr =>
+        tr.set(ada.view_of(), encode(100).view_of())
+        tr.set(bob.view_of(), encode(20).view_of())
+    }?
+
+    let out = ""
+    out.push(outcome("ada -> bob 30", transfer(db, ada.view_of(), bob.view_of(), 30))?)
+    out.push(outcome("bob -> ada 80", transfer(db, bob.view_of(), ada.view_of(), 80))?)
+    out.push("ada: ${balance(db, ada.view_of())?}, bob: ${balance(db, bob.view_of())?}\n")
+    out
+}
+
+/// Move `amount` from `from` to `to`, in one transaction.
+priv fn transfer(db: fdb.Database, from: [u8], to: [u8], amount: u64) -> Result<(), BankError> needs { fdb.Sys } {
+    db.transact { mut tr =>
+        try {
+            let have = read(tr, from)?
+            // Debit first, check after: an `Overdrawn` failure drops this write with the rest.
+            let left = if have < amount { 0 } else { have - amount }
+            tr.set(from, encode(left).view_of())
+            if have < amount { fail BankError.Overdrawn(have) }
+            let theirs = read(tr, to)?
+            tr.set(to, encode(theirs + amount).view_of())
+        }
+    }
+}
+
+/// Read a balance, failing with `BankError`.
+priv fn read(tr: fdb.Transaction, key: [u8]) -> u64 needs { fdb.Sys } fails { BankError } {
+    let v = tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    decode(v)
+}
+
+/// A line for the transfer `what`, or the FoundationDB error it hit.
+priv fn outcome(what: str, r: Result<(), BankError>) -> str needs { fdb.Sys } fails { fdb.Error } {
+    match r {
+        .Ok(()) => "$what: done\n",
+        .Err(.Overdrawn(have)) => "$what: refused, only $have there, nothing written\n",
+        .Err(.Fdb(e)) => fail e,
+    }
+}
+
+priv fn balance(db: fdb.Database, key: [u8]) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    decode(db.run { mut tr => try { tr.get(key)? } }?)
+}
+
+priv fn encode(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode(v: Option<Vec<u8>>) -> u64 {
+    let .Some(b) = v else { return 0 }
+    if b.len() != 8 { return 0 }
+    std.bytes.load_u64_le(b.view_of(), 0)
+}
