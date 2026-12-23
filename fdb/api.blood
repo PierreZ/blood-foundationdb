@@ -27,7 +27,7 @@ pub fn default_api_version() -> i32 needs { Sys } {
 /// API cannot redo a step, fails with the first error again. After `stop`, it fails with
 /// `NETWORK_CANNOT_BE_RESTARTED`.
 pub fn boot() needs { Sys } fails { Error } {
-    Sys.boot(0)?
+    Sys.boot(0, [])?
 }
 
 /// Select `api_version` instead of the default, then boot. It must be between `MIN_API_VERSION`
@@ -36,7 +36,7 @@ pub fn boot() needs { Sys } fails { Error } {
 /// it.
 pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {
     if api_version == 0 { fail Error { code: API_VERSION_NOT_SUPPORTED } }
-    Sys.boot(api_version)?
+    Sys.boot(api_version, [])?
 }
 
 /// Stop the network and wait for its thread. The network cannot start again in this process. A
@@ -48,4 +48,48 @@ pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {
 /// the databases, then stop.
 pub fn stop() needs { Sys } fails { Error } {
     Sys.stop()?
+}
+
+/// How to boot the client: an API version and the network options, for `boot_with`.
+///
+/// ```
+/// fdb.boot_with(fdb.BootConfig.new()
+///     .option(fdb.NetworkOption.trace_enable("/var/log/app"))
+///     .option(fdb.NetworkOption.trace_format("json")))?
+/// ```
+pub struct BootConfig {
+    /// 0: the version selected already, else `default_api_version()`.
+    priv api_version: i32
+    /// The options in order, each one as its code (i32), the length of its value (u32), both
+    /// little-endian, then the value: the encoding the C shim reads (`bfdb_boot`).
+    priv options: Vec<u8>
+}
+
+/// No options, and the default API version.
+pub fn BootConfig.new() -> BootConfig {
+    BootConfig { api_version: 0, options: [] }
+}
+
+/// Select `api_version` instead of the default (see `boot_with_version`).
+pub fn BootConfig.api_version(move c: BootConfig, api_version: i32) -> BootConfig {
+    BootConfig { api_version: api_version, options: c.options }
+}
+
+/// Apply `o` at boot, after the options before it.
+pub fn BootConfig.option(move c: BootConfig, o: NetworkOption) -> BootConfig {
+    let b = std.bytes.Bytes.from_vec(c.options)
+    b.push_u32_le(o.code.to_u32())
+    b.push_u32_le(o.value.len().to_u32())
+    b.push_bytes(o.value.view_of())
+    BootConfig { api_version: c.api_version, options: std.bytes.Bytes.into_vec(move b) }
+}
+
+/// Boot like `boot_with_version`, applying the network options of `config` between the
+/// selection of the API version and the setup of the network, which is the only time the C API
+/// takes them. Options are process-wide, like the network: once a boot set the network up, a
+/// boot with options fails with `NETWORK_ALREADY_SETUP` (a boot without options still succeeds).
+/// An option the C API refuses fails the boot with its error (say `INVALID_OPTION_VALUE`), and
+/// the boot can be tried again.
+pub fn boot_with(config: BootConfig) needs { Sys } fails { Error } {
+    Sys.boot(config.api_version, config.options.view_of())?
 }

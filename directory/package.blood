@@ -14,5 +14,6 @@ Package {
     // No C code of its own. Without this, once another workspace member depends on this package,
     // its tests may no longer provide `fdb.Cluster`, whose `fdb.Native` is an extern service
     // (blood 0.0.20).
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {}
 }

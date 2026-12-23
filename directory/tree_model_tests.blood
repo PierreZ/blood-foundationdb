@@ -1,0 +1,826 @@
+/// A model of the directory layer as a tree of paths (#37), checked against the real
+/// `DirectoryLayer` on the in-memory FoundationDB.
+///
+/// The model knows nothing of keys, prefixes or the allocator: its state is the set of
+/// directories that exist, each with its layer (none, a tag, or `partition`), and `expect` says
+/// what every operation answers and how it changes the tree, the way the Python bindings
+/// (`fdb/directory_impl.py`) behave. Errors are answers like any other, so opening a missing
+/// path, creating an existing one, moving a directory under itself or across a partition are
+/// legal steps whose answer is the error.
+///
+/// Two checks drive the real layer from that model:
+///
+/// - `verify.Spec.conform` walks every reachable tree of up to three directories over the names
+///   `a` and `b`, two levels deep, and replays every operation from every one of them on a
+///   fresh database. Each step must give the model's answer, leave the tree the model expects
+///   (as `exists` and `open` see it), and pass `audit`;
+/// - a property runs long random sequences over three names and three levels in one database,
+///   with the same checks after every step.
+///
+/// `audit` is what the model cannot see: no directory's prefix is a prefix of another's
+/// (except a partition's, which holds its directories), and every key in the database belongs
+/// to a live directory (its link, its layer, its contents) or to the metadata of a directory
+/// layer (version, allocator). A removed directory that left a key behind fails it.
+namespace fdb.directory
+
+/// A path of up to three names, each an index into `NAMES`.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Path {
+    priv len: u8
+    priv n0: u8
+    priv n1: u8
+    priv n2: u8
+}
+
+priv fn root_path() -> Path { Path { len: 0, n0: 0, n1: 0, n2: 0 } }
+
+priv fn name_at(p: Path, i: u8) -> u8 {
+    if i == 0 { p.n0 } else if i == 1 { p.n1 } else { p.n2 }
+}
+
+/// `p` with `n` appended.
+priv fn child_path(p: Path, n: u8) -> Path {
+    let c = p
+    if p.len == 0 { c.n0 = n } else if p.len == 1 { c.n1 = n } else { c.n2 = n }
+    c.len = p.len + 1
+    c
+}
+
+/// The first `k` names of `p`.
+priv fn take_path(p: Path, k: u8) -> Path {
+    let q = root_path()
+    for i in 0..k.to_u64() { q = child_path(q, name_at(p, i.to_u8())) }
+    q
+}
+
+/// Whether `p` is `q` or under it.
+priv fn is_under(p: Path, q: Path) -> bool {
+    p.len >= q.len && take_path(p, q.len) == q
+}
+
+/// `q`, which is under `old`, moved under `new`.
+priv fn graft(q: Path, old: Path, new: Path) -> Path {
+    let r = new
+    for i in old.len.to_u64()..q.len.to_u64() { r = child_path(r, name_at(q, i.to_u8())) }
+    r
+}
+
+priv fn name_str(n: u8) -> str {
+    match n {
+        0 => "a",
+        1 => "b",
+        _ => "c",
+    }
+}
+
+priv fn path_strs(p: Path) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..p.len.to_u64() { out.push(name_str(name_at(p, i.to_u8()))) }
+    out
+}
+
+priv fn show_path(p: Path) -> str {
+    if p.len == 0 { return "/" }
+    let s = ""
+    for i in 0..p.len.to_u64() { s = "$s/${name_str(name_at(p, i.to_u8()))}" }
+    s
+}
+
+/// The paths a run may name: `names` names per level, `depth` levels, at most `max_dirs`
+/// directories at once.
+@derive(Eq, Hash, Copy)
+priv struct Universe {
+    priv names: u8
+    priv depth: u8
+    priv max_dirs: u64
+}
+
+/// The bit of a non-root path in a `Tree` mask.
+priv fn bit(u: Universe, p: Path) -> u64 {
+    let n = u.names.to_u64()
+    let i: u64 = if p.len == 1 {
+        p.n0.to_u64()
+    } else if p.len == 2 {
+        n + p.n0.to_u64() * n + p.n1.to_u64()
+    } else {
+        n + n * n + (p.n0.to_u64() * n + p.n1.to_u64()) * n + p.n2.to_u64()
+    }
+    1u64 << i
+}
+
+/// Every non-root path of `u`, parents before their children.
+priv fn all_paths(u: Universe) -> Vec<Path> {
+    let out: Vec<Path> = []
+    let level: Vec<Path> = [root_path()]
+    for _ in 0..u.depth.to_u64() {
+        let next: Vec<Path> = []
+        for p in level {
+            for n in 0..u.names.to_u64() { next.push(child_path(p, n.to_u8())) }
+        }
+        for p in next { out.push(p) }
+        level = next
+    }
+    out
+}
+
+/// The root, then every other path of `u`.
+priv fn paths_with_root(u: Universe) -> Vec<Path> {
+    let out: Vec<Path> = [root_path()]
+    for p in all_paths(u) { out.push(p) }
+    out
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Layer { Plain, Tagged, Partition }
+
+priv fn layer_bytes(l: Layer) -> Vec<u8> {
+    match l {
+        .Plain => [],
+        .Tagged => [0x74u8, 0x61, 0x67],
+        .Partition => [0x70u8, 0x61, 0x72, 0x74, 0x69, 0x74, 0x69, 0x6f, 0x6e],
+    }
+}
+
+priv fn layer_name(l: Layer) -> str {
+    match l {
+        .Plain => "plain",
+        .Tagged => "tag",
+        .Partition => "partition",
+    }
+}
+
+/// The directories that exist, as masks of `bit`s, and their layers.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Tree {
+    priv dirs: u64
+    priv tagged: u64
+    priv parts: u64
+}
+
+priv fn empty_tree() -> Tree { Tree { dirs: 0, tagged: 0, parts: 0 } }
+
+/// Whether `p` exists; the root always does.
+priv fn has(u: Universe, t: Tree, p: Path) -> bool {
+    p.len == 0 || t.dirs & bit(u, p) != 0
+}
+
+priv fn layer_of(u: Universe, t: Tree, p: Path) -> Layer {
+    if p.len == 0 { return .Plain }
+    let b = bit(u, p)
+    if t.parts & b != 0 { .Partition } else if t.tagged & b != 0 { .Tagged } else { .Plain }
+}
+
+priv fn with_dir(u: Universe, t: Tree, p: Path, l: Layer) -> Tree {
+    let b = bit(u, p)
+    let n = t
+    n.dirs = n.dirs | b
+    n.tagged = n.tagged & ~b
+    n.parts = n.parts & ~b
+    if l is .Tagged { n.tagged = n.tagged | b }
+    if l is .Partition { n.parts = n.parts | b }
+    n
+}
+
+/// `t` without `p` and everything under it.
+priv fn without(u: Universe, t: Tree, p: Path) -> Tree {
+    let n = t
+    for q in all_paths(u) {
+        if is_under(q, p) {
+            let b = bit(u, q)
+            n.dirs = n.dirs & ~b
+            n.tagged = n.tagged & ~b
+            n.parts = n.parts & ~b
+        }
+    }
+    n
+}
+
+priv fn count_dirs(t: Tree) -> u64 {
+    let c: u64 = 0
+    let m = t.dirs
+    while m != 0 {
+        c += m & 1
+        m = m >> 1
+    }
+    c
+}
+
+/// A directory operation, as `run_act` performs it in its own transaction.
+@derive(Eq, Ord, Hash, Copy)
+priv enum Act {
+    Create(Path, Layer),
+    CreateOrOpen(Path, Layer),
+    Open(Path, Layer),
+    Exists(Path),
+    List(Path),
+    Remove(Path),
+    Move(Path, Path),
+}
+
+priv fn show_act(a: Act) -> str {
+    match a {
+        .Create(p, l) => "create ${show_path(p)} ${layer_name(l)}",
+        .CreateOrOpen(p, l) => "create_or_open ${show_path(p)} ${layer_name(l)}",
+        .Open(p, l) => "open ${show_path(p)} ${layer_name(l)}",
+        .Exists(p) => "exists ${show_path(p)}",
+        .List(p) => "list ${show_path(p)}",
+        .Remove(p) => "remove ${show_path(p)}",
+        .Move(p, q) => "move ${show_path(p)} ${show_path(q)}",
+    }
+}
+
+/// Answers are compared as text: `ok(layer)`, `true`, `false`, `names(a,b)`, `done` or
+/// `err(Name)`.
+priv fn err_answer(e: Error) -> str { "err(${error_name(e)})" }
+
+priv fn error_name(e: Error) -> str {
+    match e {
+        .Fdb(f) => "Fdb(${f.code})",
+        .InvalidMetadata => "InvalidMetadata",
+        .Random(_) => "Random",
+        .AlreadyExists => "AlreadyExists",
+        .DoesNotExist => "DoesNotExist",
+        .IncompatibleLayer => "IncompatibleLayer",
+        .CannotOpenRoot => "CannotOpenRoot",
+        .VersionTooNew(_, _, _) => "VersionTooNew",
+        .PrefixNotEmpty => "PrefixNotEmpty",
+        .PrefixInUse => "PrefixInUse",
+        .ManualPrefixesDisabled => "ManualPrefixesDisabled",
+        .ManualPrefixInPartition => "ManualPrefixInPartition",
+        .CannotMoveRoot => "CannotMoveRoot",
+        .CannotRemoveRoot => "CannotRemoveRoot",
+        .MoveIntoItself => "MoveIntoItself",
+        .ParentDoesNotExist => "ParentDoesNotExist",
+        .CannotUsePartitionAsSubspace => "CannotUsePartitionAsSubspace",
+        .CannotMoveBetweenPartitions => "CannotMoveBetweenPartitions",
+    }
+}
+
+priv fn opened(l: Layer) -> str { "ok(${layer_name(l)})" }
+
+priv fn names_answer(names: Vec<str>) -> str { "names(${std.text.join(names, ",")})" }
+
+/// The planted bugs of the tree model and of the code it drives.
+@derive(Eq, Hash, Copy)
+priv enum TreeBug {
+    None,
+    /// The model forgets that `remove` takes the subdirectories with it.
+    ShallowRemove,
+    /// The model lets a directory move into a partition.
+    MoveIntoPartition,
+    /// The code under test leaves a key behind under every directory it removes.
+    LeakOnRemove,
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------------------------
+
+/// What `a` answers on `t` and the tree it leaves; `.None` when the result does not fit in `u`
+/// (a move that would push a subdirectory below the deepest level).
+priv fn expect(u: Universe, bug: TreeBug, t: Tree, a: Act) -> Option<(str, Tree)> {
+    match a {
+        .Create(p, l) => .Some(create_or_open_model(u, t, p, l, true, false)),
+        .CreateOrOpen(p, l) => .Some(create_or_open_model(u, t, p, l, true, true)),
+        .Open(p, l) => .Some(create_or_open_model(u, t, p, l, false, true)),
+        .Exists(p) => .Some((if has(u, t, p) { "true" } else { "false" }, t)),
+        .List(p) => {
+            if !has(u, t, p) { return .Some((err_answer(.DoesNotExist), t)) }
+            let names: Vec<str> = []
+            if p.len < u.depth {
+                for n in 0..u.names.to_u64() {
+                    if has(u, t, child_path(p, n.to_u8())) { names.push(name_str(n.to_u8())) }
+                }
+            }
+            .Some((names_answer(names), t))
+        },
+        .Remove(p) => {
+            if p.len == 0 { return .Some((err_answer(.CannotRemoveRoot), t)) }
+            if !has(u, t, p) { return .Some((err_answer(.DoesNotExist), t)) }
+            if bug is .ShallowRemove {
+                let n = t
+                let b = bit(u, p)
+                n.dirs = n.dirs & ~b
+                n.tagged = n.tagged & ~b
+                n.parts = n.parts & ~b
+                return .Some(("done", n))
+            }
+            .Some(("done", without(u, t, p)))
+        },
+        .Move(old, new) => move_model(u, bug, t, old, new, 0),
+    }
+}
+
+/// `create_or_open`, `create` (`allow_open` false) and `open` (`allow_create` false). Missing
+/// parents are created with no layer. A partition on the path changes nothing here: the
+/// partition's own layer answers the same way.
+priv fn create_or_open_model(u: Universe, t: Tree, p: Path, l: Layer, allow_create: bool, allow_open: bool) -> (str, Tree) {
+    if p.len == 0 { return (err_answer(.CannotOpenRoot), t) }
+    if has(u, t, p) {
+        if !allow_open { return (err_answer(.AlreadyExists), t) }
+        let have = layer_of(u, t, p)
+        if !(l is .Plain) && l != have { return (err_answer(.IncompatibleLayer), t) }
+        return (opened(have), t)
+    }
+    if !allow_create { return (err_answer(.DoesNotExist), t) }
+    let n = t
+    for k in 1..p.len.to_u64() {
+        let q = take_path(p, k.to_u8())
+        if !has(u, n, q) { n = with_dir(u, n, q, .Plain) }
+    }
+    (opened(l), with_dir(u, n, p, l))
+}
+
+/// Where a lookup of `p` from the layer rooted at depth `base` stops: at the first missing
+/// directory, at the first partition before the end of `p`, or at `p` itself.
+@derive(Eq, Copy)
+priv enum Stop { Missing, Partition(u8), Found }
+
+priv fn lookup(u: Universe, t: Tree, p: Path, base: u8) -> Stop {
+    for i in base.to_u64()..p.len.to_u64() {
+        let q = take_path(p, (i + 1).to_u8())
+        if !has(u, t, q) { return .Missing }
+        if i + 1 < p.len.to_u64() && layer_of(u, t, q) is .Partition { return .Partition((i + 1).to_u8()) }
+    }
+    .Found
+}
+
+/// `move_directory(old, new)` in the layer rooted at depth `base` (a partition's layer when
+/// `base` > 0). A move between two layers is refused; a move inside a partition is made by the
+/// partition's layer.
+priv fn move_model(u: Universe, bug: TreeBug, t: Tree, old: Path, new: Path, base: u8) -> Option<(str, Tree)> {
+    if old.len == base { return .Some((err_answer(.CannotMoveRoot), t)) }
+    if is_under(new, old) { return .Some((err_answer(.MoveIntoItself), t)) }
+    let so = lookup(u, t, old, base)
+    let sn = lookup(u, t, new, base)
+    if so is .Missing { return .Some((err_answer(.DoesNotExist), t)) }
+    let old_in = so is .Partition(_)
+    let new_in = sn is .Partition(_)
+    if (old_in || new_in) && !(bug is .MoveIntoPartition && !old_in) {
+        if so is .Partition(d) {
+            if sn == so && is_under(new, take_path(old, d)) { return move_model(u, bug, t, old, new, d) }
+        }
+        return .Some((err_answer(.CannotMoveBetweenPartitions), t))
+    }
+    if sn is .Found { return .Some((err_answer(.AlreadyExists), t)) }
+    if !has(u, t, take_path(new, new.len - 1)) { return .Some((err_answer(.ParentDoesNotExist), t)) }
+    // The subtree keeps its layers; it must still fit in `u`.
+    let n = without(u, t, old)
+    for q in all_paths(u) {
+        if is_under(q, old) && has(u, t, q) {
+            if q.len - old.len + new.len > u.depth { return .None }
+            n = with_dir(u, n, graft(q, old, new), layer_of(u, t, q))
+        }
+    }
+    .Some((opened(layer_of(u, t, old)), n))
+}
+
+/// Every operation a run may try on `t`: all of them, except creations past `max_dirs` and
+/// moves that do not fit.
+priv fn offered(u: Universe, bug: TreeBug, t: Tree, mut out: Vec<Act>) {
+    let layers: Vec<Layer> = [.Plain, .Tagged, .Partition]
+    let paths = paths_with_root(u)
+    let candidates: Vec<Act> = []
+    for p in paths {
+        for l in layers {
+            candidates.push(.Create(p, l))
+            candidates.push(.CreateOrOpen(p, l))
+            candidates.push(.Open(p, l))
+        }
+        candidates.push(.Exists(p))
+        candidates.push(.List(p))
+        candidates.push(.Remove(p))
+        for q in paths { candidates.push(.Move(p, q)) }
+    }
+    for a in candidates {
+        if expect(u, bug, t, a) is .Some((_, n)) {
+            if count_dirs(n) <= u.max_dirs { out.push(a) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TreeModel {
+    priv u: Universe
+    priv bug: TreeBug
+}
+
+impl verify.Model<Tree, Act> for TreeModel {
+    fn init(_m: Self, mut out: Vec<Tree>) { out.push(empty_tree()) }
+    fn actions(m: Self, s: Tree, mut out: Vec<Act>) { offered(m.u, m.bug, s, mut out) }
+    fn step(m: Self, s: Tree, a: Act) -> Option<Tree> {
+        let .Some((_, n)) = expect(m.u, m.bug, s, a) else { return .None }
+        .Some(n)
+    }
+}
+
+impl verify.Named<Act> for TreeModel {
+    fn action_name(_m: Self, a: Act) -> str { show_act(a) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The code under test.
+// ---------------------------------------------------------------------------------------------
+
+priv fn open_memory_db() -> fdb.Database needs { fdb.Sys } fails { Error } {
+    fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// The key every directory opened by a run holds, so that `audit` sees its contents go.
+priv fn contents_key(prefix: [u8]) -> Vec<u8> {
+    let k = prefix.to_vec()
+    k.push(0x01)
+    k
+}
+
+/// The answer of a directory output for path `p`, checking that it is the kind its layer says.
+priv fn output_answer(o: DirectoryOutput, p: Path) -> str {
+    let l = layer_from_bytes(o.layer().view_of())
+    if o.is_partition() != (l is .Partition) { return "wrong-kind(${show_path(p)})" }
+    if o.path() != path_strs(p) { return "wrong-path(${std.text.join(o.path(), "/")})" }
+    opened(l)
+}
+
+priv fn layer_from_bytes(b: [u8]) -> Layer {
+    if b.eq(PARTITION) { .Partition } else if b.is_empty() { .Plain } else { .Tagged }
+}
+
+/// Perform `a` on `dl` in its own transaction and give its answer. A directory it opens gets a
+/// key of contents.
+priv fn run_act(dl: DirectoryLayer, db: fdb.Database, a: Act, bug: TreeBug) -> str needs { fdb.Sys, std.sys.Random } {
+    let r: Result<str, Error> = match a {
+        .Create(p, l) => try { opened_answer(db, dl.create_db(db, path_strs(p).view_of(), layer_bytes(l).view_of())?, p)? },
+        .CreateOrOpen(p, l) => try { opened_answer(db, dl.create_or_open_db(db, path_strs(p).view_of(), layer_bytes(l).view_of())?, p)? },
+        .Open(p, l) => try { opened_answer(db, dl.open_db(db, path_strs(p).view_of(), layer_bytes(l).view_of())?, p)? },
+        .Exists(p) => try { bool_answer(dl.exists_db(db, path_strs(p).view_of())?) },
+        .List(p) => try { names_answer(dl.list_db(db, path_strs(p).view_of())?) },
+        .Remove(p) => try remove_answer(dl, db, p, bug),
+        .Move(old, new) => try { output_answer(dl.move_directory_db(db, path_strs(old).view_of(), path_strs(new).view_of())?, new) },
+    }
+    match r {
+        .Ok(s) => s,
+        .Err(e) => err_answer(e),
+    }
+}
+
+priv fn bool_answer(b: bool) -> str { if b { "true" } else { "false" } }
+
+priv fn opened_answer(db: fdb.Database, o: DirectoryOutput, p: Path) -> str needs { fdb.Sys } fails { Error } {
+    if !o.is_partition() {
+        let k = contents_key(raw_prefix(o).view_of())
+        lift_write(db, k.view_of())?
+    }
+    output_answer(o, p)
+}
+
+priv fn lift_write(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { Error } {
+    db.write { mut tr => tr.set(key, []) } catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+priv fn remove_answer(dl: DirectoryLayer, db: fdb.Database, p: Path, bug: TreeBug) -> str needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let prefix: Vec<u8> = if bug is .LeakOnRemove && p.len > 0 && dl.exists_db(db, path_strs(p).view_of())? {
+        raw_prefix(dl.open_db(db, path_strs(p).view_of(), [])?)
+    } else { [] }
+    dl.remove_db(db, path_strs(p).view_of())?
+    if !prefix.is_empty() { lift_write(db, contents_key(prefix.view_of()).view_of())? }
+    "done"
+}
+
+/// The directories the real layer shows: which paths `open` finds, with their layer and
+/// prefix, parents before their children.
+priv struct Seen {
+    tree: Tree
+    paths: Vec<Path>
+    prefixes: Vec<Vec<u8>>
+}
+
+priv fn observe(u: Universe, dl: DirectoryLayer, db: fdb.Database) -> Seen needs { fdb.Sys, std.sys.Random } fails { Error } {
+    run(db) { mut tr => try observe_in(u, dl, tr) }?
+}
+
+/// `observe`, in one transaction.
+priv fn observe_in(u: Universe, dl: DirectoryLayer, tr: fdb.Transaction) -> Seen needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let seen = Seen { tree: empty_tree(), paths: [], prefixes: [] }
+    for p in all_paths(u) {
+        // Below a missing directory, nothing exists.
+        if p.len > 1 && !has(u, seen.tree, take_path(p, p.len - 1)) { continue }
+        let r: Result<DirectoryOutput, Error> = try dl.open(tr, path_strs(p).view_of(), [])
+        match r {
+            .Ok(o) => {
+                seen.tree = with_dir(u, seen.tree, p, layer_from_bytes(o.layer().view_of()))
+                seen.paths.push(p)
+                seen.prefixes.push(raw_prefix(o))
+            },
+            .Err(.DoesNotExist) => {},
+            .Err(e) => fail e,
+        }
+    }
+    seen
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for x in b {
+        let hi = (x >> 4).to_u64()
+        let lo = (x & 0x0f).to_u64()
+        s = "$s${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+    }
+    s
+}
+
+/// A key that must hold `value`, and the directory it belongs to.
+priv struct Expected {
+    key: Vec<u8>
+    value: Vec<u8>
+    what: str
+    seen: bool
+}
+
+/// The node prefix of the layer that holds `p`: the default layer's `0xFE`, or `prefix + 0xFE`
+/// of the innermost partition above `p`.
+priv fn layer_nodes(u: Universe, t: Tree, prefixes: [Vec<u8>], paths: [Path], p: Path) -> (Vec<u8>, u8) {
+    let nodes: Vec<u8> = [0xfeu8]
+    let base: u8 = 0
+    for i in 0..paths.len() {
+        let q = paths[i]
+        if q.len < p.len && is_under(p, q) && layer_of(u, t, q) is .Partition && q.len >= base {
+            nodes = prefixes[i].clone()
+            nodes.push(0xfe)
+            base = q.len
+        }
+    }
+    (nodes, base)
+}
+
+/// The root node of the layer whose node prefix is `nodes`.
+priv fn root_node_of(nodes: [u8]) -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_bytes(nodes).sub([.Bytes(nodes.to_vec())])
+}
+
+/// What the model cannot see: the prefixes and the keys of the directories in `t`, which the
+/// real layer shows. An empty answer when all is well, else what is wrong.
+priv fn audit(u: Universe, db: fdb.Database, seen: Seen) -> str needs { fdb.Sys } fails { Error } {
+    let t = seen.tree
+    let paths = seen.paths.view_of()
+    let prefixes = seen.prefixes.view_of()
+    // Prefixes: disjoint, except a partition's, which holds the prefixes of its directories.
+    for i in 0..paths.len() {
+        for j in 0..paths.len() {
+            if i == j { continue }
+            let inside = is_under(paths[j], paths[i]) && layer_of(u, t, paths[i]) is .Partition
+            let pi = prefixes[i].view_of()
+            let pj = prefixes[j].view_of()
+            let nested = pj.len() >= pi.len() && pj[0..pi.len()].eq(pi)
+            if nested != inside { return "prefix of ${show_path(paths[i])} vs ${show_path(paths[j])}: ${hex(pi)} ${hex(pj)}" }
+        }
+    }
+    // Keys: every key of the database is expected, or metadata of a layer.
+    let expected: Vec<Expected> = []
+    let metadata: Vec<fdb.tuple.Subspace> = [root_node_of([0xfeu8])]
+    for i in 0..paths.len() {
+        let p = paths[i]
+        let (nodes, base) = layer_nodes(u, t, prefixes, paths, p)
+        let node_space = fdb.tuple.Subspace.from_bytes(nodes.view_of())
+        let parent: fdb.tuple.Subspace = if p.len == base + 1 {
+            root_node_of(nodes.view_of())
+        } else {
+            let pp = take_path(p, p.len - 1)
+            let k = 0
+            for j in 0..paths.len() { if paths[j] == pp { k = j } }
+            node_space.sub([.Bytes(prefixes[k].clone())])
+        }
+        let node = node_space.sub([.Bytes(prefixes[i].clone())])
+        let last = name_str(name_at(p, p.len - 1))
+        expected.push(Expected { key: parent.pack([.Int(SUBDIRS), .String(last)]), value: prefixes[i].clone(), what: "link of ${show_path(p)}", seen: false })
+        expected.push(Expected { key: node.pack([fdb.tuple.Element.bytes(b"layer")]), value: layer_bytes(layer_of(u, t, p)), what: "layer of ${show_path(p)}", seen: false })
+        if layer_of(u, t, p) is .Partition {
+            let inner = prefixes[i].clone()
+            inner.push(0xfe)
+            metadata.push(root_node_of(inner.view_of()))
+        }
+    }
+    let rows = db.run { mut tr => try { tr.get_range_keys([], [0xffu8], fdb.RangeOptions {})? } } catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    for row in rows {
+        let k = row.key.view_of()
+        let known = false
+        for i in 0..expected.len() {
+            if expected[i].key.view_of().eq(k) {
+                if !expected[i].value.view_of().eq(row.value.view_of()) { return "${expected[i].what} holds ${hex(row.value.view_of())}" }
+                expected[i].seen = true
+                known = true
+            }
+        }
+        if known { continue }
+        // Contents of a live, non-partition directory.
+        for i in 0..paths.len() {
+            if !(layer_of(u, t, paths[i]) is .Partition) && contents_key(prefixes[i].view_of()).view_of().eq(k) { known = true }
+        }
+        // The version and the allocator of a directory layer.
+        for m in metadata {
+            if m.pack([fdb.tuple.Element.bytes(b"version")]).view_of().eq(k) || m.sub([fdb.tuple.Element.bytes(b"hca")]).contains(k) { known = true }
+        }
+        if !known { return "stray key ${hex(k)}" }
+    }
+    for e in expected {
+        if !e.seen { return "missing ${e.what}" }
+    }
+    ""
+}
+
+/// What a replay found: the answer of the last operation, the tree the layer shows, and what
+/// `audit` found wrong (empty when nothing).
+priv struct Replay {
+    answer: str
+    tree: Tree
+    problem: str
+}
+
+/// Perform `history` on a fresh default directory layer.
+priv fn replay(u: Universe, history: [Act], bug: TreeBug) -> Replay needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = open_memory_db()?
+    defer db.close()
+    let dl = DirectoryLayer.default()
+    let answer = ""
+    for a in history { answer = run_act(dl, db, a, bug) }
+    let seen = observe(u, dl, db)?
+    let problem = audit(u, db, seen)?
+    Replay { answer, tree: seen.tree, problem }
+}
+
+/// The real layer, replayed from scratch on a fresh in-memory database at each step: a `Sut`
+/// cannot keep a database open between steps, since its methods have no effects.
+priv struct TreeSut {
+    priv m: TreeModel
+    priv history: Vec<Act>
+    /// The model's tree, to know the answer each step must give.
+    priv model: Tree
+    priv seen: Tree
+    /// The trees of the histories already replayed and checked. Every edge out of a state
+    /// replays the path to that state first; a replay is deterministic (fresh database, fixed
+    /// random source), so the path's steps need not run again.
+    priv checked: Map<Vec<Act>, Tree>
+}
+
+impl verify.Sut<Tree, Act> for TreeSut {
+    fn reset(mut sut: Self) {
+        sut.history = []
+        sut.model = empty_tree()
+        sut.seen = empty_tree()
+    }
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        let .Some((want, next)) = expect(sut.m.u, sut.m.bug, sut.model, a) else { fail verify.Refused {} }
+        sut.history.push(a)
+        if sut.checked.get_cloned(sut.history.clone()) is .Some(t) {
+            sut.model = next
+            sut.seen = t
+            return
+        }
+        let u = sut.m.u
+        let bug = sut.m.bug
+        let h = sut.history.clone()
+        let r: Result<Replay, Error> = provide { fdb.Sys.Memory, std.sys.Random.Fixed } { try replay(u, h.view_of(), bug) }
+        let got = match r {
+            .Ok(g) => g,
+            .Err(e) => {
+                dbg("${show_act(a)}: the replay failed with ${error_name(e)}")
+                fail verify.Refused {}
+            },
+        }
+        if got.answer != want {
+            dbg("${show_act(a)}: expected ${want}, got ${got.answer}")
+            fail verify.Refused {}
+        }
+        if !got.problem.is_empty() {
+            dbg("${show_act(a)}: ${got.problem}")
+            fail verify.Refused {}
+        }
+        sut.model = next
+        sut.seen = got.tree
+        sut.checked.insert(h, got.tree)
+    }
+    fn observe(sut: Self) -> Tree { sut.seen }
+}
+
+priv fn small() -> Universe { Universe { names: 2, depth: 2, max_dirs: 3 } }
+
+priv fn tree_spec(m: TreeModel) -> verify.Spec<TreeModel, Tree, Act, verify.Exact<TreeModel, Tree>> {
+    verify.spec<TreeModel, Tree, Act>(m)
+}
+
+/// Explore `m`, then replay every edge against the code.
+priv fn try_conform(m: TreeModel) -> verify.Proof<Act> {
+    let sp = tree_spec(m)
+    let found = sp.try_explore(.{ name: "tree", deadlock: false })
+    if !(found.verdict is .Proved { .. }) { return found.verdict }
+    let sut = TreeSut { m, history: [], model: empty_tree(), seen: empty_tree(), checked: Map.new() }
+    sp.try_conform(found.space, mut sut, .{ name: "tree" })
+}
+
+test "the directory layer conforms to the tree model on every small tree" {
+    let m = TreeModel { u: small(), bug: .None }
+    let sp = tree_spec(m)
+    let found = sp.explore(.{ name: "tree", deadlock: false })
+        assert found.states_len() > 100
+    let sut = TreeSut { m, history: [], model: empty_tree(), seen: empty_tree(), checked: Map.new() }
+    sp.conform(found, mut sut, .{ name: "tree" })
+}
+
+test "the tree conformance catches one planted bug per check" {
+    verify.assert_all_break([
+        verify.breaks("remove keeps the subdirectories", try_conform(TreeModel { u: small(), bug: .ShallowRemove }), .{ kind: .Some(.ConformDrift) }),
+        verify.breaks("a directory moves into a partition", try_conform(TreeModel { u: small(), bug: .MoveIntoPartition }), .{ kind: .Some(.ConformRefused) }),
+        verify.breaks("remove leaves a key behind", try_conform(TreeModel { u: small(), bug: .LeakOnRemove }), .{ kind: .Some(.ConformRefused) }),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Long random sequences.
+// ---------------------------------------------------------------------------------------------
+
+priv fn large() -> Universe { Universe { names: 3, depth: 3, max_dirs: 12 } }
+
+/// A path to act on: half the time one that exists or a child of one, so that runs build deep
+/// trees instead of mostly missing paths.
+priv fn draw_path(u: Universe, t: Tree, mut tape: std.Tape) -> Path {
+    let all = paths_with_root(u)
+    if tape.bool() {
+        let near: Vec<Path> = []
+        for p in all {
+            if p.len > 0 && has(u, t, take_path(p, p.len - 1)) { near.push(p) }
+        }
+        if !near.is_empty() { return near[tape.pick(near.len())] }
+    }
+    all[tape.pick(all.len())]
+}
+
+priv fn draw_act(u: Universe, t: Tree, mut tape: std.Tape) -> Act {
+    let layers: Vec<Layer> = [.Plain, .Tagged, .Partition]
+    let p = draw_path(u, t, mut tape)
+    match tape.pick(8) {
+        0 => .Create(p, layers[tape.pick(3)]),
+        1 => .CreateOrOpen(p, layers[tape.pick(3)]),
+        2 => .Open(p, layers[tape.pick(3)]),
+        3 => .Exists(p),
+        4 => .List(p),
+        5 => .Remove(p),
+        _ => .Move(p, draw_path(u, t, mut tape)),
+    }
+}
+
+/// Up to `n` operations that fit in `u`, drawn while following the model.
+priv fn draw_run(u: Universe, n: u64, mut tape: std.Tape) -> Vec<Act> {
+    let t = empty_tree()
+    let out: Vec<Act> = []
+    for _ in 0..n {
+        let a = draw_act(u, t, mut tape)
+        if expect(u, .None, t, a) is .Some((_, next)) {
+            if count_dirs(next) <= u.max_dirs {
+                out.push(a)
+                t = next
+            }
+        }
+    }
+    out
+}
+
+/// Perform `acts` in one database, checking every answer, the tree and `audit` after each
+/// step: empty when all is well, else what went wrong.
+priv fn check_run(u: Universe, acts: [Act]) -> str needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = open_memory_db()?
+    defer db.close()
+    let dl = DirectoryLayer.default()
+    let t = empty_tree()
+    for a in acts {
+        let .Some((want, next)) = expect(u, .None, t, a) else { return "${show_act(a)} does not fit" }
+        let got = run_act(dl, db, a, .None)
+        if got != want { return "${show_act(a)}: expected ${want}, got ${got}" }
+        t = next
+        let seen = observe(u, dl, db)?
+        if seen.tree != t { return "${show_act(a)}: the layer shows another tree" }
+        let problem = audit(u, db, seen)?
+        if !problem.is_empty() { return "${show_act(a)}: ${problem}" }
+    }
+    ""
+}
+
+priv fn show_run(acts: [Act]) -> str {
+    let parts: Vec<str> = []
+    for a in acts { parts.push(show_act(a)) }
+    std.text.join(parts, "; ")
+}
+
+test "long random sequences agree with the tree model" {
+    let u = large()
+    verify.property(.{ seed: 37, trials: 200, name: "tree-sequences" }) { mut tape =>
+        let acts = draw_run(u, 40, mut tape)
+        let r: Result<str, Error> = provide { fdb.Sys.Memory, std.sys.Random.Fixed } { try check_run(u, acts.view_of()) }
+        let problem = match r {
+            .Ok(p) => p,
+            .Err(e) => "failed with ${error_name(e)}",
+        }
+        tape.show("run", show_run(acts.view_of()))
+        tape.show("problem", problem)
+        problem.is_empty()
+    }
+}

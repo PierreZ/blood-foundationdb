@@ -32,6 +32,12 @@ pub const API_VERSION_NOT_SUPPORTED: i32 = 2203
 pub const UNSUPPORTED_OPERATION: i32 = 2108
 /// A boot after `stop`.
 pub const NETWORK_CANNOT_BE_RESTARTED: i32 = 2025
+/// A boot with network options once the network is set up (`boot_with`).
+pub const NETWORK_ALREADY_SETUP: i32 = 2009
+/// An option code the C API does not know.
+pub const INVALID_OPTION: i32 = 2007
+/// An option value the C API refuses.
+pub const INVALID_OPTION_VALUE: i32 = 2006
 
 /// Fail with `Error { code }` when `code` is not zero.
 pub fn check(code: i32) fails { Error } {
