@@ -20,20 +20,26 @@ pub enum Error {
     Superseded
 }
 
-/// Run `body` in a transaction and commit it, retrying FoundationDB errors as `fdb.Database.run`
-/// does. Recipe operations fail with `Error`, which `fdb.Database.run` cannot see through, so code
-/// that calls them in a retry loop uses this one: `fdb.recipes.run(db) { mut tr => try {
-/// blob.read(tr)? } }`.
+/// Run `body` in a transaction and commit it: `fdb.Database.transact` for this package's
+/// `Error`, failing with it. Operations of this package fail with `Error`, so code that calls
+/// them in a retry loop uses this one:
+/// `fdb.recipes.run(db) { mut tr => try { blob.read(tr)? } }`.
+/// FoundationDB errors (`Fdb`) are retried as `fdb.Database.run` retries them; a body that fails
+/// with any other `Error` commits nothing, and `run` fails with that error.
 pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>) -> T needs { fdb.Sys } fails { Error } {
-    let tr = lift_create(db)?
-    defer tr.close()
-    loop {
-        match body(mut tr) {
-            .Ok(v) => {
-                let committed: Result<(), fdb.Error> = try tr.commit()
-                if committed is .Err(e) { retry_commit(tr, e)? } else { return v }
-            }
-            .Err(e) => retry_recipe(tr, e)?,
+    match db.transact(body) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// `Fdb` holds the FoundationDB errors, which `fdb.Database.transact` retries.
+impl fdb.Failure for Error {
+    fn from_fdb(e: fdb.Error) -> Error { .Fdb(e) }
+    fn to_fdb(e: Error) -> Option<fdb.Error> {
+        match e {
+            .Fdb(f) => .Some(f),
+            _ => .None,
         }
     }
 }
@@ -51,24 +57,4 @@ priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys }
 /// Unpack a key of `space`, failing with `InvalidData` when it is not a tuple of that subspace.
 priv fn unpack(space: fdb.tuple.Subspace, key: [u8]) -> Vec<fdb.tuple.Element> fails { Error } {
     space.unpack(key) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
-}
-
-priv fn lift_create(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails { Error } {
-    db.create_transaction() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
-}
-
-/// `retry` for a FoundationDB error; other errors fail as they are.
-priv fn retry_recipe(tr: fdb.Transaction, e: Error) needs { fdb.Sys } fails { Error } {
-    let .Fdb(f) = e else { fail e }
-    retry(tr, f)?
-}
-
-/// `retry` after a failed commit (`fdb.Transaction.on_commit_error`).
-priv fn retry_commit(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
-    tr.on_commit_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
-}
-
-/// Wait the backoff of `e`, or fail with it when it is not retryable.
-priv fn retry(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
-    tr.on_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
