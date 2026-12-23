@@ -1,0 +1,116 @@
+/// The table recipe: a sparse two-dimensional table, stored once per direction.
+///
+/// https://apple.github.io/foundationdb/tables.html. Every cell is two key-value pairs, one in
+/// row order under `(space, "R", row, column)` and one in column order under
+/// `(space, "C", column, row)`, both holding the value packed as a one-element tuple. Tuples sort
+/// element by element, so the cells of one row (or of one column) are adjacent and a whole row
+/// (or column) is one range read. An empty cell has no keys, so a table with millions of columns
+/// costs only the cells it holds.
+///
+/// Rows, columns and values are tuple elements: strings, integers, nested tuples, anything the
+/// tuple layer packs.
+namespace fdb.recipes
+
+/// A table stored under `space`, which it owns: nothing else should write there.
+pub struct Table {
+    space: fdb.tuple.Subspace
+    rows: fdb.tuple.Subspace
+    cols: fdb.tuple.Subspace
+}
+
+/// One cell of a row or a column: `key` is its column (in a row) or its row (in a column).
+pub struct Cell {
+    pub key: fdb.tuple.Element
+    pub value: fdb.tuple.Element
+}
+
+pub fn Table.new(move space: fdb.tuple.Subspace) -> Table {
+    let rows = space.sub([fdb.tuple.Element.str("R")])
+    let cols = space.sub([fdb.tuple.Element.str("C")])
+    Table { space, rows, cols }
+}
+
+/// Set one cell, in both orders. Only writes, so it never conflicts with other writers.
+pub fn Table.set_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col: fdb.tuple.Element, value: fdb.tuple.Element) needs { fdb.Sys } {
+    let packed = fdb.tuple.pack([value.clone()])
+    tr.set(t.rows.pack([row.clone(), col.clone()]).view_of(), packed.view_of())
+    tr.set(t.cols.pack([col.clone(), row.clone()]).view_of(), packed.view_of())
+}
+
+/// The value of one cell, or `None` when it is empty. One read, in row order.
+pub fn Table.get_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    let key = t.rows.pack([row.clone(), col.clone()])
+    let got = tr.get(key.view_of()) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    match got {
+        .Some(v) => .Some(value_of(v.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Empty one cell, in both orders.
+pub fn Table.clear_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col: fdb.tuple.Element) needs { fdb.Sys } {
+    tr.clear(t.rows.pack([row.clone(), col.clone()]).view_of())
+    tr.clear(t.cols.pack([col.clone(), row.clone()]).view_of())
+}
+
+/// Every non-empty cell of `row`, by column in tuple order.
+pub fn Table.get_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+    cells(t.rows, tr, row)?
+}
+
+/// Every non-empty cell of `col`, by row in tuple order.
+pub fn Table.get_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+    cells(t.cols, tr, col)?
+}
+
+/// Replace `row` with `cells` (`key` is the column): the cells it had and `cells` leaves out
+/// become empty.
+///
+/// The Python recipe only clears the row-order range, which leaves the old cells in column order
+/// and makes `get_col` return values `get_row` no longer has. This one reads the row first and
+/// clears each old cell in column order too, so it reads the row and can conflict with writers of
+/// that row.
+pub fn Table.set_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys } fails { Error } {
+    for old in t.get_row(tr, row)? {
+        t.clear_cell(tr, row, old.key)
+    }
+    for c in cells {
+        t.set_cell(tr, row, c.key, c.value)
+    }
+}
+
+/// Replace `col` with `cells` (`key` is the row), as `set_row` does for a row. The Java recipe
+/// has it; the Python one does not.
+pub fn Table.set_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys } fails { Error } {
+    for old in t.get_col(tr, col)? {
+        t.clear_cell(tr, old.key, col)
+    }
+    for c in cells {
+        t.set_cell(tr, c.key, col, c.value)
+    }
+}
+
+/// Remove the whole table.
+pub fn Table.delete(t: Table, tr: fdb.Transaction) needs { fdb.Sys } {
+    let (begin, end) = t.space.range([])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// The cells under `(index, first)`: `(index, first, key) = value`.
+priv fn cells(index: fdb.tuple.Subspace, tr: fdb.Transaction, first: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = index.range([first.clone()])
+    let out: Vec<Cell> = []
+    for kv in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {
+        let k = unpack(index, kv.key.view_of())?
+        if k.len() != 2 { fail .InvalidData }
+        out.push(Cell { key: k[1].clone(), value: value_of(kv.value.view_of())? })
+    }
+    out
+}
+
+/// The element of a value packed as a one-element tuple.
+priv fn value_of(v: [u8]) -> fdb.tuple.Element fails { Error } {
+    let t = fdb.tuple.unpack(v) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+    if t.len() != 1 { fail .InvalidData }
+    t[0].clone()
+}

@@ -1,0 +1,12 @@
+/// Store a sparse table and read whole rows and columns, with the table design recipe.
+Package {
+    name: "table"
+    version: "0.1.0"
+    src: "."
+    entry: "table.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}
