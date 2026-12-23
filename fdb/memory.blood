@@ -932,6 +932,10 @@ pub layer Sys.Memory: Sys, MemoryControl {
     fn wait_unit(f: u64) fails { Error } {
         check(failed(take_shared(state, f)))?
     }
+    // A commit is done when it returns, so a cancelled task cannot interrupt its wait.
+    fn wait_commit(f: u64) fails { Error } {
+        check(failed(take_shared(state, f)))?
+    }
     fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error } {
         match take_shared(state, f) {
             .Value(v) => v,
