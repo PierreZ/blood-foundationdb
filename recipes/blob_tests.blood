@@ -101,6 +101,42 @@ test "read_at returns the bytes of any window" {
     }
 }
 
+test "blob: a huge length reads to the end" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "huge-length")?
+        let data = pattern(CHUNK_SIZE + 4)
+        db.write { mut tr => blob.write(tr, data.view_of()) }?
+        assert read_at(db, blob, 0, std.u64.MAX)?.view_of().eq(data.view_of())
+        assert read_at(db, blob, 1, std.u64.MAX)?.view_of().eq(data.view_of()[1..data.len()])
+        assert read_at(db, blob, CHUNK_SIZE + 2, std.u64.MAX)?.view_of().eq(data.view_of()[CHUNK_SIZE + 2..data.len()])
+        assert read_at(db, blob, std.u64.MAX - 1, std.u64.MAX)?.len() == 0
+        assert read_at(db, blob, std.u64.MAX, 1)?.len() == 0
+    }
+}
+
+test "blob: read_at of an empty blob ignores a write just before it" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "neighbour")?
+        // The subspace's own prefix sorts just before every chunk key.
+        let before = blob.space.pack([])
+        let elsewhere = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("blob-elsewhere")]).pack([])
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let got: Result<Vec<u8>, Error> = try blob.read_at(tr, 5, 10)
+        assert got is .Ok(_)
+        db.write { mut w => w.set(before.view_of(), std.bytes.of_str("x").view_of()) }?
+        tr.set(elsewhere.view_of(), std.bytes.of_str("y").view_of())
+        let committed: Result<(), fdb.Error> = try tr.commit()
+        db.write { mut w => w.clear(before.view_of()) }?
+        db.write { mut w => w.clear(elsewhere.view_of()) }?
+        assert committed is .Ok(())
+    }
+}
+
 test "a key the blob did not write is invalid data" {
     provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
