@@ -26,9 +26,10 @@ pub fn Database.set_option(db: Database, option: i32, value: [u8]) needs { Sys }
     Sys.database_set_option(db.raw, option, value)?
 }
 
-/// The client's status report, a JSON document (API version 730 and later).
-pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } {
-    KeyFuture { raw: Sys.database_get_client_status(db.raw) }
+/// The client's status report, a JSON document. Fails with `unsupported_operation` (2108) when
+/// libfdb_c is older than 7.2, and on `Sys.Memory`, whose future fails with it.
+pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } fails { Error } {
+    KeyFuture { raw: Sys.database_get_client_status(db.raw)? }
 }
 
 /// A new transaction, for callers that drive it themselves. Most code wants `run`.

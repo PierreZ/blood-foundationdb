@@ -573,3 +573,23 @@ test "a cancelled run starts no new attempt (memory)" {
 test "a cancelled run starts no new attempt (cluster)" {
     provide { Cluster, Sys.Faulty, std.tasks.Tasks = std.tasks.PoolTasks } { write_in_cancelled_scope()? }
 }
+
+/// The client status: a JSON report from libfdb_c 7.2 on, `UNSUPPORTED_OPERATION` from an older
+/// library (a late function, #73) and from `Sys.Memory`.
+priv fn client_status(has_status: bool) needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    // A first transaction connects the database.
+    let _ = db.run { mut tr => try { tr.get_read_version()? } }?
+    let code = try {
+        let report = db.get_client_status()?.wait()?
+        expect(report.len() > 0 && report[0] == 0x7b, "client status is a JSON object")?
+        0
+    } catch {
+        Error { code } => code,
+    }
+    expect(code == if has_status { 0 } else { UNSUPPORTED_OPERATION }, "client status: error $code")?
+}
+
+test "client status (memory)" { provide { Sys.Memory } { client_status(false)? } }
+test "client status (cluster)" { provide { Cluster } { client_status(max_api_version() >= 720)? } }
