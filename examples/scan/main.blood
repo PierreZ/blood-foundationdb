@@ -13,7 +13,7 @@ priv struct City {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
         let report = try { scan()? } catch {
             fdb.Error { code } => {
                 std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
@@ -41,7 +41,7 @@ priv fn cities() -> Vec<City> {
     ]
 }
 
-priv fn scan() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, fdb.tuple.Error } {
+priv fn scan() -> str needs { fdb.Sys } fails { fdb.Error, fdb.tuple.Error } {
     let db = fdb.Database.open_default()?
     defer db.close()
 

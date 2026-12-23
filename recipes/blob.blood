@@ -26,13 +26,13 @@ pub fn Blob.write(b: Blob, tr: fdb.Transaction, data: [u8]) needs { fdb.Sys } {
 }
 
 /// Add `data` at the end of the blob. Reads the last chunk to find the end.
-pub fn Blob.append(b: Blob, tr: fdb.Transaction, data: [u8]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Blob.append(b: Blob, tr: fdb.Transaction, data: [u8]) needs { fdb.Sys } fails { Error } {
     let end = b.size(tr)?
     b.write_chunks(tr, end, data)
 }
 
 /// The whole blob, empty if it was never written.
-pub fn Blob.read(b: Blob, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Blob.read(b: Blob, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys } fails { Error } {
     let (begin, end) = b.space.range([])
     let out = std.bytes.Bytes.new()
     for chunk in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {
@@ -42,7 +42,7 @@ pub fn Blob.read(b: Blob, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys, std.s
 }
 
 /// The size of the blob in bytes: the offset of its last chunk plus that chunk's length.
-pub fn Blob.size(b: Blob, tr: fdb.Transaction) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Blob.size(b: Blob, tr: fdb.Transaction) -> u64 needs { fdb.Sys } fails { Error } {
     let (begin, end) = b.space.range([])
     let last = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: true })?
     if last.len() == 0 { return 0 }
@@ -51,7 +51,7 @@ pub fn Blob.size(b: Blob, tr: fdb.Transaction) -> u64 needs { fdb.Sys, std.sys.P
 
 /// Up to `len` bytes starting at `offset`: fewer when the blob ends first. Reads only the chunks
 /// that hold them: the chunk that starts at or before `offset`, then the following ones.
-pub fn Blob.read_at(b: Blob, tr: fdb.Transaction, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Blob.read_at(b: Blob, tr: fdb.Transaction, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys } fails { Error } {
     let out = std.bytes.Bytes.new()
     if len == 0 { return std.bytes.Bytes.into_vec(move out) }
     // From the last key at or before `offset` (which is before the subspace when no chunk starts

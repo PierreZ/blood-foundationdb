@@ -1,184 +1,387 @@
 namespace fdb
 
+// Each body runs twice: on `Sys.Memory` (no cluster, no libfdb_c) and on a cluster
+// (`fdb.Cluster`). A body that passes on one and fails on the other is a place where the memory
+// layer is not FoundationDB.
+
 priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
+/// `assert` for the shared bodies: an `assert` outside a test would leave the open database and
+/// transactions unconsumed, so fail instead (the `defer`s then close them) and say what failed.
+priv fn expect(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail Error { code: INTERNAL_ERROR }
+    }
+}
+
 /// A subspace for one test, cleared before it starts.
-priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys, std.sys.Poll } fails { Error } {
+priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys } fails { Error } {
     let s = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str(name)])
     let (b, e) = s.range([])
     db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
     s
 }
 
-test "set then get in one transaction" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "set-get")?
-        let k = s.pack([fdb.tuple.Element.str("a")])
-        let got = db.run { mut tr =>
-            try {
-                tr.set(k.view_of(), bytes("1").view_of())
-                tr.get(k.view_of())?
-            }
-        }?
-        assert got == .Some(bytes("1"))
-        let absent = db.run { mut tr => try { tr.get(s.pack([.Int(404)]).view_of())? } }?
-        assert absent.is_none()
-    }
-}
-
-test "range reads page through every row in order" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "range")?
-        db.write { mut tr =>
-            for i in 0..500 {
-                let i64v: i64 = i.to_i64()
-                tr.set(s.pack([.Int(i64v)]).view_of(), bytes("v$i").view_of())
-            }
-        }?
-        let (b, e) = s.range([])
-        let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
-        assert rows.len() == 500
-        assert s.unpack(rows[499].key.view_of())? == [.Int(499)]
-        let last3 = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: 3, reverse: true })? } }?
-        assert last3.len() == 3
-        assert last3[0].value == bytes("v499")
-        assert last3[2].value == bytes("v497")
-    }
-}
-
-test "atomic add and clear" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "atomic")?
-        let k = s.pack([fdb.tuple.Element.str("counter")])
-        let one: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0]
-        for _ in 0..5 {
-            db.write { mut tr => tr.atomic_op(k.view_of(), one.view_of(), .Add) }?
+priv fn set_then_get() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "set-get")?
+    let k = s.pack([fdb.tuple.Element.str("a")])
+    let got = db.run { mut tr =>
+        try {
+            tr.set(k.view_of(), bytes("1").view_of())
+            tr.get(k.view_of())?
         }
-        let v = db.run { mut tr => try { tr.get(k.view_of())? } }?
-        assert v == .Some([5u8, 0, 0, 0, 0, 0, 0, 0])
-        db.write { mut tr => tr.clear(k.view_of()) }?
-        assert db.run { mut tr => try { tr.get(k.view_of())? } }?.is_none()
-    }
+    }?
+    expect(got == .Some(bytes("1")), "got == .Some(bytes(\"1\"))")?
+    let absent = db.run { mut tr => try { tr.get(s.pack([.Int(404)]).view_of())? } }?
+    expect(absent.is_none(), "absent.is_none()")?
 }
 
-test "a conflicting commit fails with not_committed and run retries it" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "conflict")?
-        let k = s.pack([fdb.tuple.Element.str("k")])
-        let a = db.create_transaction()?
-        defer a.close()
-        let b = db.create_transaction()?
-        defer b.close()
-        let _ = a.get(k.view_of())?
-        a.set(k.view_of(), bytes("a").view_of())
-        let _ = b.get(k.view_of())?
-        b.set(k.view_of(), bytes("b").view_of())
-        b.commit()?
-        let failed = try a.commit()
-        assert failed.err() == .Some(Error { code: NOT_COMMITTED })
-        assert Error { code: NOT_COMMITTED }.is_retryable()
-        assert Error { code: NOT_COMMITTED }.message() == "Transaction not committed due to conflict with another transaction"
+test "set then get in one transaction (memory)" { provide { Sys.Memory } { set_then_get()? } }
+test "set then get in one transaction (cluster)" { provide { Cluster } { set_then_get()? } }
 
-        let attempts: u64 = 0
-        let seen = db.run { mut tr =>
-            attempts += 1
-            try {
-                let v = tr.get(k.view_of())?
-                if attempts == 1 {
-                    // Another writer commits after this read: this attempt must conflict.
-                    db.write { mut other => other.set(k.view_of(), bytes("c").view_of()) }?
-                }
-                tr.set(k.view_of(), bytes("d").view_of())
-                v
+priv fn range_pages() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "range")?
+    db.write { mut tr =>
+        for i in 0..500 {
+            let i64v: i64 = i.to_i64()
+            tr.set(s.pack([.Int(i64v)]).view_of(), bytes("v$i").view_of())
+        }
+    }?
+    let (b, e) = s.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
+    expect(rows.len() == 500, "rows.len() == 500")?
+    let last = s.unpack(rows[499].key.view_of()) catch {
+        fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+    }
+    expect(last == [.Int(499)], "last == [.Int(499)]")?
+    let last3 = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: 3, reverse: true })? } }?
+    expect(last3.len() == 3, "last3.len() == 3")?
+    expect(last3[0].value == bytes("v499"), "last3[0].value == bytes(\"v499\")")?
+    expect(last3[2].value == bytes("v497"), "last3[2].value == bytes(\"v497\")")?
+    let page = db.run { mut tr =>
+        try {
+            tr.get_range_page(KeySelector.first_greater_or_equal(b.view_of()), KeySelector.first_greater_or_equal(e.view_of()), RangeOptions { limit: 10, mode: .Exact }, 1).wait()?
+        }
+    }?
+    expect(page.items.len() == 10, "page.items.len() == 10")?
+    expect(page.more, "page.more")?
+}
+
+test "range reads page through every row in order (memory)" { provide { Sys.Memory } { range_pages()? } }
+test "range reads page through every row in order (cluster)" { provide { Cluster } { range_pages()? } }
+
+priv fn add_and_clear() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "atomic")?
+    let k = s.pack([fdb.tuple.Element.str("counter")])
+    let one: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0]
+    for _ in 0..5 {
+        db.write { mut tr => tr.atomic_op(k.view_of(), one.view_of(), .Add) }?
+    }
+    let v = db.run { mut tr => try { tr.get(k.view_of())? } }?
+    expect(v == .Some([5u8, 0, 0, 0, 0, 0, 0, 0]), "v == .Some([5u8, 0, 0, 0, 0, 0, 0, 0])")?
+    db.write { mut tr => tr.clear(k.view_of()) }?
+    expect(db.run { mut tr => try { tr.get(k.view_of())? } }?.is_none(), "db.run { mut tr => try { tr.get(k.view_of())? } }?.is_none()")?
+}
+
+test "atomic add and clear (memory)" { provide { Sys.Memory } { add_and_clear()? } }
+test "atomic add and clear (cluster)" { provide { Cluster } { add_and_clear()? } }
+
+/// Write `param` with `op` over `start` (or over an absent key when `start` is `.None`), and
+/// read the result back.
+priv fn atomic_result(db: Database, s: fdb.tuple.Subspace, name: str, start: Option<Vec<u8>>, param: Vec<u8>, op: MutationType) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    let k = s.pack([fdb.tuple.Element.str(name)])
+    db.write { mut tr =>
+        if start is .Some(v) { tr.set(k.view_of(), v.view_of()) } else { tr.clear(k.view_of()) }
+    }?
+    db.write { mut tr => tr.atomic_op(k.view_of(), param.view_of(), op) }?
+    db.run { mut tr => try { tr.get(k.view_of())? } }?
+}
+
+priv fn atomic_ops() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "atomic-ops")?
+    // Little-endian integers: the old value is padded or cut to the parameter's length.
+    expect(atomic_result(db, s, "add-carry", .Some([255u8, 0]), [1u8, 0], .Add)? == .Some([0u8, 1]), "atomic_result(db, s, \"add-carry\", .Some([255u8, 0]), [1u8, 0], .Add)? == .Some([0u8, 1])")?
+    expect(atomic_result(db, s, "add-short", .Some([1u8, 1, 1]), [1u8], .Add)? == .Some([2u8]), "atomic_result(db, s, \"add-short\", .Some([1u8, 1, 1]), [1u8], .Add)? == .Some([2u8])")?
+    expect(atomic_result(db, s, "add-absent", .None, [7u8, 0], .Add)? == .Some([7u8, 0]), "atomic_result(db, s, \"add-absent\", .None, [7u8, 0], .Add)? == .Some([7u8, 0])")?
+    expect(atomic_result(db, s, "and", .Some([0x0fu8]), [0x3cu8], .BitAnd)? == .Some([0x0cu8]), "atomic_result(db, s, \"and\", .Some([0x0fu8]), [0x3cu8], .BitAnd)? == .Some([0x0cu8])")?
+    expect(atomic_result(db, s, "and-absent", .None, [0x3cu8], .BitAnd)? == .Some([0x3cu8]), "atomic_result(db, s, \"and-absent\", .None, [0x3cu8], .BitAnd)? == .Some([0x3cu8])")?
+    expect(atomic_result(db, s, "or", .Some([0x0fu8]), [0x30u8], .BitOr)? == .Some([0x3fu8]), "atomic_result(db, s, \"or\", .Some([0x0fu8]), [0x30u8], .BitOr)? == .Some([0x3fu8])")?
+    expect(atomic_result(db, s, "xor", .Some([0x0fu8]), [0x3cu8], .BitXor)? == .Some([0x33u8]), "atomic_result(db, s, \"xor\", .Some([0x0fu8]), [0x3cu8], .BitXor)? == .Some([0x33u8])")?
+    expect(atomic_result(db, s, "max", .Some([0u8, 2]), [255u8, 1], .Max)? == .Some([0u8, 2]), "atomic_result(db, s, \"max\", .Some([0u8, 2]), [255u8, 1], .Max)? == .Some([0u8, 2])")?
+    expect(atomic_result(db, s, "min", .Some([0u8, 2]), [255u8, 1], .Min)? == .Some([255u8, 1]), "atomic_result(db, s, \"min\", .Some([0u8, 2]), [255u8, 1], .Min)? == .Some([255u8, 1])")?
+    expect(atomic_result(db, s, "min-absent", .None, [9u8], .Min)? == .Some([9u8]), "atomic_result(db, s, \"min-absent\", .None, [9u8], .Min)? == .Some([9u8])")?
+    expect(atomic_result(db, s, "byte-min", .Some(bytes("b")), bytes("ab"), .ByteMin)? == .Some(bytes("ab")), "atomic_result(db, s, \"byte-min\", .Some(bytes(\"b\")), bytes(\"ab\"), .ByteMin)? == .Some(bytes(\"ab\"))")?
+    expect(atomic_result(db, s, "byte-max", .Some(bytes("b")), bytes("ab"), .ByteMax)? == .Some(bytes("b")), "atomic_result(db, s, \"byte-max\", .Some(bytes(\"b\")), bytes(\"ab\"), .ByteMax)? == .Some(bytes(\"b\"))")?
+    expect(atomic_result(db, s, "append", .Some(bytes("ab")), bytes("cd"), .AppendIfFits)? == .Some(bytes("abcd")), "atomic_result(db, s, \"append\", .Some(bytes(\"ab\")), bytes(\"cd\"), .AppendIfFits)? == .Some(bytes(\"abcd\"))")?
+    expect(atomic_result(db, s, "cac-equal", .Some(bytes("x")), bytes("x"), .CompareAndClear)?.is_none(), "atomic_result(db, s, \"cac-equal\", .Some(bytes(\"x\")), bytes(\"x\"), .CompareAndClear)?.is_none()")?
+    expect(atomic_result(db, s, "cac-other", .Some(bytes("y")), bytes("x"), .CompareAndClear)? == .Some(bytes("y")), "atomic_result(db, s, \"cac-other\", .Some(bytes(\"y\")), bytes(\"x\"), .CompareAndClear)? == .Some(bytes(\"y\"))")?
+}
+
+test "atomic operations (memory)" { provide { Sys.Memory } { atomic_ops()? } }
+test "atomic operations (cluster)" { provide { Cluster } { atomic_ops()? } }
+
+priv fn conflict_and_retry() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let a = db.create_transaction()?
+    defer a.close()
+    let b = db.create_transaction()?
+    defer b.close()
+    let _ = a.get(k.view_of())?
+    a.set(k.view_of(), bytes("a").view_of())
+    let _ = b.get(k.view_of())?
+    b.set(k.view_of(), bytes("b").view_of())
+    b.commit()?
+    let failed = try a.commit()
+    expect(failed.err() == .Some(Error { code: NOT_COMMITTED }), "failed.err() == .Some(Error { code: NOT_COMMITTED })")?
+    expect(Error { code: NOT_COMMITTED }.is_retryable(), "Error { code: NOT_COMMITTED }.is_retryable()")?
+    expect(Error { code: NOT_COMMITTED }.message() == "Transaction not committed due to conflict with another transaction", "Error { code: NOT_COMMITTED }.message() == \"Transaction not committed due to conflict with another transaction\"")?
+
+    let attempts: u64 = 0
+    let seen = db.run { mut tr =>
+        attempts += 1
+        try {
+            let v = tr.get(k.view_of())?
+            if attempts == 1 {
+                // Another writer commits after this read: this attempt must conflict.
+                db.write { mut other => other.set(k.view_of(), bytes("c").view_of()) }?
             }
-        }?
-        assert attempts == 2
-        assert seen == .Some(bytes("c"))
-    }
+            tr.set(k.view_of(), bytes("d").view_of())
+            v
+        }
+    }?
+    expect(attempts == 2, "attempts == 2")?
+    expect(seen == .Some(bytes("c")), "seen == .Some(bytes(\"c\"))")?
 }
 
-test "get_key and versionstamps" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "keys")?
-        db.write { mut tr =>
-            tr.set(s.pack([.Int(1)]).view_of(), [])
-            tr.set(s.pack([.Int(2)]).view_of(), [])
-        }?
-        let k = db.run { mut tr => try { tr.get_key(KeySelector.first_greater_than(s.pack([.Int(1)]).view_of()), false)? } }?
-        assert k == s.pack([.Int(2)])
+test "a conflicting commit fails with not_committed and run retries it (memory)" { provide { Sys.Memory } { conflict_and_retry()? } }
+test "a conflicting commit fails with not_committed and run retries it (cluster)" { provide { Cluster } { conflict_and_retry()? } }
 
-        let tr = db.create_transaction()?
-        defer tr.close()
-        let param = fdb.tuple.pack_with_versionstamp(s.prefix.view_of(), [fdb.tuple.Element.Versionstamp(fdb.tuple.Versionstamp.incomplete(0))]) catch {
+priv fn snapshots() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "snapshots")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let other = s.pack([fdb.tuple.Element.str("other")])
+    db.write { mut tr => tr.set(k.view_of(), bytes("1").view_of()) }?
+
+    let a = db.create_transaction()?
+    defer a.close()
+    // A snapshot read adds no conflict range, and later commits stay invisible to `a`.
+    expect(a.snapshot_get(k.view_of())? == .Some(bytes("1")), "a.snapshot_get(k.view_of())? == .Some(bytes(\"1\"))")?
+    db.write { mut tr => tr.set(k.view_of(), bytes("2").view_of()) }?
+    expect(a.snapshot_get(k.view_of())? == .Some(bytes("1")), "a.snapshot_get(k.view_of())? == .Some(bytes(\"1\"))")?
+    a.set(other.view_of(), bytes("x").view_of())
+    a.commit()?
+
+    // A key the transaction set itself needs no read conflict either.
+    let b = db.create_transaction()?
+    defer b.close()
+    b.set(k.view_of(), bytes("3").view_of())
+    expect(b.get(k.view_of())? == .Some(bytes("3")), "b.get(k.view_of())? == .Some(bytes(\"3\"))")?
+    db.write { mut tr => tr.set(k.view_of(), bytes("4").view_of()) }?
+    b.commit()?
+    expect(db.run { mut tr => try { tr.get(k.view_of())? } }? == .Some(bytes("3")), "db.run { mut tr => try { tr.get(k.view_of())? } }? == .Some(bytes(\"3\"))")?
+
+    // An explicit read conflict range conflicts like a read, after the read version.
+    let c = db.create_transaction()?
+    defer c.close()
+    let _ = c.get_read_version()?
+    c.add_conflict_range(k.view_of(), key_after(k.view_of()).view_of(), .Read)?
+    c.set(other.view_of(), bytes("y").view_of())
+    db.write { mut tr => tr.set(k.view_of(), bytes("5").view_of()) }?
+    let r = try c.commit()
+    expect(r.err() == .Some(Error { code: NOT_COMMITTED }), "r.err() == .Some(Error { code: NOT_COMMITTED })")?
+
+    // With no read version yet, the commit takes a new one, so the same write does not conflict.
+    let d = db.create_transaction()?
+    defer d.close()
+    d.add_conflict_range(k.view_of(), key_after(k.view_of()).view_of(), .Read)?
+    d.set(other.view_of(), bytes("z").view_of())
+    db.write { mut tr => tr.set(k.view_of(), bytes("6").view_of()) }?
+    d.commit()?
+}
+
+test "snapshot reads, own writes and explicit conflict ranges (memory)" { provide { Sys.Memory } { snapshots()? } }
+test "snapshot reads, own writes and explicit conflict ranges (cluster)" { provide { Cluster } { snapshots()? } }
+
+priv fn key_at(db: Database, sel: KeySelector) -> Vec<u8> needs { Sys } fails { Error } {
+    db.run { mut tr => try { tr.get_key(sel, false)? } }?
+}
+
+priv fn selectors() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "selectors")?
+    db.write { mut tr =>
+        for i in [10i64, 20, 30] { tr.set(s.pack([.Int(i)]).view_of(), []) }
+    }?
+    let k20 = s.pack([.Int(20)])
+    expect(key_at(db, KeySelector.first_greater_or_equal(k20.view_of()))? == k20, "key_at(db, KeySelector.first_greater_or_equal(k20.view_of()))? == k20")?
+    expect(key_at(db, KeySelector.first_greater_than(k20.view_of()))? == s.pack([.Int(30)]), "key_at(db, KeySelector.first_greater_than(k20.view_of()))? == s.pack([.Int(30)])")?
+    expect(key_at(db, KeySelector.last_less_than(k20.view_of()))? == s.pack([.Int(10)]), "key_at(db, KeySelector.last_less_than(k20.view_of()))? == s.pack([.Int(10)])")?
+    expect(key_at(db, KeySelector.last_less_or_equal(k20.view_of()))? == k20, "key_at(db, KeySelector.last_less_or_equal(k20.view_of()))? == k20")?
+    expect(key_at(db, KeySelector.first_greater_or_equal(k20.view_of()).add(1))? == s.pack([.Int(30)]), "key_at(db, KeySelector.first_greater_or_equal(k20.view_of()).add(1))? == s.pack([.Int(30)])")?
+    expect(key_at(db, KeySelector.last_less_than(k20.view_of()).add(-1))? < s.pack([.Int(10)]), "key_at(db, KeySelector.last_less_than(k20.view_of()).add(-1))? < s.pack([.Int(10)])")?
+    let (b, e) = s.range([])
+    let rows = db.run { mut tr =>
+        try { tr.get_range(KeySelector.first_greater_than(b.view_of()), KeySelector.last_less_or_equal(s.pack([.Int(30)]).view_of()), RangeOptions {})? }
+    }?
+    expect(rows.len() == 2, "rows.len() == 2")?
+    expect(rows[0].key == s.pack([.Int(10)]), "rows[0].key == s.pack([.Int(10)])")?
+    let back = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { reverse: true, limit: 2 })? } }?
+    expect(back.len() == 2, "back.len() == 2")?
+    expect(back[0].key == s.pack([.Int(30)]), "back[0].key == s.pack([.Int(30)])")?
+}
+
+test "key selectors (memory)" { provide { Sys.Memory } { selectors()? } }
+test "key selectors (cluster)" { provide { Cluster } { selectors()? } }
+
+priv fn get_key_and_versionstamps() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "keys")?
+    db.write { mut tr =>
+        tr.set(s.pack([.Int(1)]).view_of(), [])
+        tr.set(s.pack([.Int(2)]).view_of(), [])
+    }?
+    let k = db.run { mut tr => try { tr.get_key(KeySelector.first_greater_than(s.pack([.Int(1)]).view_of()), false)? } }?
+    expect(k == s.pack([.Int(2)]), "k == s.pack([.Int(2)])")?
+
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let param = fdb.tuple.pack_with_versionstamp(s.prefix.view_of(), [fdb.tuple.Element.Versionstamp(fdb.tuple.Versionstamp.incomplete(0))]) catch {
+        fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+    }
+    tr.atomic_op(param.view_of(), bytes("stamped").view_of(), .SetVersionstampedKey)
+    let stamp = tr.get_versionstamp()
+    let committed = try tr.commit()
+    if committed is .Err(e) {
+        // A linear future must be consumed on every path, failures included.
+        stamp.cancel()
+        fail e
+    }
+    let vs = stamp.wait()?
+    expect(vs.len() == 10, "vs.len() == 10")?
+    let v = tr.get_committed_version()?
+    expect(v > 0, "v > 0")?
+    expect(std.bytes.load_u64_be(vs.view_of(), 0).to_i64() == v, "std.bytes.load_u64_be(vs.view_of(), 0).to_i64() == v")?
+
+    // A read-only commit has no version and no versionstamp.
+    let ro = db.create_transaction()?
+    defer ro.close()
+    let _ = ro.get(k.view_of())?
+    let none = ro.get_versionstamp()
+    let ro_committed = try ro.commit()
+    if ro_committed is .Err(e) {
+        none.cancel()
+        fail e
+    }
+    let r = try none.wait()
+    expect(ro.get_committed_version()? == -1, "ro.get_committed_version()? == -1")?
+    expect(r.err() == .Some(Error { code: 2021 }), "r.err() == .Some(Error { code: 2021 })")?
+}
+
+test "get_key and versionstamps (memory)" { provide { Sys.Memory } { get_key_and_versionstamps()? } }
+test "get_key and versionstamps (cluster)" { provide { Cluster } { get_key_and_versionstamps()? } }
+
+priv fn versionstamped_keys() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "versionstamps")?
+
+    let tr = db.create_transaction()?
+    defer tr.close()
+    // Two keys of one commit, told apart and ordered by their user versions.
+    for uv in [1u16, 0u16] {
+        let key = s.pack_with_versionstamp([.Versionstamp(fdb.tuple.Versionstamp.incomplete(uv)), .Int(uv.to_i64())]) catch {
             fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
         }
-        tr.atomic_op(param.view_of(), bytes("stamped").view_of(), .SetVersionstampedKey)
-        let stamp = tr.get_versionstamp()
-        let committed = try tr.commit()
-        if committed is .Err(e) {
-            // A linear future must be consumed on every path, failures included.
-            stamp.cancel()
-            fail e
-        }
-        let vs = stamp.wait()?
-        assert vs.len() == 10
-        assert tr.get_committed_version()? > 0
+        tr.atomic_op(key.view_of(), bytes("v").view_of(), .SetVersionstampedKey)
     }
+    let stamp = tr.get_versionstamp()
+    let committed = try tr.commit()
+    if committed is .Err(e) {
+        stamp.cancel()
+        fail e
+    }
+    let tr_version = stamp.wait()?
+
+    let (b, e) = s.range([])
+    let rows = db.run { mut r => try { r.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
+    expect(rows.len() == 2, "rows.len() == 2")?
+    for i in 0..2 {
+        let uv: u16 = i.to_u16()
+        let want = fdb.tuple.Versionstamp.complete(tr_version.view_of(), uv) catch {
+            fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+        }
+        expect(want.is_complete(), "want.is_complete()")?
+        let got = s.unpack(rows[i].key.view_of()) catch {
+            fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+        }
+        expect(got == [.Versionstamp(want), .Int(uv.to_i64())], "got == [.Versionstamp(want), .Int(uv.to_i64())]")?
+    }
+
+    // A versionstamped value, read back in the next transaction.
+    let vk = s.pack([fdb.tuple.Element.str("value")])
+    let param: Vec<u8> = bytes("ts:")
+    for _ in 0..10 { param.push(0) }
+    param.push_u32_le(3)
+    let tv = db.create_transaction()?
+    defer tv.close()
+    tv.atomic_op(vk.view_of(), param.view_of(), .SetVersionstampedValue)
+    let st = tv.get_versionstamp()
+    let c2 = try tv.commit()
+    if c2 is .Err(e2) {
+        st.cancel()
+        fail e2
+    }
+    let stamp2 = st.wait()?
+    let want: Vec<u8> = bytes("ts:")
+    for b2 in stamp2 { want.push(b2) }
+    expect(db.run { mut r => try { r.get(vk.view_of())? } }? == .Some(want), "db.run { mut r => try { r.get(vk.view_of())? } }? == .Some(want)")?
 }
 
-test "versionstamped keys read back as complete versionstamps" {
-    provide { Sys, std.sys.Poll.Live } {
-        let db = Database.open_default()?
-        defer db.close()
-        let s = fresh(db, "versionstamps")?
+test "versionstamped keys read back as complete versionstamps (memory)" { provide { Sys.Memory } { versionstamped_keys()? } }
+test "versionstamped keys read back as complete versionstamps (cluster)" { provide { Cluster } { versionstamped_keys()? } }
 
-        let tr = db.create_transaction()?
-        defer tr.close()
-        // Two keys of one commit, told apart and ordered by their user versions.
-        for uv in [1u16, 0u16] {
-            let key = s.pack_with_versionstamp([.Versionstamp(fdb.tuple.Versionstamp.incomplete(uv)), .Int(uv.to_i64())]) catch {
-                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
-            }
-            tr.atomic_op(key.view_of(), bytes("v").view_of(), .SetVersionstampedKey)
-        }
-        let stamp = tr.get_versionstamp()
-        let committed = try tr.commit()
-        if committed is .Err(e) {
-            stamp.cancel()
-            fail e
-        }
-        let tr_version = stamp.wait()?
+priv fn limits_and_cancel() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "limits")?
+    // Writing a system key needs ACCESS_SYSTEM_KEYS: the commit fails.
+    let t = db.create_transaction()?
+    defer t.close()
+    let system_key: Vec<u8> = [0xff, 0x02]
+    t.set(system_key.view_of(), bytes("x").view_of())
+    let r = try t.commit()
+    expect(r.err() == .Some(Error { code: KEY_OUTSIDE_LEGAL_RANGE }), "r.err() == .Some(Error { code: KEY_OUTSIDE_LEGAL_RANGE })")?
 
-        let (b, e) = s.range([])
-        let rows = db.run { mut r => try { r.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
-        assert rows.len() == 2
-        for i in 0..2 {
-            let uv: u16 = i.to_u16()
-            let want = fdb.tuple.Versionstamp.complete(tr_version.view_of(), uv) catch {
-                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
-            }
-            assert want.is_complete()
-            let got = s.unpack(rows[i].key.view_of()) catch {
-                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
-            }
-            assert got == [.Versionstamp(want), .Int(uv.to_i64())]
-        }
-    }
+    // A cancelled transaction fails its reads.
+    let c = db.create_transaction()?
+    defer c.close()
+    c.cancel()
+    let g = try c.get(s.pack([.Int(1)]).view_of())
+    expect(g.err() == .Some(Error { code: 1025 }), "g.err() == .Some(Error { code: 1025 })")?
 }
+
+test "system keys and cancelled transactions (memory)" { provide { Sys.Memory } { limits_and_cancel()? } }
+test "system keys and cancelled transactions (cluster)" { provide { Cluster } { limits_and_cancel()? } }
 
 /// Watch `key` in its own transaction and database, count `armed` down once the watch is
 /// committed, then wait for it: 0 once it fires, else the error code that ended the wait.
-priv fn wait_for_change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, std.sys.Poll } {
+priv fn wait_for_change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys } {
     try {
         let db = Database.open_default()?
         defer db.close()
@@ -199,7 +402,7 @@ priv fn wait_for_change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys,
 }
 
 /// Once `armed` is down, write `key`.
-priv fn change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, std.sys.Poll } {
+priv fn change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys } {
     armed.wait()
     try {
         let db = Database.open_default()?
@@ -211,8 +414,10 @@ priv fn change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, std.sys.
     }
 }
 
+// Watches need a cluster: the memory layer does not have them.
+
 test "a watch wakes its waiter when the key changes" {
-    provide { Sys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "watch-fires")?
@@ -225,7 +430,7 @@ test "a watch wakes its waiter when the key changes" {
 }
 
 test "a lost race cancels a pending wait" {
-    provide { Sys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "watch-cancel")?
@@ -240,3 +445,25 @@ test "a lost race cancels a pending wait" {
         assert winner == 1
     }
 }
+
+/// `Sys.Faulty` fails the next commits above either layer: one not_committed, then one
+/// commit_unknown_result that did commit.
+priv fn faulty_commits() needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "faulty")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    Faults.fail_commits([NOT_COMMITTED, COMMIT_UNKNOWN_RESULT])
+    let attempts: u64 = 0
+    db.write { mut tr =>
+        attempts += 1
+        tr.atomic_op(k.view_of(), [1u8], .Add)
+    }?
+    expect(attempts == 3, "attempts == 3")?
+    expect(Faults.injected() == 2, "Faults.injected() == 2")?
+    // Applied twice: by the commit that reported 1021 and by the retry.
+    expect(db.run { mut tr => try { tr.get(k.view_of())? } }? == .Some([2u8]), "two adds landed")?
+}
+
+test "injected commit errors (memory)" { provide { Sys.Memory, Sys.Faulty } { faulty_commits()? } }
+test "injected commit errors (cluster)" { provide { Cluster, Sys.Faulty } { faulty_commits()? } }

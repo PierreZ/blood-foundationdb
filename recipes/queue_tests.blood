@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// A queue for one test, cleared before it starts.
-priv fn fresh_queue(db: fdb.Database, name: str) -> Queue needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn fresh_queue(db: fdb.Database, name: str) -> Queue needs { fdb.Sys } fails { fdb.Error } {
     let q = Queue.new(queue_space(name))
     db.write { mut tr => q.clear(tr) }?
     q
@@ -11,12 +11,12 @@ priv fn queue_space(name: str) -> fdb.tuple.Subspace {
     fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("queue"), fdb.tuple.Element.str(name)])
 }
 
-priv fn enqueue_str(db: fdb.Database, q: Queue, s: str) needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
+priv fn enqueue_str(db: fdb.Database, q: Queue, s: str) needs { fdb.Sys, std.sys.Random } fails { Error } {
     run(db) { mut tr => try { q.enqueue(tr, std.bytes.of_str(s).view_of())? } }?
 }
 
 /// Dequeue one item as text, `""` when the queue is empty.
-priv fn dequeue_str(db: fdb.Database, q: Queue) -> str needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn dequeue_str(db: fdb.Database, q: Queue) -> str needs { fdb.Sys } fails { Error } {
     let v = run(db) { mut tr => try { q.dequeue(tr)? } }?
     match v {
         .Some(b) => std.text.from_utf8_slice(b.view_of()) ?? "?",
@@ -24,7 +24,7 @@ priv fn dequeue_str(db: fdb.Database, q: Queue) -> str needs { fdb.Sys, std.sys.
     }
 }
 
-priv fn queue_rows(db: fdb.Database, q: Queue) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn queue_rows(db: fdb.Database, q: Queue) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.Error } {
     let (b, e) = q.space.range([])
     db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
 }
@@ -35,7 +35,7 @@ priv fn item(p: u64, i: u64) -> Vec<u8> {
 }
 
 /// Producer `p` enqueues `n` items, one transaction each.
-priv fn produce(db: fdb.Database, q: Queue, p: u64, n: u64) needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
+priv fn produce(db: fdb.Database, q: Queue, p: u64, n: u64) needs { fdb.Sys, std.sys.Random } fails { Error } {
     for i in 0..n {
         let v = item(p, i)
         run(db) { mut tr => try { q.enqueue(tr, v.view_of())? } }?
@@ -43,7 +43,7 @@ priv fn produce(db: fdb.Database, q: Queue, p: u64, n: u64) needs { fdb.Sys, std
 }
 
 /// Dequeue until the queue is empty, one transaction each.
-priv fn consume(db: fdb.Database, q: Queue) -> Vec<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn consume(db: fdb.Database, q: Queue) -> Vec<Vec<u8>> needs { fdb.Sys } fails { Error } {
     let out: Vec<Vec<u8>> = []
     loop {
         let v = run(db) { mut tr => try { q.dequeue(tr)? } }?
@@ -53,7 +53,7 @@ priv fn consume(db: fdb.Database, q: Queue) -> Vec<Vec<u8>> needs { fdb.Sys, std
 }
 
 test "an empty queue has nothing to dequeue" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "empty")?
@@ -64,7 +64,7 @@ test "an empty queue has nothing to dequeue" {
 }
 
 test "items come out in the order they went in" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "fifo")?
@@ -79,7 +79,7 @@ test "items come out in the order they went in" {
 }
 
 test "peek leaves the item and is_empty follows the queue" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "peek")?
@@ -97,7 +97,7 @@ test "peek leaves the item and is_empty follows the queue" {
 }
 
 test "several enqueues in one transaction keep their order" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "one-transaction")?
@@ -112,7 +112,7 @@ test "several enqueues in one transaction keep their order" {
 }
 
 test "clear empties the queue" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "clear")?
@@ -124,7 +124,7 @@ test "clear empties the queue" {
 }
 
 test "the stored layout matches the other bindings" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "layout")?
@@ -144,7 +144,7 @@ test "the stored layout matches the other bindings" {
 }
 
 test "a key that is not an item is invalid data" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "invalid")?
@@ -155,7 +155,7 @@ test "a key that is not an item is invalid data" {
 }
 
 test "concurrent producers lose nothing and keep their own order" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "producers")?
@@ -178,7 +178,7 @@ test "concurrent producers lose nothing and keep their own order" {
 }
 
 test "concurrent consumers take each item once" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let q = fresh_queue(db, "consumers")?

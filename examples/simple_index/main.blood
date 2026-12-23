@@ -9,7 +9,7 @@
 namespace simple_index
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -39,7 +39,7 @@ struct User {
     zip: str
 }
 
-priv fn demo() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 
@@ -82,12 +82,12 @@ priv fn demo() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error 
 
 /// One line listing the users of `zip`: the ids come from one range read of the index, then each
 /// record is read by id.
-priv fn list_zip(db: fdb.Database, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn list_zip(db: fdb.Database, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
     let line = fdb.recipes.run(db) { mut tr => try { names_in(tr, users, zip)? } }?
     "  $zip:$line\n"
 }
 
-priv fn names_in(tr: fdb.Transaction, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn names_in(tr: fdb.Transaction, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
     let line: str = ""
     let ids = users.ids(tr, fdb.tuple.Element.str(zip))?
     if ids.len() == 0 { return " nobody" }

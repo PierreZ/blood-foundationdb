@@ -1,0 +1,143 @@
+/// `Sys.Faulty`: make the next commits fail, above any `Sys`, the real cluster included.
+///
+/// `provide { fdb.Cluster, fdb.Sys.Faulty }` (or `{ fdb.Sys.Memory, fdb.Sys.Faulty }`), then
+/// `fdb.Faults.fail_commits([..])`. Every other operation goes to the `Sys` below unchanged.
+namespace fdb
+
+/// Steers the `Sys.Faulty` of the enclosing `provide`.
+pub service Faults {
+    /// The errors the next commits answer, one per commit, in order; 0 commits normally.
+    /// `commit_unknown_result` (1021) commits, then fails; any other code fails without
+    /// committing. Replaces the codes not used yet.
+    fn fail_commits(codes: [i32]);
+    /// Commits failed so far.
+    fn injected() -> u64;
+}
+
+/// A future whose wait must fail with `code`.
+@derive(Copy)
+priv struct Injected {
+    future: u64
+    code: i32
+}
+
+priv struct FaultState {
+    codes: Vec<i32>
+    pending: Vec<Injected>
+    injected: u64
+}
+
+priv fn fault_next(mut s: FaultState) -> i32 {
+    if s.codes.is_empty() { return 0 }
+    let code = s.codes[0]
+    s.codes.drop_front(1)
+    code
+}
+
+/// The injected error of future `f`, forgetting it (0 when there is none).
+priv fn fault_take(mut s: FaultState, f: u64) -> i32 {
+    for i in 0..s.pending.len() {
+        if s.pending[i].future == f {
+            let code = s.pending[i].code
+            let _ = s.pending.try_remove(i)
+            return code
+        }
+    }
+    0
+}
+
+/// Wraps the `Sys` below and fails the commits `Faults.fail_commits` names. A commit that fails
+/// without committing stands in a read version future of the same transaction for the commit,
+/// so its wait has something to wait for.
+pub layer Sys.Faulty: Sys, Faults needs { Sys } {
+    let state: std.sync.Shared<std.sync.Mutex<FaultState>> = std.sync.Shared.new_mutex<FaultState>(FaultState { codes: [], pending: [], injected: 0 })
+
+    fn max_api_version() -> i32 { Sys.max_api_version() }
+    fn boot(api_version: i32) fails { Error } { Sys.boot(api_version)? }
+    fn stop() fails { Error } { Sys.stop()? }
+    fn network_set_option(option: i32, value: [u8]) fails { Error } { Sys.network_set_option(option, value)? }
+    fn error_message(code: i32) -> str { Sys.error_message(code) }
+    fn error_predicate(predicate: i32, code: i32) -> bool { Sys.error_predicate(predicate, code) }
+    fn create_database(path: [u8]) -> u64 fails { Error } { Sys.create_database(path)? }
+    fn database_destroy(db: u64) { Sys.database_destroy(db) }
+    fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } { Sys.database_set_option(db, option, value)? }
+    fn database_get_client_status(db: u64) -> u64 { Sys.database_get_client_status(db) }
+    fn database_create_transaction(db: u64) -> u64 fails { Error } { Sys.database_create_transaction(db)? }
+    fn transaction_destroy(tr: u64) { Sys.transaction_destroy(tr) }
+    fn transaction_reset(tr: u64) { Sys.transaction_reset(tr) }
+    fn transaction_cancel(tr: u64) { Sys.transaction_cancel(tr) }
+    fn transaction_set_option(tr: u64, option: i32, value: [u8]) fails { Error } { Sys.transaction_set_option(tr, option, value)? }
+    fn transaction_set_read_version(tr: u64, version: i64) { Sys.transaction_set_read_version(tr, version) }
+    fn transaction_get_read_version(tr: u64) -> u64 { Sys.transaction_get_read_version(tr) }
+    fn transaction_get(tr: u64, key: [u8], snapshot: bool) -> u64 { Sys.transaction_get(tr, key, snapshot) }
+    fn transaction_get_key(tr: u64, key: [u8], or_equal: bool, offset: i32, snapshot: bool) -> u64 { Sys.transaction_get_key(tr, key, or_equal, offset, snapshot) }
+    fn transaction_get_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        limit: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64 {
+        Sys.transaction_get_range(tr, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, mode, iteration, snapshot, reverse)
+    }
+    fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 { Sys.transaction_get_estimated_range_size_bytes(tr, begin, end) }
+    fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 { Sys.transaction_get_range_split_points(tr, begin, end, chunk_size) }
+    fn transaction_set(tr: u64, key: [u8], value: [u8]) { Sys.transaction_set(tr, key, value) }
+    fn transaction_clear(tr: u64, key: [u8]) { Sys.transaction_clear(tr, key) }
+    fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) { Sys.transaction_clear_range(tr, begin, end) }
+    fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32) { Sys.transaction_atomic_op(tr, key, param, op) }
+    fn transaction_get_committed_version(tr: u64) -> i64 fails { Error } { Sys.transaction_get_committed_version(tr)? }
+    fn transaction_get_versionstamp(tr: u64) -> u64 { Sys.transaction_get_versionstamp(tr) }
+    fn transaction_get_approximate_size(tr: u64) -> u64 { Sys.transaction_get_approximate_size(tr) }
+    fn transaction_watch(tr: u64, key: [u8]) -> u64 { Sys.transaction_watch(tr, key) }
+    fn transaction_on_error(tr: u64, code: i32) -> u64 { Sys.transaction_on_error(tr, code) }
+    fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error } { Sys.transaction_add_conflict_range(tr, begin, end, kind)? }
+    fn future_is_ready(f: u64) -> bool { Sys.future_is_ready(f) }
+    fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error } { Sys.wait_value(f)? }
+    fn wait_key(f: u64) -> Vec<u8> fails { Error } { Sys.wait_key(f)? }
+    fn wait_int64(f: u64) -> i64 fails { Error } { Sys.wait_int64(f)? }
+    fn wait_range(f: u64) -> RangePage fails { Error } { Sys.wait_range(f)? }
+    fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error } { Sys.wait_key_array(f)? }
+
+    fn transaction_commit(tr: u64) -> u64 {
+        let code: i32 = 0
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => code = fault_next(mut s) })
+        if code == 0 { return Sys.transaction_commit(tr) }
+        let f = if code == COMMIT_UNKNOWN_RESULT { Sys.transaction_commit(tr) } else { Sys.transaction_get_read_version(tr) }
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => {
+            s.pending.push(Injected { future: f, code })
+            s.injected += 1
+        } })
+        f
+    }
+    fn future_cancel(f: u64) { Sys.future_cancel(f) }
+    fn future_destroy(f: u64) {
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => { let _ = fault_take(mut s, f) } })
+        Sys.future_destroy(f)
+    }
+    fn wait_unit(f: u64) fails { Error } {
+        let code: i32 = 0
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => code = fault_take(mut s, f) })
+        if code == 0 { return Sys.wait_unit(f)? }
+        let r: Result<(), Error> = try Sys.wait_unit(f)
+        // A real commit that failed did not commit: its own error wins over 1021.
+        if code == COMMIT_UNKNOWN_RESULT && r is .Err(e) { fail e }
+        fail Error { code }
+    }
+
+    fn fail_commits(codes: [i32]) {
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => s.codes = codes.to_vec() })
+    }
+    fn injected() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<FaultState, ()>(state, { mut s: FaultState => out = s.injected })
+        out
+    }
+}

@@ -21,14 +21,16 @@ Building the Blood compiler from source takes a while; the flake lists the Cachi
 blood.nix, which has it prebuilt. Accept the flake's `nixConfig` (or add the cache to your Nix
 configuration) to use it.
 
-In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS) point at
-`libfdb_c`, so Blood can link it and the programs it builds can load it.
+In the shell, `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS) points at `libfdb_c`. The client
+does not link it: it loads it the first time it boots, from `FDB_LIBRARY_PATH` when that is set,
+else by name through those paths, like the Python bindings. Code that never talks to a cluster
+runs without it.
 
 ## Layout
 
 | Path | Package | What |
 |---|---|---|
-| `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors. Links `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread. |
+| `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors, over the `fdb.Sys` service. `Sys.Live` loads `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread; `Sys.Memory` is FoundationDB in memory, for tests. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer, in progress: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, `DirectorySubspace`, and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents (#45 tracks the rest). |
@@ -38,7 +40,7 @@ In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS
 
 ```rust
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
         let greeting = try { greet()? } catch { fdb.Error { code } => return 1 }
         std.sys.Stdio.write_out("$greeting\n") ?? ()
         fdb.stop() ?? ()
@@ -46,7 +48,7 @@ pub fn main() -> u8 {
     0
 }
 
-fn greet() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
     let db = fdb.Database.open_default()?
     defer db.close()
     let key = std.bytes.of_str("hello")
@@ -68,10 +70,44 @@ body that only writes.
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
 
-Waiting on a future parks the task on a file descriptor that the future's callback signals, so a
-wait needs `std.sys.Poll` (`provide { std.sys.Poll.Live }` at the root). A task that is
-cancelled while it waits, such as the loser of a `race`, cancels the FoundationDB operation and
-fails with `operation_cancelled` (1101).
+Every function of the client declares `needs { fdb.Sys }`, and the root chooses what is under
+it. `fdb.Cluster` is a real cluster: it bundles `fdb.Sys.Live`, the C API, and `std.sys.Poll`,
+because a wait parks the task on a file descriptor that the future's callback signals. A task
+that is cancelled while it waits, such as the loser of a `race`, cancels the FoundationDB
+operation and fails with `operation_cancelled` (1101).
+
+## Testing without a cluster
+
+`fdb.Sys.Memory` is FoundationDB in memory, in one process: provide it instead of `fdb.Cluster`
+and the same code runs on a fresh, empty database that lives as long as the `provide`, with no
+cluster and no `libfdb_c`. Its transactions read a snapshot at their read version, see their own
+writes, conflict like FoundationDB's (a commit fails with `not_committed` when another commit
+wrote what it read), and know every atomic operation and versionstamps. Such a test is pure, so
+`blood test` caches its verdict.
+
+```rust
+test "increments" {
+    provide { fdb.Sys.Memory } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        assert my_increment(db)? == 1
+        // The same layer counts what is still open and fails the next commits on demand.
+        assert fdb.MemoryControl.live_transactions() == 0
+        fdb.MemoryControl.fail_commits([fdb.NOT_COMMITTED])
+        assert my_increment(db)? == 2
+    }
+}
+```
+
+`fdb.Sys.Faulty` fails the next commits above either layer, the real cluster included:
+`provide { fdb.Cluster, fdb.Sys.Faulty }`, then `fdb.Faults.fail_commits([..])`. A
+`commit_unknown_result` (1021) commits and then fails, as it can on a cluster, which is how to
+check that a transaction body is idempotent.
+
+Futures in memory are ready at once, and only the newest version is kept. Watches, the client
+status, estimated range sizes and split points fail with `unsupported_operation` (2108). The top
+of `fdb/memory.blood` lists every difference. The client's own tests run each body on both
+layers (`fdb/database_tests.blood`), so a divergence shows up as a failing pair.
 
 ## Running the tests and examples
 
@@ -93,7 +129,7 @@ blood run table.main
 blood run documents.main
 ```
 
-The tuple tests need no cluster.
+The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
 
 ## Roadmap
 

@@ -73,10 +73,9 @@
               pkgs.python3
               pkgs.git
             ];
-            # Blood links through clang, which reads LIBRARY_PATH for `-lfdb_c`; programs and
-            # tests then load libfdb_c from LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS).
+            # The client loads libfdb_c at run time (dlopen), from FDB_LIBRARY_PATH or else
+            # LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS); nothing links it.
             shellHook = ''
-              export LIBRARY_PATH="${fdb.lib}/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}"
               export LD_LIBRARY_PATH="${fdb.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               export DYLD_LIBRARY_PATH="${fdb.lib}/lib''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
             '';

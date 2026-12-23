@@ -8,9 +8,7 @@ pub linear struct Database { priv raw: u64 }
 /// path is the default cluster file (`FDB_CLUSTER_FILE`, then `/etc/foundationdb/fdb.cluster`).
 pub fn Database.open(cluster_file: str) -> Database needs { Sys } fails { Error } {
     boot()?
-    let raw: u64 = 0
-    check(Sys.create_database(std.bytes.of_str(cluster_file).view_of(), mut raw))?
-    Database { raw }
+    Database { raw: Sys.create_database(std.bytes.of_str(cluster_file).view_of())? }
 }
 
 /// Open the database of the default cluster file.
@@ -25,7 +23,7 @@ pub fn Database.close(move db: Database) needs { Sys } {
 
 /// Set a database option by its code (`fdb.options`).
 pub fn Database.set_option(db: Database, option: i32, value: [u8]) needs { Sys } fails { Error } {
-    check(Sys.database_set_option(db.raw, option, value))?
+    Sys.database_set_option(db.raw, option, value)?
 }
 
 /// The client's status report, a JSON document (API version 730 and later).
@@ -35,9 +33,7 @@ pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } {
 
 /// A new transaction, for callers that drive it themselves. Most code wants `run`.
 pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fails { Error } {
-    let raw: u64 = 0
-    check(Sys.database_create_transaction(db.raw, mut raw))?
-    Transaction { raw }
+    Transaction { raw: Sys.database_create_transaction(db.raw)? }
 }
 
 /// Run `body` in a transaction and commit it, retrying both on retryable errors as
@@ -46,7 +42,7 @@ pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fa
 ///
 /// `body` returns a `Result` (write `try { ... }`): Blood cannot forward a callback's failures
 /// to a concrete `fails` row, and `run` must see FoundationDB errors to retry them.
-pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>) -> T needs { Sys, std.sys.Poll } fails { Error } {
+pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>) -> T needs { Sys } fails { Error } {
     let tr = db.create_transaction()?
     defer tr.close()
     loop {
@@ -61,7 +57,7 @@ pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>
 }
 
 /// `run` for a body that only writes, and so cannot fail: `db.write { mut tr => tr.set(k, v) }`.
-pub fn Database.write(db: Database, body: (mut Transaction) -> ()) needs { Sys, std.sys.Poll } fails { Error } {
+pub fn Database.write(db: Database, body: (mut Transaction) -> ()) needs { Sys } fails { Error } {
     let tr = db.create_transaction()?
     defer tr.close()
     loop {
