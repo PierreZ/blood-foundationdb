@@ -1,0 +1,175 @@
+namespace fdb.recipes
+
+/// Records and an index for one test, cleared before it starts.
+priv fn si_fresh(db: fdb.Database, name: str) -> IndexedRecords needs { fdb.Sys } fails { fdb.Error } {
+    let base = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("simple-index"), fdb.tuple.Element.str(name)])
+    let s = IndexedRecords.new(base.sub([fdb.tuple.Element.str("records")]), base.sub([fdb.tuple.Element.str("index")]))
+    db.write { mut tr => s.clear(tr) }?
+    s
+}
+
+priv fn si_s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+priv fn si_set(db: fdb.Database, s: IndexedRecords, id: str, field: str, value: str) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.set(tr, si_s(id), si_s(field), std.bytes.of_str(value).view_of())? } }?
+}
+
+priv fn si_get(db: fdb.Database, s: IndexedRecords, id: str) -> Option<IndexedRecord> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.get(tr, si_s(id))? } }?
+}
+
+priv fn si_ids(db: fdb.Database, s: IndexedRecords, field: str) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.ids(tr, si_s(field))? } }?
+}
+
+/// Whether `got` is exactly the string ids `want`, in that order.
+priv fn si_same(got: [fdb.tuple.Element], want: [str]) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        if got[i] != si_s(want[i]) { return false }
+    }
+    true
+}
+
+/// Whether the record `id` holds `field` and `value`.
+priv fn si_holds(r: Option<IndexedRecord>, field: str, value: str) -> bool {
+    let .Some(rec) = r else { return false }
+    rec.field == si_s(field) && rec.value.view_of().eq(std.bytes.of_str(value).view_of())
+}
+
+/// How many keys are under `space`.
+priv fn si_keys(db: fdb.Database, space: fdb.tuple.Subspace) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = space.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+    rows.len()
+}
+
+test "empty records find nothing" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "empty")?
+        assert si_get(db, s, "001")? is .None
+        assert si_ids(db, s, "20500")?.len() == 0
+        // Removing a record that is not there does nothing.
+        run(db) { mut tr => try { s.remove(tr, si_s("001"))? } }?
+        assert si_keys(db, s.records)? == 0
+    }
+}
+
+test "records are found by id and by field" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "lookup")?
+        si_set(db, s, "003", "20500", "Sasha")?
+        si_set(db, s, "001", "20500", "Barack")?
+        si_set(db, s, "101", "SW1A 1AA", "Elizabeth")?
+        si_set(db, s, "002", "20500", "Michelle")?
+        assert si_holds(si_get(db, s, "001")?, "20500", "Barack")
+        assert si_holds(si_get(db, s, "101")?, "SW1A 1AA", "Elizabeth")
+        // One range read, ids in tuple order whatever the write order.
+        assert si_same(si_ids(db, s, "20500")?.view_of(), ["001", "002", "003"])
+        assert si_same(si_ids(db, s, "SW1A 1AA")?.view_of(), ["101"])
+        assert si_ids(db, s, "75001")?.len() == 0
+    }
+}
+
+test "changing the field moves the index entry" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "move")?
+        si_set(db, s, "001", "20500", "Barack")?
+        si_set(db, s, "002", "20500", "Michelle")?
+        si_set(db, s, "001", "60637", "Barack")?
+        assert si_holds(si_get(db, s, "001")?, "60637", "Barack")
+        assert si_same(si_ids(db, s, "20500")?.view_of(), ["002"])
+        assert si_same(si_ids(db, s, "60637")?.view_of(), ["001"])
+        // No stale record key or index entry is left behind.
+        assert si_keys(db, s.records)? == 2
+        assert si_keys(db, s.index)? == 2
+    }
+}
+
+test "setting the same field replaces the value" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "replace")?
+        si_set(db, s, "001", "20500", "Barack")?
+        si_set(db, s, "001", "20500", "Barack Obama")?
+        assert si_holds(si_get(db, s, "001")?, "20500", "Barack Obama")
+        assert si_same(si_ids(db, s, "20500")?.view_of(), ["001"])
+        assert si_keys(db, s.index)? == 1
+    }
+}
+
+test "remove clears the record and its index entry" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "remove")?
+        si_set(db, s, "001", "20500", "Barack")?
+        si_set(db, s, "002", "20500", "Michelle")?
+        run(db) { mut tr => try { s.remove(tr, si_s("001"))? } }?
+        assert si_get(db, s, "001")? is .None
+        assert si_same(si_ids(db, s, "20500")?.view_of(), ["002"])
+        assert si_keys(db, s.records)? == 1
+        assert si_keys(db, s.index)? == 1
+    }
+}
+
+test "ids and fields can be any tuple element" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "types")?
+        run(db) { mut tr => try {
+            s.set(tr, .Int(42), .Bool(true), std.bytes.of_str("a").view_of())?
+            s.set(tr, .Int(7), .Bool(true), std.bytes.of_str("b").view_of())?
+            s.set(tr, .Int(9), .Bool(false), std.bytes.of_str("c").view_of())?
+        } }?
+        let ids = run(db) { mut tr => try { s.ids(tr, .Bool(true))? } }?
+        assert ids.len() == 2
+        assert ids[0] == .Int(7)
+        assert ids[1] == .Int(42)
+    }
+}
+
+test "two writers of the same id conflict" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "conflict")?
+        si_set(db, s, "001", "20500", "Barack")?
+        let a = db.create_transaction()?
+        defer a.close()
+        let b = db.create_transaction()?
+        defer b.close()
+        // Both read the record before either commits, as two concurrent `set`s would.
+        let ra: Result<(), Error> = try s.set(a, si_s("001"), si_s("60637"), std.bytes.of_str("a").view_of())
+        let rb: Result<(), Error> = try s.set(b, si_s("001"), si_s("10001"), std.bytes.of_str("b").view_of())
+        assert ra is .Ok(())
+        assert rb is .Ok(())
+        a.commit()?
+        let second: Result<(), fdb.Error> = try b.commit()
+        // 1020: not_committed. Without the read, b would leave a's index entry behind.
+        assert second is .Err(fdb.Error { code: 1020 })
+        assert si_same(si_ids(db, s, "60637")?.view_of(), ["001"])
+        assert si_ids(db, s, "10001")?.len() == 0
+        assert si_keys(db, s.index)? == 1
+    }
+}
+
+test "a record key the recipe did not write is invalid data" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = si_fresh(db, "invalid")?
+        let stray = s.records.pack([si_s("001"), si_s("20500"), si_s("extra")])
+        db.write { mut tr => tr.set(stray.view_of(), std.bytes.of_str("x").view_of()) }?
+        let got: Result<Option<IndexedRecord>, Error> = try si_get(db, s, "001")
+        assert got is .Err(.InvalidData)
+    }
+}

@@ -1,0 +1,100 @@
+/// Store users by id and find them by zipcode, with `fdb.recipes.IndexedRecords`.
+///
+/// The simple index recipe writes each user twice in one transaction: the record
+/// `("examples", "users", id, zipcode) = name` and the index entry
+/// `("examples", "users_by_zip", zipcode, id) = ''`. All the users of a zipcode are then one range
+/// read. The example adds a few users, lists them by zipcode, moves one, and lists again.
+///
+/// Run it in the dev shell, with a cluster up: `blood run simple_index.main`.
+namespace simple_index
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        // `InvalidData`: the other variants belong to recipes this example does not use.
+        _ => "a key under examples/users is not a user record",
+    }
+}
+
+/// A user: id, name, zipcode.
+struct User {
+    id: str
+    name: str
+    zip: str
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let examples = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples")])
+    let users = fdb.recipes.IndexedRecords.new(
+        examples.sub([fdb.tuple.Element.str("users")]),
+        examples.sub([fdb.tuple.Element.str("users_by_zip")]),
+    )
+    let people: Vec<User> = [
+        User { id: "001", name: "Ada", zip: "20500" },
+        User { id: "002", name: "Grace", zip: "20500" },
+        User { id: "003", name: "Edsger", zip: "60637" },
+        User { id: "004", name: "Barbara", zip: "20500" },
+        User { id: "101", name: "Alan", zip: "SW1A 1AA" },
+    ]
+
+    // One transaction writes every record and its index entry: no reader ever sees one without
+    // the other. `set` fails with `fdb.recipes.Error`, so it runs in `fdb.recipes.run`.
+    fdb.recipes.run(db) { mut tr => try {
+        users.clear(tr)
+        for u in people {
+            users.set(tr, fdb.tuple.Element.str(u.id), fdb.tuple.Element.str(u.zip), std.bytes.of_str(u.name).view_of())?
+        }
+    } }?
+
+    let out: str = ""
+    out.push("stored ${people.len()} users\n")
+    out.push(list_zip(db, users, "20500")?)
+    out.push(list_zip(db, users, "SW1A 1AA")?)
+
+    // Edsger moves to 20500: `set` reads the old record, so it removes the 60637 entry too.
+    fdb.recipes.run(db) { mut tr => try {
+        users.set(tr, fdb.tuple.Element.str("003"), fdb.tuple.Element.str("20500"), std.bytes.of_str("Edsger").view_of())?
+    } }?
+    out.push("after user 003 moved to 20500:\n")
+    out.push(list_zip(db, users, "20500")?)
+    out.push(list_zip(db, users, "60637")?)
+    out
+}
+
+/// One line listing the users of `zip`: the ids come from one range read of the index, then each
+/// record is read by id.
+priv fn list_zip(db: fdb.Database, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let line = fdb.recipes.run(db) { mut tr => try { names_in(tr, users, zip)? } }?
+    "  $zip:$line\n"
+}
+
+priv fn names_in(tr: fdb.Transaction, users: fdb.recipes.IndexedRecords, zip: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let line: str = ""
+    let ids = users.ids(tr, fdb.tuple.Element.str(zip))?
+    if ids.len() == 0 { return " nobody" }
+    for id in ids {
+        let .String(text) = id else { fail .InvalidData }
+        let .Some(rec) = users.get(tr, id)? else { fail .InvalidData }
+        line.push(" ${std.text.from_utf8_slice(rec.value.view_of()) ?? "?"} ($text)")
+    }
+    line
+}
