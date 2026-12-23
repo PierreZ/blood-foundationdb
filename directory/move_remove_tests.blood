@@ -1,0 +1,236 @@
+namespace fdb.directory
+
+/// `fresh_layer`, but the layer takes manual prefixes.
+priv fn fresh_manual_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+    let (base, _) = fresh_layer(db, name)?
+    let nodes = base.prefix.clone()
+    nodes.push(0xfe)
+    let dl = DirectoryLayer.new(fdb.tuple.Subspace.from_bytes(nodes.view_of()), base, true)
+    (base, dl)
+}
+
+priv fn move_error(dl: DirectoryLayer, db: fdb.Database, old_path: [str], new_path: [str]) -> Option<Error> needs { fdb.Sys, std.sys.Poll } {
+    let r = try dl.move_directory_db(db, old_path, new_path)
+    r.err()
+}
+
+priv fn remove_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys, std.sys.Poll } {
+    let r = try dl.remove_db(db, path)
+    r.err()
+}
+
+priv fn manual_error(dl: DirectoryLayer, db: fdb.Database, path: [str], prefix: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random, std.sys.Poll } {
+    let r = try dl.create_with_prefix_db(db, path, [], prefix)
+    r.err()
+}
+
+/// The value at `key`, outside the directory layer.
+priv fn read(db: fdb.Database, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+    db.run { mut tr => try { tr.get(key)? } }?
+}
+
+/// How many keys start with `prefix`.
+priv fn count_under(db: fdb.Database, prefix: [u8]) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+    let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail fdb.Error { code: 2000 } }
+    let rows = db.run { mut tr => try { tr.get_range_keys(prefix, end.view_of(), fdb.RangeOptions {})? } }?
+    rows.len()
+}
+
+test "a moved directory keeps its prefix and subdirectories" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "move")?
+        let a = dl.create_db(db, ["a"], b"layer-a")?
+        let child = dl.create_db(db, ["a", "child"], [])?
+        dl.create_db(db, ["dest"], [])?
+        db.write { mut tr => tr.set(a.pack([.Int(1)]).view_of(), b"one") }?
+        let moved = dl.move_directory_db(db, ["a"], ["dest", "b"])?
+        assert moved.path == ["dest", "b"]
+        assert moved.key() == a.key()
+        assert moved.layer == std.bytes.of_str("layer-a")
+        assert !dl.exists_db(db, ["a"])?
+        assert dl.list_db(db, [])? == ["dest"]
+        assert dl.list_db(db, ["dest"])? == ["b"]
+        assert dl.open_db(db, ["dest", "b"], [])?.key() == a.key()
+        assert dl.open_db(db, ["dest", "b", "child"], [])?.key() == child.key()
+        // The contents did not move.
+        assert read(db, a.pack([.Int(1)]).view_of())? == .Some(std.bytes.of_str("one"))
+        // A rename at the root.
+        let renamed = dl.move_directory_db(db, ["dest"], ["top"])?
+        assert renamed.path == ["top"]
+        assert dl.list_db(db, [])? == ["top"]
+        assert dl.open_db(db, ["top", "b", "child"], [])?.key() == child.key()
+    }
+}
+
+test "move refuses bad sources and destinations" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "move-errors")?
+        dl.create_db(db, ["a", "b"], [])?
+        dl.create_db(db, ["c"], [])?
+        assert move_error(dl, db, ["nope"], ["d"]) == .Some(.DoesNotExist)
+        assert move_error(dl, db, ["a"], ["c"]) == .Some(.AlreadyExists)
+        assert move_error(dl, db, ["a"], []) == .Some(.AlreadyExists)
+        assert move_error(dl, db, ["a"], ["missing", "d"]) == .Some(.ParentDoesNotExist)
+        assert move_error(dl, db, ["a"], ["a", "b", "d"]) == .Some(.MoveIntoItself)
+        assert move_error(dl, db, ["a"], ["a"]) == .Some(.MoveIntoItself)
+        assert move_error(dl, db, [], ["d"]) == .Some(.CannotMoveRoot)
+        let r = try run(db) { mut tr => try { dl.move_to(tr, ["d"])? } }
+        assert r.err() == .Some(.CannotMoveRoot)
+        // Nothing moved.
+        assert dl.list_db(db, [])? == ["a", "c"]
+        assert dl.list_db(db, ["a"])? == ["b"]
+    }
+}
+
+test "a subspace moves itself and its subdirectories" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "move-subspace")?
+        let app = dl.create_db(db, ["app"], [])?
+        let users = run(db) { mut tr => try { app.create(tr, ["users"], [])? } }?
+        let renamed = run(db) { mut tr => try { app.move_directory(tr, ["users"], ["people"])? } }?
+        assert renamed.path == ["app", "people"]
+        assert renamed.key() == users.key()
+        let moved = run(db) { mut tr => try { app.move_to(tr, ["other"])? } }?
+        assert moved.path == ["other"]
+        assert moved.key() == app.key()
+        assert dl.list_db(db, [])? == ["other"]
+        assert dl.list_db(db, ["other"])? == ["people"]
+    }
+}
+
+test "remove clears the directory, its subdirectories and their contents" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_layer(db, "remove")?
+        let keep = dl.create_db(db, ["keep"], [])?
+        let a = dl.create_db(db, ["a"], [])?
+        let b = dl.create_db(db, ["a", "b"], [])?
+        let c = dl.create_db(db, ["a", "b", "c"], [])?
+        db.write { mut tr =>
+            tr.set(keep.pack([.Int(0)]).view_of(), b"k")
+            tr.set(a.pack([.Int(0)]).view_of(), b"a")
+            tr.set(b.pack([.Int(0)]).view_of(), b"b")
+            tr.set(c.pack([.Int(0)]).view_of(), b"c")
+        }?
+        dl.remove_db(db, ["a"])?
+        assert !dl.exists_db(db, ["a"])?
+        assert dl.list_db(db, [])? == ["keep"]
+        assert count_under(db, a.key().view_of())? == 0
+        assert count_under(db, b.key().view_of())? == 0
+        assert count_under(db, c.key().view_of())? == 0
+        assert read(db, keep.pack([.Int(0)]).view_of())? == .Some(std.bytes.of_str("k"))
+        // The nodes of the removed directories are gone too.
+        let nodes = base.prefix.clone()
+        nodes.push(0xfe)
+        let node_space = fdb.tuple.Subspace.from_bytes(nodes.view_of())
+        for d in [a.key(), b.key(), c.key()] {
+            let (nb, ne) = node_space.sub([.Bytes(d.clone())]).range([])
+            let rows = db.run { mut tr => try { tr.get_range_keys(nb.view_of(), ne.view_of(), fdb.RangeOptions {})? } }?
+            assert rows.is_empty()
+        }
+        // The path can be created again, with a new prefix.
+        let again = dl.create_db(db, ["a"], [])?
+        assert again.key() != a.key()
+    }
+}
+
+test "remove refuses a missing directory and the root" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "remove-errors")?
+        dl.create_db(db, ["a"], [])?
+        assert remove_error(dl, db, ["nope"]) == .Some(.DoesNotExist)
+        assert remove_error(dl, db, ["a", "nope"]) == .Some(.DoesNotExist)
+        assert remove_error(dl, db, []) == .Some(.CannotRemoveRoot)
+        assert !dl.remove_if_exists_db(db, ["nope"])?
+        assert dl.remove_if_exists_db(db, ["a"])?
+        assert !dl.remove_if_exists_db(db, ["a"])?
+        let r = try dl.remove_if_exists_db(db, [])
+        assert r.err() == .Some(.CannotRemoveRoot)
+    }
+}
+
+test "a subspace removes itself or a subdirectory" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "remove-subspace")?
+        let app = dl.create_db(db, ["app"], [])?
+        run(db) { mut tr => try { app.create(tr, ["x"], [])? } }?
+        run(db) { mut tr => try { app.create(tr, ["y"], [])? } }?
+        run(db) { mut tr => try { app.remove(tr, ["x"])? } }?
+        assert dl.list_db(db, ["app"])? == ["y"]
+        assert !run(db) { mut tr => try { app.remove_if_exists(tr, ["x"])? } }?
+        run(db) { mut tr => try { app.remove(tr, [])? } }?
+        assert !dl.exists_db(db, ["app"])?
+        assert !dl.exists_db(db, ["app", "y"])?
+    }
+}
+
+test "a partition is removed whole" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "remove-partition")?
+        let p = dl.create_db(db, ["p"], b"partition")?
+        db.write { mut tr => tr.set(p.pack([.Int(0)]).view_of(), b"inside") }?
+        assert remove_error(dl, db, ["p", "inner"]) == .Some(.PartitionUnsupported)
+        assert move_error(dl, db, ["p", "inner"], ["q"]) == .Some(.PartitionUnsupported)
+        dl.remove_db(db, ["p"])?
+        assert !dl.exists_db(db, ["p"])?
+        assert count_under(db, p.key().view_of())? == 0
+    }
+}
+
+test "a manual prefix is used when it is free" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_manual_layer(db, "manual")?
+        let prefix = base.pack([fdb.tuple.Element.str("mine")])
+        let d = dl.create_with_prefix_db(db, ["m"], b"lay", prefix.view_of())?
+        assert d.key() == prefix
+        assert d.layer == std.bytes.of_str("lay")
+        assert dl.open_db(db, ["m"], [])?.key() == prefix
+        // Inside, around or equal to a directory's prefix: in use.
+        let inside = prefix.clone()
+        inside.push(1)
+        assert manual_error(dl, db, ["in"], inside.view_of()) == .Some(.PrefixInUse)
+        assert manual_error(dl, db, ["around"], prefix[0..prefix.len() - 1]) == .Some(.PrefixInUse)
+        assert manual_error(dl, db, ["same"], prefix.view_of()) == .Some(.PrefixInUse)
+        // Empty, or inside the node subspace: in use.
+        assert manual_error(dl, db, ["empty"], []) == .Some(.PrefixInUse)
+        let in_nodes = base.prefix.clone()
+        in_nodes.push(0xfe)
+        in_nodes.push(7)
+        assert manual_error(dl, db, ["nodes"], in_nodes.view_of()) == .Some(.PrefixInUse)
+        // An existing path: already exists, whatever the prefix.
+        let other = base.pack([fdb.tuple.Element.str("other")])
+        assert manual_error(dl, db, ["m"], other.view_of()) == .Some(.AlreadyExists)
+        // A manual prefix and automatic ones side by side.
+        let auto = dl.create_db(db, ["auto"], [])?
+        assert auto.key() != prefix
+        let nested = dl.create_with_prefix_db(db, ["m", "sub"], [], other.view_of())?
+        assert nested.key() == other
+        assert dl.list_db(db, ["m"])? == ["sub"]
+    }
+}
+
+test "manual prefixes need allow_manual_prefixes" {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_layer(db, "manual-off")?
+        let prefix = base.pack([fdb.tuple.Element.str("mine")])
+        assert manual_error(dl, db, ["m"], prefix.view_of()) == .Some(.ManualPrefixesDisabled)
+        assert !dl.exists_db(db, ["m"])?
+    }
+}

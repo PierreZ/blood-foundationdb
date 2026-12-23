@@ -1,0 +1,112 @@
+/// The multimap recipe: an index maps to a multiset of values.
+///
+/// https://apple.github.io/foundationdb/multimaps.html. Each (index, value) pair is one key,
+/// `(subspace, index, value)`, whose value is how many times the value was added: an 8-byte
+/// little-endian integer, the layout of the atomic `Add` mutation. All the values of an index are
+/// adjacent keys, so they are one range read. A value whose count drops to 0 is cleared, which
+/// keeps the representation sparse.
+namespace fdb.recipes
+
+/// A multimap stored under `space`, which it owns: nothing else should write there. Indexes and
+/// values are tuple elements of any type.
+pub struct Multimap {
+    space: fdb.tuple.Subspace
+}
+
+/// One value of an index and how many times it is there (at least 1).
+pub struct Counted {
+    pub value: fdb.tuple.Element
+    pub count: u64
+}
+
+pub fn Multimap.new(move space: fdb.tuple.Subspace) -> Multimap {
+    Multimap { space }
+}
+
+/// Add `value` once to `index`. An atomic `Add`, with no read: concurrent adds never conflict.
+pub fn Multimap.add(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element, value: fdb.tuple.Element) needs { fdb.Sys } {
+    tr.atomic_op(m.key(index, value).view_of(), le_i64(1).view_of(), .Add)
+}
+
+/// Remove `value` once from `index`, and return how many times it is still there. Reads the
+/// count, so that it never goes below 0: unlike `add`, a subtract can conflict. Clears the key
+/// when the last one goes; does nothing when the value is not there.
+pub fn Multimap.subtract(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    let key = m.key(index, value)
+    let n = count_of(get(tr, key.view_of())?)?
+    if n > 1 {
+        tr.atomic_op(key.view_of(), le_i64(-1).view_of(), .Add)
+        return n - 1
+    }
+    if n == 1 { tr.clear(key.view_of()) }
+    0
+}
+
+/// The distinct values of `index`, in tuple order. Empty when the index has none.
+pub fn Multimap.get(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    let out: Vec<fdb.tuple.Element> = []
+    for c in m.counts(tr, index)? { out.push(c.value.clone()) }
+    out
+}
+
+/// The distinct values of `index` with their counts, in tuple order.
+pub fn Multimap.counts(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element) -> Vec<Counted> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    let (begin, end) = m.space.range([index.clone()])
+    let out: Vec<Counted> = []
+    for kv in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {
+        let t = unpack(m.space, kv.key.view_of())?
+        if t.len() != 2 { fail .InvalidData }
+        let n = decode_count(kv.value.view_of())?
+        if n == 0 { fail .InvalidData }
+        out.push(Counted { value: t[1].clone(), count: n })
+    }
+    out
+}
+
+/// How many times `value` is in `index`: 0 when it is not there.
+pub fn Multimap.count(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    count_of(get(tr, m.key(index, value).view_of())?)?
+}
+
+/// Whether `value` is in `index` at least once.
+pub fn Multimap.contains(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element, value: fdb.tuple.Element) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    get(tr, m.key(index, value).view_of())? is .Some(_)
+}
+
+/// Remove every value of `index`.
+pub fn Multimap.clear_index(m: Multimap, tr: fdb.Transaction, index: fdb.tuple.Element) needs { fdb.Sys } {
+    let (begin, end) = m.space.range([index.clone()])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// Remove the whole multimap.
+pub fn Multimap.clear(m: Multimap, tr: fdb.Transaction) needs { fdb.Sys } {
+    let (begin, end) = m.space.range([])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+priv fn Multimap.key(m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> Vec<u8> {
+    m.space.pack([index.clone(), value.clone()])
+}
+
+/// The count stored in a multimap value: 0 when absent, `InvalidData` when it is not 8 bytes or
+/// is negative.
+priv fn count_of(v: Option<Vec<u8>>) -> u64 fails { Error } {
+    let .Some(b) = v else { return 0 }
+    decode_count(b.view_of())?
+}
+
+priv fn decode_count(b: [u8]) -> u64 fails { Error } {
+    if b.len() != 8 { fail .InvalidData }
+    let n = std.bytes.load_u64_le(b, 0).to_i64()
+    if n < 0 { fail .InvalidData }
+    n.to_u64()
+}
+
+/// `n` as 8 little-endian bytes, the operand of the `Add` mutation (two's complement, so adding
+/// -1 subtracts one).
+priv fn le_i64(n: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}

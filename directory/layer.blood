@@ -53,7 +53,7 @@ priv const PARTITION: [u8; 9] = [0x70, 0x61, 0x72, 0x74, 0x69, 0x74, 0x69, 0x6f,
 /// The directory at `path`, created with its missing parents if it does not exist. A non-empty
 /// `layer` must match the layer of an existing directory, and is recorded on a new one.
 pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
-    try { create_or_open_in(dl, tr, path, layer, true, true)? } catch {
+    try { create_or_open_in(dl, tr, path, layer, .None, true, true)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
     }
@@ -61,7 +61,7 @@ pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, pa
 
 /// The directory at `path`, which must exist. A non-empty `layer` must match its layer.
 pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
-    try { create_or_open_in(dl, tr, path, layer, false, true)? } catch {
+    try { create_or_open_in(dl, tr, path, layer, .None, false, true)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
     }
@@ -70,7 +70,7 @@ pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str],
 /// A new directory at `path`, with its missing parents. Fails with `AlreadyExists` if there is
 /// one. A non-empty `layer` is recorded on it.
 pub fn DirectoryLayer.create(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
-    try { create_or_open_in(dl, tr, path, layer, true, false)? } catch {
+    try { create_or_open_in(dl, tr, path, layer, .None, true, false)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
     }
@@ -88,6 +88,54 @@ pub fn DirectoryLayer.exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str
 /// lists the root.
 pub fn DirectoryLayer.list(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     try { list_in(dl, tr, path)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// A new directory at `path` whose contents live under `prefix`, chosen by the caller, with its
+/// missing parents. Only on a layer built with `allow_manual_prefixes`; `prefix` must not be
+/// empty, nor contain or be contained in the prefix of another directory or the node subspace
+/// (`PrefixInUse`).
+pub fn DirectoryLayer.create_with_prefix(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
+    try { create_or_open_in(dl, tr, path, layer, .Some(prefix.to_vec()), true, false)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// Move the directory at `old_path` to `new_path`. Its prefix, and so its contents and its
+/// subdirectories, stay where they are; directories already open keep working. Fails with
+/// `DoesNotExist` without a directory at `old_path`, `AlreadyExists` with one at `new_path`,
+/// `ParentDoesNotExist` when the parent of `new_path` is missing, `MoveIntoItself` when
+/// `new_path` is `old_path` or under it, and `CannotMoveRoot` for the empty `old_path`.
+pub fn DirectoryLayer.move_directory(dl: DirectoryLayer, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectorySubspace needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    try { move_in(dl, tr, old_path, new_path)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// The root of a directory layer cannot be moved: always fails with `CannotMoveRoot`. Move a
+/// directory with `move_directory`, or with `move_to` on its `DirectorySubspace`.
+pub fn DirectoryLayer.move_to(dl: DirectoryLayer, tr: fdb.Transaction, new_path: [str]) -> DirectorySubspace fails { Error } {
+    fail .CannotMoveRoot
+}
+
+/// Remove the directory at `path`: its contents, its subdirectories and theirs. Fails with
+/// `DoesNotExist` if there is none, and `CannotRemoveRoot` for the empty path. Clients that
+/// already opened it can still write under its prefix afterwards.
+pub fn DirectoryLayer.remove(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    let removed = try { remove_in(dl, tr, path)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+    if !removed { fail .DoesNotExist }
+}
+
+/// `remove`, but a missing directory is not an error: whether there was one to remove.
+pub fn DirectoryLayer.remove_if_exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    try { remove_in(dl, tr, path)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
     }
@@ -116,6 +164,26 @@ pub fn DirectoryLayer.exists_db(dl: DirectoryLayer, db: fdb.Database, path: [str
 /// `list` in its own transaction, retried by `run`.
 pub fn DirectoryLayer.list_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.list(tr, path)? } }?
+}
+
+/// `create_with_prefix` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.create_with_prefix_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8], prefix: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
+    run(db) { mut tr => try { dl.create_with_prefix(tr, path, layer, prefix)? } }?
+}
+
+/// `move_directory` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.move_directory_db(dl: DirectoryLayer, db: fdb.Database, old_path: [str], new_path: [str]) -> DirectorySubspace needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    run(db) { mut tr => try { dl.move_directory(tr, old_path, new_path)? } }?
+}
+
+/// `remove` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.remove_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    run(db) { mut tr => try { dl.remove(tr, path)? } }?
+}
+
+/// `remove_if_exists` in its own transaction, retried and committed by `run`.
+pub fn DirectoryLayer.remove_if_exists_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    run(db) { mut tr => try { dl.remove_if_exists(tr, path)? } }?
 }
 
 /// Where a path lookup stopped.
@@ -178,8 +246,9 @@ priv fn version_bytes() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], allow_create: bool, allow_open: bool) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.Error, Error } {
+priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], manual: Option<Vec<u8>>, allow_create: bool, allow_open: bool) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.Error, Error } {
     check_version(dl, tr, false)?
+    if manual.is_some() && !dl.allow_manual_prefixes { fail .ManualPrefixesDisabled }
     if path.is_empty() { fail .CannotOpenRoot }
     let found = find(dl, tr, path)?
     if found.prefix is .Some(existing) && found.depth == path.len() {
@@ -192,14 +261,11 @@ priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], 
     if !allow_create { fail .DoesNotExist }
     check_version(dl, tr, true)?
 
-    let prefix = dl.content_subspace.prefix.clone()
-    prefix.append_move(dl.allocator.allocate(tr)?)
-    if !is_prefix_empty(tr, prefix.view_of())? { fail .PrefixNotEmpty }
-    if !is_prefix_free(dl, tr, prefix.view_of(), true)? { fail .PrefixInUse }
+    let prefix = new_prefix(dl, tr, manual)?
 
     let n = path.len()
     let parent = if n > 1 {
-        let p = create_or_open_in(dl, tr, path[0..n - 1], [], true, true)?
+        let p = create_or_open_in(dl, tr, path[0..n - 1], [], .None, true, true)?
         node_with_prefix(dl, p.subspace.prefix.view_of())
     } else {
         dl.root_node.clone()
@@ -208,6 +274,21 @@ priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], 
     tr.set(parent.pack([.Int(SUBDIRS), .String(path[n - 1].clone())]).view_of(), prefix.view_of())
     tr.set(node.pack([fdb.tuple.Element.bytes(b"layer")]).view_of(), layer)
     contents_of_node(dl, prefix.view_of(), path, layer)
+}
+
+/// The prefix of a new directory: `manual` if it is free, else one from the allocator, checked
+/// as the other bindings do (no key under it, no overlap with a manual prefix). As in the Python
+/// and Rust bindings, keys under a manual prefix are not an error: the caller chose it.
+priv fn new_prefix(dl: DirectoryLayer, tr: fdb.Transaction, manual: Option<Vec<u8>>) -> Vec<u8> needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.Error, Error } {
+    if manual is .Some(p) {
+        if !is_prefix_free(dl, tr, p.view_of(), false)? { fail .PrefixInUse }
+        return p.clone()
+    }
+    let prefix = dl.content_subspace.prefix.clone()
+    prefix.append_move(dl.allocator.allocate(tr)?)
+    if !is_prefix_empty(tr, prefix.view_of())? { fail .PrefixNotEmpty }
+    if !is_prefix_free(dl, tr, prefix.view_of(), true)? { fail .PrefixInUse }
+    prefix
 }
 
 /// The directory whose prefix is `prefix`, opened at `path`.
@@ -244,6 +325,75 @@ priv fn list_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str
         names.push(name)
     }
     names
+}
+
+/// Whether `path` is `prefix` or a path under it.
+priv fn starts_with(path: [str], prefix: [str]) -> bool {
+    if path.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// Whether the lookup stopped at a partition before the end of a path of `len` names.
+priv fn in_partition(n: Node, len: u64) -> bool {
+    n.prefix.is_some() && n.depth < len
+}
+
+priv fn move_in(dl: DirectoryLayer, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectorySubspace needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
+    check_version(dl, tr, true)?
+    if old_path.is_empty() { fail .CannotMoveRoot }
+    if starts_with(new_path, old_path) { fail .MoveIntoItself }
+    let old_node = find(dl, tr, old_path)?
+    let new_node = find(dl, tr, new_path)?
+    let .Some(prefix) = old_node.prefix else { fail .DoesNotExist }
+    // #20: a move inside one partition goes to the partition's own layer.
+    if old_node.depth < old_path.len() || in_partition(new_node, new_path.len()) { fail .PartitionUnsupported }
+    if new_node.prefix.is_some() { fail .AlreadyExists }
+    let n = new_path.len()
+    let parent = find(dl, tr, new_path[0..n - 1])?
+    let .Some(parent_prefix) = parent.prefix else { fail .ParentDoesNotExist }
+    let link = node_with_prefix(dl, parent_prefix.view_of()).pack([.Int(SUBDIRS), .String(new_path[n - 1].clone())])
+    tr.set(link.view_of(), prefix.view_of())
+    remove_from_parent(dl, tr, old_path)?
+    contents_of_node(dl, prefix.view_of(), new_path, old_node.layer.view_of())
+}
+
+/// Remove the directory at `path` if there is one; whether there was.
+priv fn remove_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
+    check_version(dl, tr, true)?
+    if path.is_empty() { fail .CannotRemoveRoot }
+    let found = find(dl, tr, path)?
+    let .Some(prefix) = found.prefix else { return false }
+    // #20: a directory inside a partition is removed by the partition's own layer.
+    if found.depth < path.len() { fail .PartitionUnsupported }
+    remove_recursive(dl, tr, prefix.view_of())?
+    remove_from_parent(dl, tr, path)?
+    true
+}
+
+/// Clear the link from the parent of `path` to it.
+priv fn remove_from_parent(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
+    let n = path.len()
+    let parent = find(dl, tr, path[0..n - 1])?
+    let .Some(parent_prefix) = parent.prefix else { fail .InvalidMetadata }
+    tr.clear(node_with_prefix(dl, parent_prefix.view_of()).pack([.Int(SUBDIRS), .String(path[n - 1].clone())]).view_of())
+}
+
+/// Clear the contents and the node of the directory whose prefix is `prefix`, and of all the
+/// directories under it.
+priv fn remove_recursive(dl: DirectoryLayer, tr: fdb.Transaction, prefix: [u8]) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
+    let node = node_with_prefix(dl, prefix)
+    let (b, e) = node.range([.Int(SUBDIRS)])
+    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})?
+    for row in rows {
+        remove_recursive(dl, tr, row.value.view_of())?
+    }
+    let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    tr.clear_range(prefix, end.view_of())
+    let (nb, ne) = node.range([])
+    tr.clear_range(nb.view_of(), ne.view_of())
 }
 
 /// Whether no key starts with `prefix`.

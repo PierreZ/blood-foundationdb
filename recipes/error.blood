@@ -35,6 +35,11 @@ priv fn range(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector,
     tr.get_range(begin, end, opts) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 
+/// Read one key, failing with `Error`.
+priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+    tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
 /// Unpack a key of `space`, failing with `InvalidData` when it is not a tuple of that subspace.
 priv fn unpack(space: fdb.tuple.Subspace, key: [u8]) -> Vec<fdb.tuple.Element> fails { Error } {
     space.unpack(key) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }

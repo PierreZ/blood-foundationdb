@@ -1,0 +1,119 @@
+/// Store JSON-like documents, then read them back whole or in parts, with
+/// `fdb.recipes.Documents`.
+///
+/// The hierarchical documents recipe flattens a document into one key per leaf:
+/// `("examples", "documents", id, step, step, ..)`, where a step is a map key (a string) or a list
+/// index (an integer), and the value is the leaf. The example stores two people under random ids,
+/// prints the keys of one of them, then reads a subdocument and a single leaf by their paths:
+/// each is one read, because the keys of a subdocument sit next to each other.
+///
+/// Run it in the dev shell, with a cluster up: `blood run documents.main`.
+namespace documents
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/documents was not written by the recipe",
+        _ => "the documents recipe failed",
+    }
+}
+
+/// A person, as a document: a map holding a string, a number, a nested map and a list of maps.
+priv fn person(name: str, born: i64, city: str, langs: [str]) -> fdb.recipes.Doc {
+    let known: Vec<fdb.recipes.Doc> = []
+    for i in 0..langs.len() {
+        known.push(.Map([
+            fdb.recipes.doc_entry("lang", .Str(langs[i].clone())),
+            fdb.recipes.doc_entry("rank", .Int(i.to_i64() + 1)),
+        ]))
+    }
+    .Map([
+        fdb.recipes.doc_entry("name", .Str(name.clone())),
+        fdb.recipes.doc_entry("born", .Int(born)),
+        fdb.recipes.doc_entry("address", .Map([fdb.recipes.doc_entry("city", .Str(city.clone())), fdb.recipes.doc_entry("zip", .Null)])),
+        fdb.recipes.doc_entry("languages", .List(known)),
+        fdb.recipes.doc_entry("pets", .List([])),
+    ])
+}
+
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("documents")])
+    let docs = fdb.recipes.Documents.new(space.clone())
+    let (b, e) = space.range([])
+    fdb.recipes.run(db) { mut tr =>
+        tr.clear_range(b.view_of(), e.view_of())
+        .Ok(())
+    }?
+
+    let ada = person("Ada", 1815, "London", ["Analytical Engine notation", "French"])
+    let grace = person("Grace", 1906, "New York", ["COBOL", "FLOW-MATIC", "assembly"])
+    // `insert_new` picks a random free id. Both inserts in one transaction: both or neither.
+    let (ada_id, grace_id) = fdb.recipes.run(db) { mut tr => try { (docs.insert_new(tr, ada)?, docs.insert_new(tr, grace)?) } }?
+
+    let out: str = "stored Ada as $ada_id and Grace as $grace_id\n\nAda's keys, one per leaf:\n"
+    let (ab, ae) = space.range([.Int(ada_id)])
+    let rows = fdb.recipes.run(db) { mut tr => try { rows(tr, ab.view_of(), ae.view_of())? } }?
+    for kv in rows {
+        let key = space.unpack(kv.key.view_of()) ?? []
+        let value = fdb.tuple.unpack(kv.value.view_of()) ?? []
+        out.push("  ${tuple_text(key[1..])} = ${tuple_text(value.view_of())}\n")
+    }
+
+    let whole = fdb.recipes.run(db) { mut tr => try { docs.get(tr, grace_id)? } }?
+    out.push("\nGrace, read back whole:\n  ${json(whole)}\n")
+    let langs = fdb.recipes.run(db) { mut tr => try { docs.get_at(tr, grace_id, [fdb.recipes.doc_key("languages")])? } }?
+    out.push("Grace's languages (one range read):\n  ${json(langs)}\n")
+    let second = fdb.recipes.run(db) { mut tr => try { docs.get_at(tr, grace_id, [fdb.recipes.doc_key("languages"), fdb.recipes.doc_index(1), fdb.recipes.doc_key("lang")])? } }?
+    out.push("Grace's second language (one point read):\n  ${json(second)}\n")
+    let missing = fdb.recipes.run(db) { mut tr => try { docs.get_at(tr, ada_id, [fdb.recipes.doc_key("email")])? } }?
+    out.push("Ada's email:\n  ${json(missing)}\n")
+    out
+}
+
+priv fn json(doc: Option<fdb.recipes.Doc>) -> str {
+    match doc {
+        .Some(d) => d.to_json(),
+        .None => "(nothing there)",
+    }
+}
+
+/// A tuple as `(a, 1, nil)`, for the elements the recipe uses.
+priv fn tuple_text(t: [fdb.tuple.Element]) -> str {
+    let out: str = "("
+    for i in 0..t.len() {
+        if i > 0 { out.push(", ") }
+        match t[i] {
+            .String(s) => out.push("\"$s\""),
+            .Int(n) => out.push("$n"),
+            .Nil => out.push("nil"),
+            .Bool(x) => out.push("$x"),
+            _ => out.push("?"),
+        }
+    }
+    out.push(")")
+    out
+}
+
+/// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+    tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
