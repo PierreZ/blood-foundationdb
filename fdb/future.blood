@@ -2,6 +2,50 @@
 ///
 /// Each future type is `linear`: it must end in one of its `wait*` functions, which block the
 /// calling thread until the future is ready, read its result and destroy it, or in `cancel`.
+///
+/// # Waiting through a callback (design of #4, step 2)
+///
+/// Blocking in `fdb_future_block_until_ready` holds a thread and cannot be cancelled. Step 2
+/// waits through `fdb_future_set_callback` instead, so a timeout or a lost `race` ends the wait.
+/// The model in `future_model_tests.blood` explores every interleaving of these steps with one
+/// or two waiters, and the C shim implements them as written here.
+///
+/// What libfdb_c guarantees (`flow/include/flow/ThreadHelper.h`, `bindings/c/fdb_c.cpp`): a
+/// callback runs at most once, when the future becomes ready; `set_callback` on a ready future
+/// runs it at once on the calling thread (the docs only say "may", so the model also explores a
+/// later call on the network thread); `fdb_future_cancel` and `fdb_future_destroy` of a future
+/// that is not ready post the cancellation to the network thread, which later sets
+/// `operation_cancelled` and runs the callback: the future is not ready when they return. A
+/// watch is only ever ready once its change happens or it is cancelled.
+///
+/// The handoff is a small C struct that the shim allocates per wait. It holds the wake signal and
+/// two references, one for the waiter and one for the callback; whoever drops the last one frees
+/// it. The callback gets the handoff as its parameter (never a global slot), only signals and
+/// drops its reference, and never calls back into FDB.
+///
+/// The wake signal must remember a wake that comes before the wait, and the task's cancellation
+/// must interrupt the wait. The plan: the handoff owns an eventfd (a pipe on macOS) that the
+/// callback writes, and the waiter waits for it to be readable with `std.sync.wait_any`, which
+/// fails with `std.tasks.Cancelled` when the task is cancelled. A `@c_fn` that notifies a
+/// `WaitFlag` (`wait_cancel`) would satisfy the model too, but would run Blood code on the
+/// network thread, which is not a Blood thread.
+///
+/// The waiter's steps (`Waiter` in the model):
+/// 1. Check: when `fdb_future_is_ready`, read the result at once (step 4) with no handoff.
+/// 2. Register: allocate the handoff with two references and set the callback with it as the
+///    parameter. The callback may already have run when `set_callback` returns.
+/// 3. Park: wait for the signal. If it is set (now or later), go to 4. If the task is cancelled
+///    first, go to 5 without reading: the future may still be pending, and cancelling it does
+///    not make it ready.
+/// 4. Read the result. The signal means the callback ran, so the future is ready.
+/// 5. Destroy the future. When it is not ready this posts its cancellation, and the callback
+///    still runs later on the network thread with `operation_cancelled`.
+/// 6. Release: drop the waiter's reference. Never free the handoff directly: after a cancelled
+///    park the callback may not have run yet.
+///
+/// The callback's steps: set the signal, then drop its reference (freeing the handoff if the
+/// waiter is gone). A cancelled waiter never waits for the callback, so it finishes even when the
+/// future never fires.
 namespace fdb
 
 /// A future with no value (commit, on_error, watch).
