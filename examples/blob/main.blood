@@ -1,0 +1,88 @@
+/// Store a text larger than one FoundationDB value as a blob, with `fdb.recipes.Blob`.
+///
+/// The blob recipe cuts the bytes into chunks of at most `fdb.recipes.CHUNK_SIZE` bytes, keyed by
+/// their offset: `("examples", "blob", offset)`. The example writes a 25 kB text, appends a line,
+/// reads one window from the middle (only the chunks that hold it), then reads it all back.
+///
+/// Run it in the dev shell, with a cluster up: `blood run blob.main`.
+namespace blob
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/blob is not a chunk",
+    }
+}
+
+/// A text of `lines` numbered lines, about 50 bytes each.
+priv fn poem(lines: u64) -> str {
+    let out: str = ""
+    for i in 1..lines + 1 {
+        out.push("line $i: the quick brown fox jumps over the dog\n")
+    }
+    out
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("blob")])
+    let blob = fdb.recipes.Blob.new(space.clone())
+    let text = std.bytes.of_str(poem(500))
+
+    // Recipe operations fail with `fdb.recipes.Error` (a FoundationDB error, or a key that is not
+    // a chunk), so they run in `fdb.recipes.run`, which retries FoundationDB errors like `db.run`.
+    // `write` only sets keys: it cannot fail and never conflicts.
+    fdb.recipes.run(db) { mut tr =>
+        blob.write(tr, text.view_of())
+        .Ok(())
+    }?
+    fdb.recipes.run(db) { mut tr => try { blob.append(tr, std.bytes.of_str("the end\n").view_of())? } }?
+    let size = fdb.recipes.run(db) { mut tr => try { blob.size(tr)? } }?
+
+    // The chunks themselves, as plain keys.
+    let (b, e) = space.range([])
+    let chunks = fdb.recipes.run(db) { mut tr =>
+        try { rows(tr, b.view_of(), e.view_of())? }
+    }?
+
+    let out: str = ""
+    out.push("wrote ${text.len()} bytes, appended 8: the blob holds $size bytes in ${chunks.len()} chunks\n")
+    out.push("chunk offsets:")
+    for c in chunks {
+        let t = space.unpack(c.key.view_of()) ?? []
+        if t.len() == 1 && t[0] is .Int(n) { out.push(" $n") }
+    }
+    out.push("\n")
+
+    // A window that straddles the first chunk boundary: two chunks are read, not all of them.
+    let window = fdb.recipes.run(db) { mut tr => try { blob.read_at(tr, fdb.recipes.CHUNK_SIZE - 20, 40)? } }?
+    out.push("bytes ${fdb.recipes.CHUNK_SIZE - 20}..${fdb.recipes.CHUNK_SIZE + 20}: \"${(std.text.from_utf8_slice(window.view_of()) ?? "?").replace("\n", "\\n")}\"\n")
+
+    let all = fdb.recipes.run(db) { mut tr => try { blob.read(tr)? } }?
+    let last = std.text.from_utf8_slice(all.view_of()[all.len() - 57..all.len()]) ?? "?"
+    out.push("read back ${all.len()} bytes, ending with:\n$last")
+    out
+}
+
+/// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.recipes.Error } {
+    tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
