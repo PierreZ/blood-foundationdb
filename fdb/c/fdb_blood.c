@@ -146,6 +146,11 @@ int bfdb_database_set_option(uint64_t db, int option, const uint8_t* value, size
     return fdb_database_set_option(AS_DB(db), (FDBDatabaseOption)option, value, as_len(value_len));
 }
 
+// The client's status report, as JSON (a key future). API version 730 and later.
+uint64_t bfdb_database_get_client_status(uint64_t db) {
+    return HANDLE(fdb_database_get_client_status(AS_DB(db)));
+}
+
 int bfdb_database_create_transaction(uint64_t db, uint64_t* out_tr) {
     FDBTransaction* tr = NULL;
     int err = fdb_database_create_transaction(AS_DB(db), &tr);
