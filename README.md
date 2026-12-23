@@ -74,7 +74,7 @@ network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009)
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `transfer` | Small programs that show the client. |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `transfer`, `watch` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -113,6 +113,12 @@ that type. The type implements `fdb.Failure` (which of its values hold a Foundat
 `transact` retries those, and stops on any other error without committing, as Python and Java
 do on an exception (`examples/transfer`). It is the one retry loop: `run`, `write`,
 `fdb.directory.run` and `fdb.recipes.run` call it.
+
+A watch or a versionstamp future can't be dropped, so `run` refuses it as the body's value.
+`db.run_with(body, abandon)` (and `db.transact_with`) takes it: each attempt that does not commit
+hands its value to `abandon` (`fdb.UnitFuture.cancel` for a watch), and the caller gets the value
+of the attempt that committed, with the commit version (`fdb.Committed`). A watch starts once its
+transaction commits and outlives it (`examples/watch`).
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
@@ -183,6 +189,7 @@ blood run documents.main
 blood run vector.main
 blood run spatial.main
 blood run transfer.main
+blood run watch.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and

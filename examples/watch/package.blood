@@ -1,0 +1,11 @@
+/// Wait for a key to change with a watch made in a retried transaction.
+Package {
+    name: "watch"
+    version: "0.1.0"
+    src: "."
+    entry: "watch.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}
