@@ -43,8 +43,9 @@ run_test() {
 }
 
 # The scripted test is fixed (its seed only picks random keys) and has no Python comparison: it
-# checks the results it expects, and UNIT_TESTS runs the client unit tests. Threads come later.
-run_test --api-version $api --test-name scripted --no-threads blood
+# checks the results it expects, and UNIT_TESTS runs the client unit tests. Its threads wait on
+# each other, so they only pass when the machines really run at the same time.
+run_test --api-version $api --test-name scripted blood
 
 START=1
 END=${1-1}
@@ -52,6 +53,8 @@ for i in $(seq "$START" "$END"); do
   echo "Running iteration $i"
   run_test --num-ops 1000 --api-version $api --test-name tuple --compare python blood
   run_test --num-ops 1000 --api-version $api --test-name api --compare python blood
+  # Five machines at once on one database: no comparison, the harness checks they all finish.
+  run_test --num-ops 1000 --api-version $api --test-name api --concurrency 5 blood
 done
 
 echo
