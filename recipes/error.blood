@@ -23,7 +23,7 @@ pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>)
         match body(mut tr) {
             .Ok(v) => {
                 let committed: Result<(), fdb.Error> = try tr.commit()
-                if committed is .Err(e) { retry(tr, e)? } else { return v }
+                if committed is .Err(e) { retry_commit(tr, e)? } else { return v }
             }
             .Err(e) => retry_recipe(tr, e)?,
         }
@@ -53,6 +53,11 @@ priv fn lift_create(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails
 priv fn retry_recipe(tr: fdb.Transaction, e: Error) needs { fdb.Sys } fails { Error } {
     let .Fdb(f) = e else { fail e }
     retry(tr, f)?
+}
+
+/// `retry` after a failed commit (`fdb.Transaction.on_commit_error`).
+priv fn retry_commit(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
+    tr.on_commit_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 
 /// Wait the backoff of `e`, or fail with it when it is not retryable.

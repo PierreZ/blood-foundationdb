@@ -70,6 +70,9 @@ pub shareable service Sys {
     priv fn future_is_ready(f: u64) -> bool;
     /// Wait for `f`, then destroy it: nothing, or its error.
     priv fn wait_unit(f: u64) fails { Error };
+    /// `wait_unit` for a commit: when the task is cancelled before the commit is done, fail with
+    /// `commit_unknown_result`, since the commit may still land (`CommitFuture`).
+    priv fn wait_commit(f: u64) fails { Error };
     priv fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error };
     priv fn wait_key(f: u64) -> Vec<u8> fails { Error };
     priv fn wait_int64(f: u64) -> i64 fails { Error };
@@ -188,6 +191,18 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
     fn wait_unit(f: u64) fails { Error } {
         let p = park(f)
         defer finish(f, p)
+        ready(f, p)?
+    }
+    fn wait_commit(f: u64) fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        if p.code == OPERATION_CANCELLED {
+            // The task was cancelled while the commit was in flight. Destroying the future cannot
+            // take the commit back, so its outcome is unknown, unless it finished meanwhile.
+            if Native.future_is_ready(f) == 0 { fail Error { code: COMMIT_UNKNOWN_RESULT } }
+            check(Native.future_error(f))?
+            return
+        }
         ready(f, p)?
     }
     fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error } {

@@ -74,7 +74,11 @@ Every function of the client declares `needs { fdb.Sys }`, and the root chooses 
 it. `fdb.Cluster` is a real cluster: it bundles `fdb.Sys.Live`, the C API, and `std.sys.Poll`,
 because a wait parks the task on a file descriptor that the future's callback signals. A task
 that is cancelled while it waits, such as the loser of a `race`, cancels the FoundationDB
-operation and fails with `operation_cancelled` (1101).
+operation and fails with `operation_cancelled` (1101). A commit is the exception: one already
+sent cannot be taken back and usually lands, so its interrupted wait fails with
+`commit_unknown_result` (1021), for which `is_maybe_committed()` is true, and a cancelled `run`
+or `write` starts no new attempt. As in every binding, a body that `run` may apply twice should
+be idempotent.
 
 ## Testing without a cluster
 
