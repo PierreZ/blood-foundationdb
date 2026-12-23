@@ -1,0 +1,56 @@
+/// Errors of the C API.
+namespace fdb
+
+/// A FoundationDB error: its code, as in the C API.
+@derive(Copy, Eq)
+pub struct Error {
+    pub code: i32
+}
+
+/// `fdb_error_predicate` tests (`FDBErrorPredicate` in `fdb_c_options.g.h`).
+priv const PREDICATE_RETRYABLE: i32 = 50000
+priv const PREDICATE_MAYBE_COMMITTED: i32 = 50001
+priv const PREDICATE_RETRYABLE_NOT_COMMITTED: i32 = 50002
+
+/// `operation_cancelled`, `future_version`, `not_committed`, `transaction_too_old`, ...: the codes
+/// tests and callers most often look for.
+pub const NOT_COMMITTED: i32 = 1020
+pub const TRANSACTION_TOO_OLD: i32 = 1007
+pub const FUTURE_VERSION: i32 = 1009
+pub const COMMIT_UNKNOWN_RESULT: i32 = 1021
+pub const OPERATION_CANCELLED: i32 = 1101
+pub const CLIENT_INVALID_OPERATION: i32 = 2000
+pub const KEY_OUTSIDE_LEGAL_RANGE: i32 = 2004
+
+/// Fail with `Error { code }` when `code` is not zero.
+pub fn check(code: i32) fails { Error } {
+    if code != 0 { fail Error { code } }
+}
+
+/// The message libfdb_c gives for this error.
+pub fn Error.message(e: Error) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.with_capacity(128)
+    for _ in 0..128 { buf.push(0) }
+    let n = Sys.error_message(e.code, mut buf.items.slice_mut(0, buf.len()))
+    if n > buf.len() {
+        buf.clear()
+        for _ in 0..n { buf.push(0) }
+        let _ = Sys.error_message(e.code, mut buf.items.slice_mut(0, buf.len()))
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "unknown error ${e.code}"
+}
+
+/// Whether the transaction can be retried after this error.
+pub fn Error.is_retryable(e: Error) -> bool needs { Sys } {
+    Sys.error_predicate(PREDICATE_RETRYABLE, e.code) != 0
+}
+
+/// Whether the transaction may have been committed despite this error.
+pub fn Error.is_maybe_committed(e: Error) -> bool needs { Sys } {
+    Sys.error_predicate(PREDICATE_MAYBE_COMMITTED, e.code) != 0
+}
+
+/// Whether the transaction can be retried and was certainly not committed.
+pub fn Error.is_retryable_not_committed(e: Error) -> bool needs { Sys } {
+    Sys.error_predicate(PREDICATE_RETRYABLE_NOT_COMMITTED, e.code) != 0
+}

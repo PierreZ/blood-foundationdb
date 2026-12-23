@@ -1,0 +1,40 @@
+/// The smallest FoundationDB program: open the database, write a key, read it back.
+///
+/// Run it in the dev shell, with a cluster up: `blood run hello.main`.
+namespace hello
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let outcome = try { greet()? } catch {
+            fdb.Error { code } => {
+                let msg = fdb.Error { code }.message()
+                std.sys.Stdio.eprintln("FoundationDB error $code: $msg")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("$outcome\n") ?? ()
+        // The network thread must be stopped before the process exits.
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+/// Write `hello` = `world` and read it back, in one transaction.
+priv fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+
+    let key = std.bytes.of_str("hello")
+    let value = db.run { mut tr =>
+        try {
+            tr.set(key.view_of(), std.bytes.of_str("world").view_of())
+            // A transaction reads its own writes.
+            tr.get(key.view_of())?
+        }
+    }?
+
+    match value {
+        .Some(v) => "hello = ${std.text.from_utf8_lossy(v.view_of())}",
+        .None => "hello has no value",
+    }
+}

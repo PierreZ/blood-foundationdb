@@ -1,0 +1,11 @@
+/// Write a key, read it back.
+Package {
+    name: "hello"
+    version: "0.1.0"
+    src: "."
+    entry: "hello.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}

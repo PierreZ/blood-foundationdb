@@ -1,0 +1,11 @@
+/// Many tasks increment one counter.
+Package {
+    name: "counter"
+    version: "0.1.0"
+    src: "."
+    entry: "counter.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}

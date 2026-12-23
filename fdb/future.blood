@@ -1,0 +1,142 @@
+/// Futures of the C API.
+///
+/// Each future type is `linear`: it must end in one of its `wait*` functions, which block the
+/// calling thread until the future is ready, read its result and destroy it, or in `cancel`.
+namespace fdb
+
+/// A future with no value (commit, on_error, watch).
+pub linear struct UnitFuture { priv raw: u64 }
+/// A future of a value that may be absent (get).
+pub linear struct ValueFuture { priv raw: u64 }
+/// A future of a key (get_key, versionstamps).
+pub linear struct KeyFuture { priv raw: u64 }
+/// A future of an integer (read version, sizes).
+pub linear struct I64Future { priv raw: u64 }
+/// A future of one page of a range read.
+pub linear struct RangeFuture { priv raw: u64 }
+
+/// One key-value pair of a range read.
+pub struct KeyValue {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// One page of a range read: its rows, and whether more rows remain past them.
+pub struct RangePage {
+    pub items: Vec<KeyValue>
+    pub more: bool
+}
+
+/// Block until `f` is ready and destroy it, failing with its error.
+pub fn UnitFuture.wait(move f: UnitFuture) needs { Sys } fails { Error } {
+    let UnitFuture { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+}
+
+/// Whether `f` is ready, without blocking.
+pub fn UnitFuture.is_ready(f: UnitFuture) -> bool needs { Sys } {
+    Sys.future_is_ready(f.raw) != 0
+}
+
+/// Cancel `f` and destroy it.
+pub fn UnitFuture.cancel(move f: UnitFuture) needs { Sys } {
+    let UnitFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Block until `f` is ready: the value, or `.None` when the key is absent.
+pub fn ValueFuture.wait(move f: ValueFuture) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    let ValueFuture { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+    let present: i32 = 0
+    let len: u64 = 0
+    check(Sys.future_value_len(raw, mut present, mut len))?
+    if present == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    check(Sys.future_value_copy(raw, mut out.items.slice_mut(0, len)))?
+    .Some(out)
+}
+
+/// Block until `f` is ready: the key.
+pub fn KeyFuture.wait(move f: KeyFuture) -> Vec<u8> needs { Sys } fails { Error } {
+    let KeyFuture { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+    let len: u64 = 0
+    check(Sys.future_key_len(raw, mut len))?
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    check(Sys.future_key_copy(raw, mut out.items.slice_mut(0, len)))?
+    out
+}
+
+/// Block until `f` is ready: the integer.
+pub fn I64Future.wait(move f: I64Future) -> i64 needs { Sys } fails { Error } {
+    let I64Future { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+    let out: i64 = 0
+    check(Sys.future_get_int64(raw, mut out))?
+    out
+}
+
+/// Block until `f` is ready: the page of rows.
+pub fn RangeFuture.wait(move f: RangeFuture) -> RangePage needs { Sys } fails { Error } {
+    let RangeFuture { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+    let count: i32 = 0
+    let more: i32 = 0
+    let bytes: u64 = 0
+    check(Sys.future_kv_size(raw, mut count, mut more, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Sys.future_kv_copy(raw, mut buf.items.slice_mut(0, bytes)))?
+    RangePage { items: decode_rows(buf.view_of(), count.to_u64()), more: more != 0 }
+}
+
+/// Decode the rows `bfdb_future_kv_copy` encodes: u32 LE key length, key, u32 LE value length,
+/// value.
+priv fn decode_rows(b: [u8], count: u64) -> Vec<KeyValue> {
+    let items: Vec<KeyValue> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for _ in 0..count {
+        let klen = std.bytes.load_u32_le(b, at).to_u64()
+        let key = b[at + 4..at + 4 + klen].to_vec()
+        at += 4 + klen
+        let vlen = std.bytes.load_u32_le(b, at).to_u64()
+        let value = b[at + 4..at + 4 + vlen].to_vec()
+        at += 4 + vlen
+        items.push(KeyValue { key, value })
+    }
+    items
+}
+
+priv fn cancel_raw(raw: u64) needs { Sys } {
+    Sys.future_cancel(raw)
+    Sys.future_destroy(raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn ValueFuture.cancel(move f: ValueFuture) needs { Sys } {
+    let ValueFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn KeyFuture.cancel(move f: KeyFuture) needs { Sys } {
+    let KeyFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn I64Future.cancel(move f: I64Future) needs { Sys } {
+    let I64Future { raw } = f
+    cancel_raw(raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn RangeFuture.cancel(move f: RangeFuture) needs { Sys } {
+    let RangeFuture { raw } = f
+    cancel_raw(raw)
+}

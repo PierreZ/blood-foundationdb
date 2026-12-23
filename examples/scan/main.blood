@@ -1,0 +1,90 @@
+/// Store rows under tuple keys, then read them back with range scans.
+///
+/// Keys are `("examples", "scan", country, city)` and values are the population as a tuple, so
+/// all the cities of one country sit next to each other, sorted by name.
+///
+/// Run it in the dev shell, with a cluster up: `blood run scan.main`.
+namespace scan
+
+priv struct City {
+    country: str
+    name: str
+    population: i64
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let report = try { scan()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                return 1
+            }
+            fdb.tuple.Error { msg } => {
+                std.sys.Stdio.eprintln("bad tuple: $msg")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn cities() -> Vec<City> {
+    [
+        City { country: "France", name: "Paris", population: 2_102_650 },
+        City { country: "France", name: "Lyon", population: 520_774 },
+        City { country: "France", name: "Brest", population: 139_926 },
+        City { country: "Japan", name: "Tokyo", population: 14_187_176 },
+        City { country: "Japan", name: "Osaka", population: 2_753_862 },
+        City { country: "Japan", name: "Sapporo", population: 1_959_750 },
+    ]
+}
+
+priv fn scan() -> str needs { fdb.Sys } fails { fdb.Error, fdb.tuple.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("scan")])
+    let (all_begin, all_end) = space.range([])
+    db.write { mut tr =>
+        tr.clear_range(all_begin.view_of(), all_end.view_of())
+        for c in cities() {
+            let key = space.pack([fdb.tuple.Element.str(c.country), fdb.tuple.Element.str(c.name)])
+            let value = fdb.tuple.pack([.Int(c.population)])
+            tr.set(key.view_of(), value.view_of())
+        }
+    }?
+
+    let out: str = ""
+
+    // Every city of France: the range of keys that start with ("examples", "scan", "France").
+    let (b, e) = space.range([fdb.tuple.Element.str("France")])
+    let french = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+    out.push("Cities of France, by name:\n")
+    for row in french {
+        let key = space.unpack(row.key.view_of())?
+        let value = fdb.tuple.unpack(row.value.view_of())?
+        out.push("  ${show(key[1])}: ${show(value[0])}\n")
+    }
+
+    // The last two cities of the whole subspace, read backwards.
+    let last = db.run { mut tr =>
+        try { tr.get_range_keys(all_begin.view_of(), all_end.view_of(), fdb.RangeOptions { limit: 2, reverse: true })? }
+    }?
+    out.push("Last two keys, in reverse:\n")
+    for row in last {
+        let key = space.unpack(row.key.view_of())?
+        out.push("  ${show(key[0])} / ${show(key[1])}\n")
+    }
+    out
+}
+
+/// A tuple element as text.
+priv fn show(e: fdb.tuple.Element) -> str {
+    match e {
+        .String(s) => s.clone(),
+        .Int(n) => "$n",
+        _ => "?",
+    }
+}

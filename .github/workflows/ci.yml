@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Flake check
+        run: nix flake check
+      - name: Start FoundationDB
+        run: nix develop -c scripts/start-fdb.sh .fdb | tee -a "$GITHUB_ENV"
+      - name: Check
+        run: nix develop -c blood check
+      - name: Lint
+        run: nix develop -c blood lint
+      - name: Test
+        run: nix develop -c blood test
+      - name: Examples
+        run: |
+          nix develop -c blood run hello.main
+          nix develop -c blood run counter.main
+          nix develop -c blood run scan.main

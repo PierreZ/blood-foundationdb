@@ -1,0 +1,513 @@
+/// The tuple layer: an order-preserving encoding of typed values as bytes, compatible with every
+/// FoundationDB binding (`design/tuple.md` in apple/foundationdb).
+namespace fdb.tuple
+
+/// One element of a tuple.
+@derive(Eq)
+pub enum Element {
+    Nil
+    Bytes(Vec<u8>)
+    /// A Unicode string, encoded as UTF-8.
+    String(str)
+    Nested(Vec<Element>)
+    /// An integer that fits in `i64`.
+    Int(i64)
+    /// A positive integer above `std.i64.MAX`, up to `std.u64.MAX`.
+    UInt(u64)
+    /// A negative integer below `std.i64.MIN`: the value is `-1 - n`, down to `-2^64`.
+    NegInt(u64)
+    /// A 32-bit float, its bits kept (NaN payloads included).
+    Float(u32)
+    /// A 64-bit float, its bits kept (NaN payloads included).
+    Double(u64)
+    Bool(bool)
+    /// 16 bytes.
+    Uuid(Vec<u8>)
+    Versionstamp(Versionstamp)
+}
+
+/// A 96-bit versionstamp: a 10-byte commit version followed by a 2-byte user version. It is
+/// incomplete while its commit version is all `0xff`, until a commit fills it in.
+@derive(Eq)
+pub struct Versionstamp {
+    /// 12 bytes.
+    pub bytes: Vec<u8>
+}
+
+/// A versionstamp to be filled in by the commit, with `user_version` as its last two bytes.
+pub fn Versionstamp.incomplete(user_version: u16) -> Versionstamp {
+    let b: Vec<u8> = Vec.filled(10, 0xffu8)
+    b.push((user_version >> 8).to_u8())
+    b.push((user_version & 0xff).to_u8())
+    Versionstamp { bytes: b }
+}
+
+/// Whether the commit version is still unknown.
+pub fn Versionstamp.is_complete(v: Versionstamp) -> bool {
+    for i in 0..10 {
+        if v.bytes[i] != 0xff { return true }
+    }
+    false
+}
+
+/// A tuple that cannot be decoded, or an element that cannot be encoded.
+pub struct Error {
+    pub msg: str
+}
+
+/// A tuple element of type `Float`, from an `f32`.
+pub fn Element.float(x: f32) -> Element { .Float(std.f32.to_bits(x)) }
+
+/// A tuple element of type `Double`, from an `f64`.
+pub fn Element.double(x: f64) -> Element { .Double(std.f64.to_bits(x)) }
+
+/// A tuple element of type `String`.
+pub fn Element.str(s: str) -> Element { .String(s.clone()) }
+
+/// A tuple element of type `Bytes`.
+pub fn Element.bytes(b: [u8]) -> Element { .Bytes(b.to_vec()) }
+
+// ---------------------------------------------------------------------------------------------
+// Type codes
+// ---------------------------------------------------------------------------------------------
+
+priv const NIL: u8 = 0x00
+priv const BYTES: u8 = 0x01
+priv const STRING: u8 = 0x02
+priv const NESTED: u8 = 0x05
+priv const NEG_INT_BIG: u8 = 0x0b
+priv const INT_ZERO: u8 = 0x14
+priv const POS_INT_BIG: u8 = 0x1d
+priv const FLOAT: u8 = 0x20
+priv const DOUBLE: u8 = 0x21
+priv const FALSE: u8 = 0x26
+priv const TRUE: u8 = 0x27
+priv const UUID: u8 = 0x30
+priv const VERSIONSTAMP: u8 = 0x33
+priv const ESCAPE: u8 = 0xff
+
+/// The deepest nesting `unpack` accepts, so malformed input cannot exhaust the stack.
+priv const MAX_DEPTH: u64 = 128
+
+// ---------------------------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------------------------
+
+/// Encode `t`.
+pub fn pack(t: [Element]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let stamps = StampScan {}
+    for e in t { encode(mut out, e, false, mut stamps) }
+    out
+}
+
+/// Encode `t` after `prefix`.
+pub fn pack_with_prefix(prefix: [u8], t: [Element]) -> Vec<u8> {
+    let out: Vec<u8> = prefix.to_vec()
+    let stamps = StampScan {}
+    for e in t { encode(mut out, e, false, mut stamps) }
+    out
+}
+
+/// Encode `t`, which must hold exactly one incomplete versionstamp, for
+/// `SetVersionstampedKey`/`Value`: the encoding is followed by the 4-byte little-endian offset of
+/// the stamp, which the commit replaces.
+pub fn pack_with_versionstamp(prefix: [u8], t: [Element]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = prefix.to_vec()
+    let stamps = StampScan {}
+    for e in t { encode(mut out, e, false, mut stamps) }
+    if stamps.count > 1 { fail Error { msg: "tuple has several incomplete versionstamps" } }
+    if stamps.count == 0 { fail Error { msg: "tuple has no incomplete versionstamp" } }
+    let pos = stamps.first
+    if pos > 0xffffffff { fail Error { msg: "versionstamp offset does not fit in 32 bits" } }
+    push_u32_le(mut out, pos.to_u32())
+    out
+}
+
+/// Whether `t` holds an incomplete versionstamp, at any depth.
+pub fn has_incomplete_versionstamp(t: [Element]) -> bool {
+    for e in t {
+        match e {
+            .Versionstamp(v) => if !v.is_complete() { return true },
+            .Nested(inner) => if has_incomplete_versionstamp(inner.view_of()) { return true },
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The incomplete versionstamps met while encoding: how many, and where the first one starts.
+@derive(Copy)
+priv struct StampScan {
+    count: u64 = 0
+    first: u64 = 0
+}
+
+/// Encode one element, noting the incomplete versionstamps it is or holds in `stamps`.
+priv fn encode(mut out: Vec<u8>, e: Element, nested: bool, mut stamps: StampScan) {
+    match e {
+        .Nil => {
+            out.push(NIL)
+            if nested { out.push(ESCAPE) }
+        }
+        .Bytes(b) => encode_escaped(mut out, BYTES, b.view_of()),
+        .String(s) => encode_escaped(mut out, STRING, std.bytes.of_str(s).view_of()),
+        .Nested(inner) => {
+            out.push(NESTED)
+            for x in inner { encode(mut out, x, true, mut stamps) }
+            out.push(0x00)
+        }
+        .Int(n) => {
+            if n >= 0 {
+                encode_pos(mut out, n.to_u64())
+            } else {
+                // -n - 1 never overflows, even for `std.i64.MIN`.
+                encode_neg(mut out, (-(n + 1)).to_u64())
+            }
+        }
+        .UInt(n) => encode_pos(mut out, n),
+        .NegInt(m) => encode_neg(mut out, m),
+        .Float(bits) => {
+            out.push(FLOAT)
+            let x: u32 = if (bits >> 31) == 1 { ~bits } else { bits ^ 0x80000000u32 }
+            push_u32_be(mut out, x)
+        }
+        .Double(bits) => {
+            out.push(DOUBLE)
+            let x: u64 = if (bits >> 63) == 1 { ~bits } else { bits ^ 0x8000000000000000u64 }
+            push_u64_be(mut out, x)
+        }
+        .Bool(b) => out.push(if b { TRUE } else { FALSE }),
+        .Uuid(u) => {
+            out.push(UUID)
+            out.append_copy(u.clone())
+        }
+        .Versionstamp(v) => {
+            out.push(VERSIONSTAMP)
+            let at = out.len()
+            out.append_copy(v.bytes.clone())
+            if !v.is_complete() {
+                if stamps.count == 0 { stamps.first = at }
+                stamps.count += 1
+            }
+        }
+    }
+}
+
+priv fn encode_escaped(mut out: Vec<u8>, code: u8, b: [u8]) {
+    out.push(code)
+    for c in b {
+        out.push(c)
+        if c == 0x00 { out.push(ESCAPE) }
+    }
+    out.push(0x00)
+}
+
+/// The number of bytes of `n` without its leading zero bytes.
+priv fn byte_len(n: u64) -> u64 {
+    let len: u64 = 0
+    let x = n
+    while x > 0 {
+        len += 1
+        x = x >> 8
+    }
+    len
+}
+
+/// The low `len` bytes of `n`, big-endian.
+priv fn push_be_n(mut out: Vec<u8>, n: u64, len: u64) {
+    for i in 0..len {
+        let shift = (len - 1 - i) * 8
+        out.push(((n >> shift) & 0xff).to_u8())
+    }
+}
+
+priv fn encode_pos(mut out: Vec<u8>, n: u64) {
+    if n == std.u64.MAX {
+        // As the Python binding: from 2^64 - 1 on, the big-integer form with a length byte.
+        out.push(POS_INT_BIG)
+        out.push(8)
+        push_be_n(mut out, n, 8)
+        return
+    }
+    let len = byte_len(n)
+    out.push(INT_ZERO + len.to_u8())
+    push_be_n(mut out, n, len)
+}
+
+/// Encode `-1 - m`.
+priv fn encode_neg(mut out: Vec<u8>, m: u64) {
+    if m == std.u64.MAX - 1 {
+        // -(2^64 - 1): the big-integer form, as the Python binding, with the length byte and
+        // the value one's-complemented: (2^64 - 1) - (2^64 - 1) = 0.
+        out.push(NEG_INT_BIG)
+        out.push(8u8 ^ 0xff)
+        for _ in 0..8 { out.push(0x00) }
+        return
+    }
+    if m == std.u64.MAX {
+        // -2^64 needs 9 bytes.
+        out.push(NEG_INT_BIG)
+        out.push(9u8 ^ 0xff)
+        out.push(0xfe)
+        for _ in 0..8 { out.push(0xff) }
+        return
+    }
+    let a = m + 1
+    let len = byte_len(a)
+    out.push(INT_ZERO - len.to_u8())
+    // One's complement over `len` bytes: (2^(8 len) - 1) - a, which is a XOR the mask.
+    push_be_n(mut out, ~a, len)
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    push_be_n(mut out, v.to_u64(), 4)
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    push_be_n(mut out, v, 8)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    for i in 0..4 {
+        out.push(((v >> (i * 8).to_u32()) & 0xff).to_u8())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------------------------
+
+/// Decode a whole tuple.
+pub fn unpack(b: [u8]) -> Vec<Element> fails { Error } {
+    let out: Vec<Element> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let (e, next) = decode(b, at, 0)?
+        out.push(e)
+        at = next
+    }
+    out
+}
+
+/// Decode a tuple encoded after `prefix`.
+pub fn unpack_with_prefix(prefix: [u8], b: [u8]) -> Vec<Element> fails { Error } {
+    if b.len() < prefix.len() || !b[0..prefix.len()].eq(prefix) {
+        fail Error { msg: "key is not in the subspace" }
+    }
+    unpack(b[prefix.len()..b.len()])?
+}
+
+priv fn need(b: [u8], at: u64, n: u64) fails { Error } {
+    if at + n > b.len() { fail Error { msg: "truncated tuple" } }
+}
+
+/// Decode the element at `at`: the element and the position after it.
+priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
+    let nested = depth > 0
+    let code = b[at]
+    let p = at + 1
+    if code == NIL {
+        if nested {
+            need(b, p, 1)?
+            return (.Nil, p + 1)
+        }
+        return (.Nil, p)
+    }
+    if code == BYTES {
+        let (v, next) = decode_escaped(b, p)?
+        return (.Bytes(v), next)
+    }
+    if code == STRING {
+        let (v, next) = decode_escaped(b, p)?
+        let s = std.text.from_utf8(v) catch {
+            std.Malformed { .. } => fail Error { msg: "string element is not UTF-8" },
+        }
+        return (.String(s), next)
+    }
+    if code == NESTED {
+        if depth >= MAX_DEPTH { fail Error { msg: "tuple nested deeper than $MAX_DEPTH" } }
+        let items: Vec<Element> = []
+        let q = p
+        loop {
+            need(b, q, 1)?
+            if b[q] == 0x00 {
+                // 0x00 0xff is a nil inside the nested tuple; a lone 0x00 ends it.
+                if q + 1 < b.len() && b[q + 1] == ESCAPE {
+                    items.push(.Nil)
+                    q += 2
+                    continue
+                }
+                return (.Nested(items), q + 1)
+            }
+            let (e, next) = decode(b, q, depth + 1)?
+            items.push(e)
+            q = next
+        }
+    }
+    if code > NEG_INT_BIG && code < INT_ZERO {
+        let len = (INT_ZERO - code).to_u64()
+        need(b, p, len)?
+        let raw = load_be_n(b, p, len)
+        let mask: u64 = if len == 8 { std.u64.MAX } else { (1u64 << (len * 8)) - 1 }
+        let a = raw ^ mask
+        return (neg_element(a), p + len)
+    }
+    if code == INT_ZERO { return (.Int(0), p) }
+    if code > INT_ZERO && code < POS_INT_BIG {
+        let len = (code - INT_ZERO).to_u64()
+        need(b, p, len)?
+        let v = load_be_n(b, p, len)
+        let e: Element = if v <= std.i64.MAX.to_u64() { .Int(v.to_i64()) } else { .UInt(v) }
+        return (e, p + len)
+    }
+    if code == NEG_INT_BIG {
+        need(b, p, 1)?
+        let len = (b[p] ^ 0xff).to_u64()
+        need(b, p + 1, len)?
+        let q = p + 1
+        if len <= 8 {
+            let mask: u64 = if len == 8 { std.u64.MAX } else { (1u64 << (len * 8)) - 1 }
+            let a = load_be_n(b, q, len) ^ mask
+            if a == 0 { return (.Int(0), q + len) }
+            return (neg_element(a), q + len)
+        }
+        if len == 9 {
+            let a = load_be_n(b, q + 1, 8) ^ std.u64.MAX
+            if b[q] == 0xff {
+                if a == 0 { return (.Int(0), q + len) }
+                return (neg_element(a), q + len)
+            }
+            if b[q] == 0xfe && a == 0 { return (.NegInt(std.u64.MAX), q + len) }
+        }
+        fail Error { msg: "integer below -2^64 is not supported" }
+    }
+    if code == POS_INT_BIG {
+        need(b, p, 1)?
+        let len = b[p].to_u64()
+        need(b, p + 1, len)?
+        if len > 8 { fail Error { msg: "integer above 2^64 - 1 is not supported" } }
+        let v = load_be_n(b, p + 1, len)
+        let e: Element = if v <= std.i64.MAX.to_u64() { .Int(v.to_i64()) } else { .UInt(v) }
+        return (e, p + 1 + len)
+    }
+    if code == FLOAT {
+        need(b, p, 4)?
+        let x = load_be_n(b, p, 4).to_u32()
+        let bits: u32 = if (x >> 31) == 1 { x ^ 0x80000000u32 } else { ~x }
+        return (.Float(bits), p + 4)
+    }
+    if code == DOUBLE {
+        need(b, p, 8)?
+        let x = load_be_n(b, p, 8)
+        let bits: u64 = if (x >> 63) == 1 { x ^ 0x8000000000000000u64 } else { ~x }
+        return (.Double(bits), p + 8)
+    }
+    if code == FALSE { return (.Bool(false), p) }
+    if code == TRUE { return (.Bool(true), p) }
+    if code == UUID {
+        need(b, p, 16)?
+        return (.Uuid(b[p..p + 16].to_vec()), p + 16)
+    }
+    if code == VERSIONSTAMP {
+        need(b, p, 12)?
+        return (.Versionstamp(Versionstamp { bytes: b[p..p + 12].to_vec() }), p + 12)
+    }
+    fail Error { msg: "unknown tuple type code $code" }
+}
+
+/// The element of value `-a`, for `a >= 1`.
+priv fn neg_element(a: u64) -> Element {
+    let min_abs: u64 = 1u64 << 63
+    if a < min_abs { .Int(-(a.to_i64())) }
+    else if a == min_abs { .Int(std.i64.MIN) }
+    else { .NegInt(a - 1) }
+}
+
+priv fn load_be_n(b: [u8], at: u64, len: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..len {
+        v = (v << 8) | b[at + i].to_u64()
+    }
+    v
+}
+
+/// The bytes of an escaped element starting at `at`, and the position after its terminator.
+priv fn decode_escaped(b: [u8], at: u64) -> (Vec<u8>, u64) fails { Error } {
+    let out: Vec<u8> = []
+    let i = at
+    loop {
+        need(b, i, 1)?
+        let c = b[i]
+        if c == 0x00 {
+            if i + 1 < b.len() && b[i + 1] == ESCAPE {
+                out.push(0x00)
+                i += 2
+                continue
+            }
+            return (out, i + 1)
+        }
+        out.push(c)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ranges and subspaces
+// ---------------------------------------------------------------------------------------------
+
+/// The range of keys strictly inside the encoding of `t`: every tuple that starts with `t`, but
+/// not `t` itself.
+pub fn range(t: [Element]) -> (Vec<u8>, Vec<u8>) {
+    let p = pack(t)
+    let begin = p.clone()
+    begin.push(0x00)
+    let end = p
+    end.push(0xff)
+    (begin, end)
+}
+
+/// A key prefix under which tuples are packed.
+pub struct Subspace {
+    pub prefix: Vec<u8>
+}
+
+/// The subspace of the raw prefix `prefix`.
+pub fn Subspace.from_bytes(prefix: [u8]) -> Subspace {
+    Subspace { prefix: prefix.to_vec() }
+}
+
+/// The subspace of the encoding of `t`.
+pub fn Subspace.from_tuple(t: [Element]) -> Subspace {
+    Subspace { prefix: pack(t) }
+}
+
+/// The subspace of this one followed by `t`.
+pub fn Subspace.sub(s: Subspace, t: [Element]) -> Subspace {
+    Subspace { prefix: pack_with_prefix(s.prefix.view_of(), t) }
+}
+
+/// The key of `t` in this subspace.
+pub fn Subspace.pack(s: Subspace, t: [Element]) -> Vec<u8> {
+    pack_with_prefix(s.prefix.view_of(), t)
+}
+
+/// The tuple of a key in this subspace.
+pub fn Subspace.unpack(s: Subspace, key: [u8]) -> Vec<Element> fails { Error } {
+    unpack_with_prefix(s.prefix.view_of(), key)?
+}
+
+/// Whether `key` starts with the prefix of this subspace.
+pub fn Subspace.contains(s: Subspace, key: [u8]) -> bool {
+    key.len() >= s.prefix.len() && key[0..s.prefix.len()].eq(s.prefix.view_of())
+}
+
+/// Every key of a tuple in this subspace that starts with `t`.
+pub fn Subspace.range(s: Subspace, t: [Element]) -> (Vec<u8>, Vec<u8>) {
+    let p = pack_with_prefix(s.prefix.view_of(), t)
+    let begin = p.clone()
+    begin.push(0x00)
+    let end = p
+    end.push(0xff)
+    (begin, end)
+}
