@@ -200,7 +200,7 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
     } else if n == "SUB" {
         let a = to_big(m.stack.pop()?.value)?
         let b = to_big(m.stack.pop()?.value)?
-        m.stack.push(idx, from_big(a.sub(b))?)
+        m.stack.push(idx, from_big(b.sub(a))?)
     } else if n == "CONCAT" {
         let a = m.stack.pop()?
         let b = m.stack.pop()?
