@@ -9,20 +9,27 @@ pub fn max_api_version() -> i32 needs { Sys } {
     Sys.max_api_version()
 }
 
-/// Select `API_VERSION` (or the library's maximum, if lower), set up the network and run it on
-/// its own thread. Safe to call more than once; `Database.open` calls it.
+/// Select `API_VERSION` (or the library's maximum, if lower) unless a version is selected already,
+/// set up the network and run it on its own thread. Safe to call more than once; `Database.open`
+/// calls it.
+///
+/// A boot that fails can be tried again: it goes on from the steps that succeeded and, when the C
+/// API cannot redo a step, fails with the first error again. After `stop`, it fails with
+/// `NETWORK_CANNOT_BE_RESTARTED`.
 pub fn boot() needs { Sys } fails { Error } {
-    let v = std.num.min(API_VERSION, Sys.max_api_version())
-    Sys.boot(v)?
+    Sys.boot(0)?
 }
 
-/// Select `api_version` instead of the default, then boot. Only the first boot of the process
-/// chooses the version.
+/// Select `api_version` instead of the default, then boot. The process has one API version: once
+/// a boot selected one, asking for another fails with `API_VERSION_ALREADY_SET`, and `boot()` keeps
+/// it.
 pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {
+    if api_version == 0 { fail Error { code: API_VERSION_NOT_SUPPORTED } }
     Sys.boot(api_version)?
 }
 
-/// Stop the network and wait for its thread. The network cannot start again in this process.
+/// Stop the network and wait for its thread. The network cannot start again in this process. A
+/// wait on a future that is still pending fails with `SHUTDOWN_IN_PROGRESS` from then on.
 ///
 /// A program that returns from `main` without calling `stop` is fine: the client stops the
 /// network when the main thread exits. Call `stop` first when the process ends with an exit from
