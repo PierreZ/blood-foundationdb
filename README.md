@@ -26,6 +26,25 @@ does not link it: it loads it the first time it boots, from `FDB_LIBRARY_PATH` w
 else by name through those paths, like the Python bindings. Code that never talks to a cluster
 runs without it.
 
+## Supported versions
+
+The client embeds the headers of FoundationDB 7.4 and runs with any `libfdb_c` from 7.1 on. Like
+the official bindings, the API version is chosen at run time: `fdb.boot()` selects 740, or the
+library's maximum when it is older (730 with a 7.3 library), and `fdb.boot_with_version(v)`
+selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
+
+| `libfdb_c` | Status | Missing |
+|---|---|---|
+| 7.4 | tested in CI (tests, bindingtester) | |
+| 7.3 | tested in CI (tests) | |
+| 7.2 | not tested (no cluster packaged) | `Database.get_client_status` |
+| 7.1 | tested in CI (tests) | `Database.get_client_status` |
+
+An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
+A cluster of another release than the library's is reached through the multi-version client
+(`FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`). The bindingtester runs at API 740 and, in
+turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
+
 ## Layout
 
 | Path | Package | What |
@@ -139,7 +158,9 @@ blood run spatial.main
 blood run indirection.main
 ```
 
-The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
+The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and
+`nix develop .#fdb71` give the same shell over FoundationDB 7.3 or 7.1; start the cluster in a
+fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs to one release.
 
 ## Bindingtester
 

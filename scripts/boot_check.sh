@@ -27,6 +27,7 @@ run() {
 
 run failed-boot FDB_NETWORK_OPTION_EXTERNAL_CLIENT_LIBRARY=/nonexistent/libfdb_c.so
 run other-version
+run unsupported-version
 run restart
 run wait-after-stop
 

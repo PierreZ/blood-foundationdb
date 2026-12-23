@@ -10,6 +10,10 @@
 // path (LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, the system directories). So a program that never
 // talks to a cluster, such as a test on `fdb.Sys.Mem`, runs without the library. A library that
 // cannot be loaded, or that lacks a function, fails with api_function_missing (2204).
+//
+// The oldest libfdb_c supported is 7.1. A function newer than that is looked up as well, but may be
+// missing: it goes in LATE_FUNCTIONS, and the op that needs it fails with unsupported_operation
+// (2108) on a library without it, like foundationdb-rs.
 
 #define _DEFAULT_SOURCE
 #define FDB_API_VERSION 740
@@ -64,7 +68,6 @@
     X(fdb_create_database) \
     X(fdb_database_destroy) \
     X(fdb_database_set_option) \
-    X(fdb_database_get_client_status) \
     X(fdb_database_create_transaction) \
     X(fdb_transaction_destroy) \
     X(fdb_transaction_reset) \
@@ -99,9 +102,18 @@
     X(fdb_future_get_keyvalue_array) \
     X(fdb_future_get_key_array)
 
+// Functions that a supported libfdb_c may lack: their pointer stays NULL then.
+// fdb_database_get_client_status: 7.2 and later.
+#define LATE_FUNCTIONS \
+    X(fdb_database_get_client_status)
+
+// error_code_unsupported_operation: an op whose function this libfdb_c does not have.
+#define ERR_UNSUPPORTED_OPERATION 2108
+
 // One pointer per function, named p_<function>, then every call below goes through it.
 #define X(name) static __typeof__(name)* p_##name;
 FDB_FUNCTIONS
+LATE_FUNCTIONS
 #undef X
 
 static pthread_once_t load_once = PTHREAD_ONCE_INIT;
@@ -132,6 +144,9 @@ static void load_library(void) {
     }
     FDB_FUNCTIONS
 #undef X
+#define X(name) p_##name = (__typeof__(name)*)dlsym(lib, #name);
+    LATE_FUNCTIONS
+#undef X
     load_error = 0;
 }
 
@@ -155,7 +170,6 @@ static int load(void) {
 #define fdb_create_database (*p_fdb_create_database)
 #define fdb_database_destroy (*p_fdb_database_destroy)
 #define fdb_database_set_option (*p_fdb_database_set_option)
-#define fdb_database_get_client_status (*p_fdb_database_get_client_status)
 #define fdb_database_create_transaction (*p_fdb_database_create_transaction)
 #define fdb_transaction_destroy (*p_fdb_transaction_destroy)
 #define fdb_transaction_reset (*p_fdb_transaction_reset)
@@ -220,6 +234,9 @@ static int as_len(size_t n) {
 #define ERR_API_VERSION_ALREADY_SET 2201
 #define ERR_NETWORK_ALREADY_SETUP 2009
 #define ERR_NETWORK_CANNOT_BE_RESTARTED 2025
+// error_code_api_version_not_supported: a version older than MIN_API_VERSION, or newer than
+// default_api_version().
+#define ERR_API_VERSION_NOT_SUPPORTED 2203
 
 static pthread_mutex_t network_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t network_thread;
@@ -311,8 +328,14 @@ int bfdb_get_max_api_version(void) {
     return fdb_get_max_api_version();
 }
 
-// The API version a boot with `api_version` 0 selects: FDB_API_VERSION, or the library's maximum
-// when it is lower.
+// The oldest API version a boot accepts. Below 520, the offset at the end of a versionstamped
+// key or value takes 2 bytes, and the client always writes 4 (Subspace.pack_with_versionstamp).
+#define MIN_API_VERSION 520
+
+// The newest API version both the headers and the library know: FDB_API_VERSION, or the
+// library's maximum when it is lower. It is what a boot with `api_version` 0 selects, and the
+// header version given to the library, which refuses one newer than its own (the capped select of
+// fdb_c.h).
 static int default_api_version(void) {
     int max = fdb_get_max_api_version();
     return max < FDB_API_VERSION ? max : FDB_API_VERSION;
@@ -336,7 +359,13 @@ static int boot_locked(int api_version) {
             return ERR_API_VERSION_ALREADY_SET;
         }
     } else {
-        err = fdb_select_api_version(api_version);
+        // The library would refuse a version newer than the header version passed with
+        // api_version_invalid (2202): say not supported instead, as for one past its maximum.
+        int newest = default_api_version();
+        if (api_version < MIN_API_VERSION || api_version > newest) {
+            return ERR_API_VERSION_NOT_SUPPORTED;
+        }
+        err = fdb_select_api_version_impl(api_version, newest);
         if (err) {
             return err;
         }
@@ -456,9 +485,15 @@ int bfdb_database_set_option(uint64_t db, int option, const uint8_t* value, size
     return fdb_database_set_option(AS_DB(db), (FDBDatabaseOption)option, value, as_len(value_len));
 }
 
-// The client's status report, as JSON (a key future). API version 730 and later.
-uint64_t bfdb_database_get_client_status(uint64_t db) {
-    return HANDLE(fdb_database_get_client_status(AS_DB(db)));
+// The client's status report, as JSON (a key future), or unsupported_operation with a libfdb_c
+// older than 7.2 (a late function).
+int bfdb_database_get_client_status(uint64_t db, uint64_t* out_f) {
+    *out_f = 0;
+    if (p_fdb_database_get_client_status == NULL) {
+        return ERR_UNSUPPORTED_OPERATION;
+    }
+    *out_f = HANDLE(p_fdb_database_get_client_status(AS_DB(db)));
+    return 0;
 }
 
 int bfdb_database_create_transaction(uint64_t db, uint64_t* out_tr) {

@@ -4,12 +4,22 @@ namespace fdb
 /// The API version this client is written against (the headers it embeds are 7.4's).
 pub const API_VERSION: i32 = 740
 
+/// The oldest API version a boot accepts. Below 520 the offset that ends a versionstamped key
+/// takes 2 bytes, and `Subspace.pack_with_versionstamp` always writes 4.
+pub const MIN_API_VERSION: i32 = 520
+
 /// The newest API version the loaded libfdb_c supports.
 pub fn max_api_version() -> i32 needs { Sys } {
     Sys.max_api_version()
 }
 
-/// Select `API_VERSION` (or the library's maximum, if lower) unless a version is selected already,
+/// The API version `boot()` selects: `API_VERSION`, or the library's maximum when it is lower.
+pub fn default_api_version() -> i32 needs { Sys } {
+    let max = Sys.max_api_version()
+    if max < API_VERSION { max } else { API_VERSION }
+}
+
+/// Select `default_api_version()` unless a version is selected already,
 /// set up the network and run it on its own thread. Safe to call more than once; `Database.open`
 /// calls it.
 ///
@@ -20,7 +30,8 @@ pub fn boot() needs { Sys } fails { Error } {
     Sys.boot(0)?
 }
 
-/// Select `api_version` instead of the default, then boot. The process has one API version: once
+/// Select `api_version` instead of the default, then boot. It must be between `MIN_API_VERSION`
+/// and `max_api_version()`, else the boot fails with `API_VERSION_NOT_SUPPORTED`. The process has one API version: once
 /// a boot selected one, asking for another fails with `API_VERSION_ALREADY_SET`, and `boot()` keeps
 /// it.
 pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {

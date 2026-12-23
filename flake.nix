@@ -49,38 +49,54 @@
       );
       eachSystem = f: nixpkgs.lib.mapAttrs (_: f) pkgsFor;
 
-      # The FoundationDB series the client is built and tested against.
-      fdbFor = pkgs: {
-        lib = pkgs.libfdb74;
-        server = pkgs.fdbserver74;
-        cli = pkgs.fdbcli74;
+      # One FoundationDB series: libfdb_c, fdbserver and fdbcli of the same release.
+      fdbFor = pkgs: series: {
+        lib = pkgs."libfdb${series}";
+        server = pkgs."fdbserver${series}";
+        cli = pkgs."fdbcli${series}";
       };
+
+      # The development shell over one series. `default` is 7.4, the release whose headers the
+      # client embeds; `fdb73` and `fdb71` run the tests against older client libraries and
+      # clusters (7.1 is the oldest libfdb_c supported).
+      shellFor =
+        pkgs: series:
+        let
+          fdb = fdbFor pkgs series;
+        in
+        pkgs.mkShellNoCC {
+          packages = [
+            pkgs.blood
+            fdb.lib
+            fdb.server
+            fdb.cli
+            # For the bindingtester harness (scripts/setup_bindingtester.sh).
+            pkgs.python3
+            pkgs.git
+          ];
+          # The client loads libfdb_c at run time (dlopen), from FDB_LIBRARY_PATH or else
+          # LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS); nothing links it.
+          shellHook = ''
+            export LD_LIBRARY_PATH="${fdb.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export DYLD_LIBRARY_PATH="${fdb.lib}/lib''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          '';
+        };
     in
     {
+      # Older series only where the overlay packages a cluster for them.
       devShells = eachSystem (
         pkgs:
-        let
-          fdb = fdbFor pkgs;
-        in
         {
-          default = pkgs.mkShellNoCC {
-            packages = [
-              pkgs.blood
-              fdb.lib
-              fdb.server
-              fdb.cli
-              # For the bindingtester harness (scripts/setup_bindingtester.sh).
-              pkgs.python3
-              pkgs.git
-            ];
-            # The client loads libfdb_c at run time (dlopen), from FDB_LIBRARY_PATH or else
-            # LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS); nothing links it.
-            shellHook = ''
-              export LD_LIBRARY_PATH="${fdb.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              export DYLD_LIBRARY_PATH="${fdb.lib}/lib''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-            '';
-          };
+          default = shellFor pkgs "74";
         }
+        // builtins.listToAttrs (
+          map (s: nixpkgs.lib.nameValuePair "fdb${s}" (shellFor pkgs s)) (
+            builtins.filter (s: pkgs ? "fdbserver${s}") [
+              "73"
+              "71"
+            ]
+          )
+        )
       );
 
       formatter = eachSystem (pkgs: pkgs.nixfmt-tree);

@@ -26,6 +26,10 @@ pub const INTERNAL_ERROR: i32 = 4100
 pub const SHUTDOWN_IN_PROGRESS: i32 = 1043
 /// A boot that asks for another API version than the one already selected.
 pub const API_VERSION_ALREADY_SET: i32 = 2201
+/// A boot at an API version older than `MIN_API_VERSION` or newer than the library's.
+pub const API_VERSION_NOT_SUPPORTED: i32 = 2203
+/// An operation this libfdb_c (or `Sys.Memory`) does not have.
+pub const UNSUPPORTED_OPERATION: i32 = 2108
 /// A boot after `stop`.
 pub const NETWORK_CANNOT_BE_RESTARTED: i32 = 2025
 
