@@ -1,0 +1,87 @@
+/// Keep shopping baskets in a multimap, with `fdb.recipes.Multimap`.
+///
+/// The multimap recipe maps an index to a multiset of values. Here an index is a customer and a
+/// value is an item, stored as `("examples", "multimap", customer, item) = count`. Putting an item
+/// in a basket is an atomic add (no read, so shoppers never conflict); taking one out reads the
+/// count and clears the key when the last one goes.
+///
+/// Run it in the dev shell, with a cluster up: `blood run multimap.main`.
+namespace multimap
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/multimap is not a basket entry",
+        .Random(code) => "no randomness: errno $code",
+    }
+}
+
+priv fn el(s: str) -> fdb.tuple.Element { fdb.tuple.Element.str(s) }
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let baskets = fdb.recipes.Multimap.new(fdb.tuple.Subspace.from_tuple([el("examples"), el("multimap")]))
+    let shopping: Vec<(str, str)> = [
+        ("ada", "apple"), ("ada", "bread"), ("ada", "apple"), ("ada", "milk"),
+        ("bob", "milk"), ("bob", "milk"), ("bob", "cheese"), ("ada", "apple"),
+    ]
+
+    // Start from empty baskets, then put every item in, all in one transaction. `add` only
+    // writes, so the body cannot fail: it returns `.Ok(())` for `fdb.recipes.run`.
+    fdb.recipes.run(db) { mut tr =>
+        baskets.clear(tr)
+        for (who, item) in shopping { baskets.add(tr, el(who), el(item)) }
+        .Ok(())
+    }?
+
+    let out: str = ""
+    out.push(report(db, baskets, "ada")?)
+    out.push(report(db, baskets, "bob")?)
+
+    // Taking items out reads the count first, so `subtract` can fail and runs in `try`.
+    let left = fdb.recipes.run(db) { mut tr => try { baskets.subtract(tr, el("ada"), el("apple"))? } }?
+    out.push("ada puts back an apple: $left left\n")
+    fdb.recipes.run(db) { mut tr => try { baskets.subtract(tr, el("ada"), el("bread"))? } }?
+    let has_bread = fdb.recipes.run(db) { mut tr => try { baskets.contains(tr, el("ada"), el("bread"))? } }?
+    out.push("ada puts back the bread: still in the basket? $has_bread\n")
+    out.push(report(db, baskets, "ada")?)
+
+    fdb.recipes.run(db) { mut tr =>
+        baskets.clear_index(tr, el("bob"))
+        .Ok(())
+    }?
+    out.push("bob checks out\n")
+    out.push(report(db, baskets, "bob")?)
+    out
+}
+
+/// One line per customer: each distinct item with its count, in key order.
+priv fn report(db: fdb.Database, baskets: fdb.recipes.Multimap, who: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let items = fdb.recipes.run(db) { mut tr => try { baskets.counts(tr, el(who))? } }?
+    let line: str = "$who:"
+    if items.len() == 0 { line.push(" (empty)") }
+    for c in items {
+        let .String(name) = c.value else { fail .InvalidData }
+        line.push(" $name x${c.count}")
+    }
+    line.push("\n")
+    line
+}
