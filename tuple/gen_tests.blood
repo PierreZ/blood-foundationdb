@@ -1,0 +1,161 @@
+namespace fdb.tuple
+
+// The generator shared by the property tests of the tuple layer. It aims at the corners of the
+// encoding rather than at uniform values: every element kind, nested tuples to depth 3, integers
+// around each length boundary, bytes and strings holding the escaped bytes, special floats and
+// both kinds of versionstamps. Small alphabets make draws collide, so ties and prefixes happen.
+//
+// Recursion goes through plain functions: a generator that recurses through a closure is refused
+// at link time (`bad_callback`).
+
+/// How deep `gen_element` nests tuples: `Nested` inside `Nested` inside `Nested`, no further.
+priv const GEN_MAX_DEPTH: u64 = 3
+
+/// A tuple of zero to four elements.
+priv fn gen_tuple(mut tape: std.Tape) -> Vec<Element> {
+    let t: Vec<Element> = []
+    for _ in 0..tape.pick(5) { t.push(gen_element(mut tape, 0)) }
+    t
+}
+
+/// An element of any kind; `depth` is how many tuples it is nested in.
+priv fn gen_element(mut tape: std.Tape, depth: u64) -> Element {
+    let kinds: u64 = if depth < GEN_MAX_DEPTH { 11 } else { 10 }
+    match tape.pick(kinds) {
+        0 => .Nil,
+        1 => .Bytes(gen_bytes(mut tape)),
+        2 => .String(gen_string(mut tape)),
+        3 => gen_int(mut tape),
+        4 => gen_int(mut tape),
+        5 => gen_float(mut tape),
+        6 => gen_double(mut tape),
+        7 => .Bool(tape.bool()),
+        8 => .Uuid(gen_uuid(mut tape)),
+        9 => .Versionstamp(gen_versionstamp(mut tape)),
+        _ => {
+            let inner: Vec<Element> = []
+            for _ in 0..tape.pick(4) { inner.push(gen_element(mut tape, depth + 1)) }
+            .Nested(inner)
+        }
+    }
+}
+
+/// Zero to four bytes, mostly `0x00`, `0x01` and `0xff`: the bytes the encoding escapes or
+/// treats specially.
+priv fn gen_bytes(mut tape: std.Tape) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..tape.pick(5) { b.push(gen_byte(mut tape)) }
+    b
+}
+
+priv fn gen_byte(mut tape: std.Tape) -> u8 {
+    match tape.pick(4) {
+        0 => 0x00u8,
+        1 => 0x01u8,
+        2 => 0xffu8,
+        _ => tape.draw<u8>(),
+    }
+}
+
+/// A short string: empty, ASCII, holding NUL, or multi-byte UTF-8.
+priv fn gen_string(mut tape: std.Tape) -> str {
+    match tape.pick(5) {
+        0 => "",
+        1 => "a",
+        2 => "\u{0}",
+        3 => "é\u{0}ÿ",
+        _ => tape.ascii(3),
+    }
+}
+
+/// An integer, built as a big integer and normalized by `Element.from_bigint`, so every form is
+/// reached (`Int`, `UInt`, `NegInt`, `BigInt`): either a few random bytes or `±(2^(8k) + d)` with
+/// `d` in `-1..1`, around each byte length the encoding switches at, up to the 255-byte limit.
+priv fn gen_int(mut tape: std.Tape) -> Element {
+    let one = std.bigint.BigInt.one()
+    let x = std.bigint.BigInt.zero()
+    if tape.bool() {
+        for _ in 0..tape.pick(11) {
+            x = x.shl(8).bit_or(std.bigint.BigInt.from_u64(tape.draw<u8>().to_u64()))
+        }
+    } else {
+        // Byte lengths 0 to 11, and the last ones below the 255-byte limit.
+        let k: u64 = if tape.pick(8) == 0 { tape.uint_span(253, 254) } else { tape.pick(12) }
+        x = one.shl(8 * k)
+        match tape.pick(3) {
+            0 => { x = x.sub(one) }
+            1 => {}
+            _ => { x = x.add(one) }
+        }
+    }
+    if tape.bool() { x = x.neg() }
+    Element.from_bigint(x) catch { Error { .. } => .Int(0) }
+}
+
+priv fn gen_float(mut tape: std.Tape) -> Element {
+    match tape.pick(6) {
+        0 => Element.float(0.0),
+        1 => Element.float(-0.0),
+        2 => Element.float(std.f32.INFINITY),
+        3 => Element.float(-std.f32.INFINITY),
+        4 => .Float(0x7fc00000u32 | tape.draw<u32>()),
+        _ => .Float(tape.draw<u32>()),
+    }
+}
+
+priv fn gen_double(mut tape: std.Tape) -> Element {
+    match tape.pick(6) {
+        0 => Element.double(0.0),
+        1 => Element.double(-0.0),
+        2 => Element.double(std.f64.INFINITY),
+        3 => Element.double(-std.f64.INFINITY),
+        4 => .Double(0x7ff8000000000000u64 | tape.draw<u64>()),
+        _ => .Double(tape.draw<u64>()),
+    }
+}
+
+priv fn gen_uuid(mut tape: std.Tape) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for _ in 0..16 { b.push(gen_byte(mut tape)) }
+    b
+}
+
+/// An incomplete versionstamp, or a complete one whose commit version may still hold `0xff`.
+priv fn gen_versionstamp(mut tape: std.Tape) -> Versionstamp {
+    let user = tape.draw<u16>()
+    if tape.pick(3) == 0 { return Versionstamp.incomplete(user) }
+    let v: Vec<u8> = []
+    for _ in 0..10 { v.push(gen_byte(mut tape)) }
+    // Ten random 0xff bytes would make it incomplete; keep it complete.
+    if v[9] == 0xff { v[9] = 0x00 }
+    Versionstamp.complete(v.view_of(), user) catch { Error { .. } => Versionstamp.incomplete(user) }
+}
+
+/// How many incomplete versionstamps `t` holds, at any depth.
+priv fn count_incomplete(t: [Element]) -> u64 {
+    let n: u64 = 0
+    for e in t {
+        match e {
+            .Versionstamp(v) => if !v.is_complete() { n += 1 },
+            .Nested(inner) => { n += count_incomplete(inner.view_of()) }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Whether `key` starts with `prefix`, the plain way.
+priv fn starts_with(key: [u8], prefix: [u8]) -> bool {
+    if key.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if key[i] != prefix[i] { return false }
+    }
+    true
+}
+
+/// `a` followed by `b`.
+priv fn concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = a.to_vec()
+    for x in b { out.push(x) }
+    out
+}

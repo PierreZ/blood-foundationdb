@@ -6,4 +6,5 @@ Package {
     version: "0.1.0"
     src: "."
     caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

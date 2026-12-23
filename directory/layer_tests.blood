@@ -1,0 +1,277 @@
+namespace fdb.directory
+
+/// A directory layer for one test, with its nodes under `base + 0xFE` and its contents under
+/// `base`, where `base` is cleared before the test starts.
+priv fn fresh_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys } fails { fdb.Error } {
+    let base = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("directory"), fdb.tuple.Element.str(name)])
+    let (b, e) = base.range([])
+    db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
+    let nodes = base.prefix.clone()
+    nodes.push(0xfe)
+    let dl = DirectoryLayer.new(fdb.tuple.Subspace.from_bytes(nodes.view_of()), base, false)
+    (base, dl)
+}
+
+/// The failure of a directory operation run in its own transaction, `.None` if it succeeded.
+priv fn open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
+    let r = try dl.open_db(db, path, layer)
+    r.err()
+}
+
+priv fn create_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
+    let r = try dl.create_db(db, path, layer)
+    r.err()
+}
+
+priv fn create_or_open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
+    let r = try dl.create_or_open_db(db, path, layer)
+    r.err()
+}
+
+priv fn list_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys } {
+    let r = try dl.list_db(db, path)
+    r.err()
+}
+
+test "create, then open the same directory" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_layer(db, "create-open")?
+        let created = dl.create_db(db, ["app"], [])?
+        assert created.path == ["app"]
+        assert created.layer.is_empty()
+        assert base.contains(created.key().view_of())
+        assert created.key().len() > base.prefix.len()
+        let opened = dl.open_db(db, ["app"], [])?
+        assert opened.key() == created.key()
+        let again = dl.create_or_open_db(db, ["app"], [])?
+        assert again.key() == created.key()
+        assert dl.exists_db(db, ["app"])?
+        assert create_error(dl, db, ["app"], []) == .Some(.AlreadyExists)
+    }
+}
+
+test "a missing directory does not open" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "missing")?
+        assert !dl.exists_db(db, ["nope"])?
+        assert !dl.exists_db(db, ["nope", "deeper"])?
+        assert open_error(dl, db, ["nope"], []) == .Some(.DoesNotExist)
+        assert list_error(dl, db, ["nope"]) == .Some(.DoesNotExist)
+        // A failed open writes nothing, not even the version.
+        assert dl.list_db(db, [])?.is_empty()
+    }
+}
+
+test "create_or_open makes the missing parents" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "parents")?
+        let c = dl.create_or_open_db(db, ["a", "c"], [])?
+        let b = dl.create_db(db, ["a", "b"], [])?
+        assert c.path == ["a", "c"]
+        assert b.key() != c.key()
+        let a = dl.open_db(db, ["a"], [])?
+        assert a.key() != b.key() && a.key() != c.key()
+        assert dl.list_db(db, [])? == ["a"]
+        assert dl.list_db(db, ["a"])? == ["b", "c"]
+        assert dl.list_db(db, ["a", "b"])?.is_empty()
+        assert dl.exists_db(db, [])?
+    }
+}
+
+test "every directory gets its own prefix" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "prefixes")?
+        let seen: Set<Vec<u8>> = Set.new()
+        for i in 0..40 {
+            let d = dl.create_db(db, ["d$i"], [])?
+            assert seen.insert(d.key())
+        }
+        // Many directories in one transaction as well.
+        let keys = run(db) { mut tr =>
+            try {
+                let out: Vec<Vec<u8>> = []
+                for i in 0..20 { out.push(dl.create(tr, ["t", "d$i"], [])?.key()) }
+                out
+            }
+        }?
+        for k in keys { assert seen.insert(k.clone()) }
+        assert dl.list_db(db, ["t"])?.len() == 20
+    }
+}
+
+test "layers are recorded and checked" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "layers")?
+        let d = dl.create_db(db, ["doc"], b"documents")?
+        assert d.layer == std.bytes.of_str("documents")
+        assert dl.open_db(db, ["doc"], b"documents")?.layer == std.bytes.of_str("documents")
+        // No layer asked: no check, and the stored layer comes back.
+        assert dl.open_db(db, ["doc"], [])?.layer == std.bytes.of_str("documents")
+        assert open_error(dl, db, ["doc"], b"other") == .Some(.IncompatibleLayer)
+        assert create_or_open_error(dl, db, ["doc"], b"other") == .Some(.IncompatibleLayer)
+        // A directory with no layer refuses one asked for.
+        dl.create_db(db, ["plain"], [])?
+        assert open_error(dl, db, ["plain"], b"documents") == .Some(.IncompatibleLayer)
+    }
+}
+
+test "the root cannot be opened or created" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "root")?
+        assert open_error(dl, db, [], []) == .Some(.CannotOpenRoot)
+        assert create_error(dl, db, [], []) == .Some(.CannotOpenRoot)
+        assert create_or_open_error(dl, db, [], []) == .Some(.CannotOpenRoot)
+        assert dl.exists_db(db, [])?
+        assert dl.list_db(db, [])?.is_empty()
+    }
+}
+
+test "a newer layout version is refused" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_layer(db, "version")?
+        dl.create_db(db, ["d"], [])?
+        let nodes = base.prefix.clone()
+        nodes.push(0xfe)
+        let version = fdb.tuple.Subspace.from_bytes(nodes.view_of()).sub([.Bytes(nodes.clone())]).pack([fdb.tuple.Element.bytes(b"version")])
+        // A newer minor version: reads still work, writes do not.
+        db.write { mut tr => tr.set(version.view_of(), [1u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]) }?
+        assert dl.open_db(db, ["d"], [])?.path == ["d"]
+        assert dl.list_db(db, [])? == ["d"]
+        assert create_error(dl, db, ["e"], []) == .Some(.VersionTooNew(1, 1, 0))
+        // A newer major version: nothing works.
+        db.write { mut tr => tr.set(version.view_of(), [2u8, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0]) }?
+        assert open_error(dl, db, ["d"], []) == .Some(.VersionTooNew(2, 0, 3))
+        assert list_error(dl, db, []) == .Some(.VersionTooNew(2, 0, 3))
+        assert (try dl.exists_db(db, ["d"])).err() == .Some(.VersionTooNew(2, 0, 3))
+        // A version that is not three integers.
+        db.write { mut tr => tr.set(version.view_of(), [1u8, 0, 0]) }?
+        assert open_error(dl, db, ["d"], []) == .Some(.InvalidMetadata)
+    }
+}
+
+test "directories are stored with the layout of the other bindings" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (base, dl) = fresh_layer(db, "layout")?
+        let d = dl.create_db(db, ["app"], b"my-layer")?
+        let nodes = base.prefix.clone()
+        nodes.push(0xfe)
+        let node_space = fdb.tuple.Subspace.from_bytes(nodes.view_of())
+        let root = node_space.sub([.Bytes(nodes.clone())])
+        let hca = root.sub([fdb.tuple.Element.bytes(b"hca")])
+        // The prefix is the content subspace followed by the packed integer of the allocator.
+        let n_elems = fdb.tuple.unpack(d.key()[base.prefix.len()..])?
+        assert n_elems.len() == 1
+        let .Some(.Int(n)) = n_elems.get_cloned(0) else { fail Error.InvalidMetadata }
+        let (b, e) = base.range([])
+        let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+        let got: Vec<(Vec<u8>, Vec<u8>)> = []
+        for row in rows { got.push((row.key.clone(), row.value.clone())) }
+        let want: Vec<(Vec<u8>, Vec<u8>)> = [
+            (node_space.sub([.Bytes(d.key())]).pack([fdb.tuple.Element.bytes(b"layer")]), std.bytes.of_str("my-layer")),
+            (hca.pack([.Int(0), .Int(0)]), [1u8, 0, 0, 0, 0, 0, 0, 0].to_vec()),
+            (hca.pack([.Int(1), .Int(n)]), []),
+            (root.pack([.Int(0), fdb.tuple.Element.str("app")]), d.key()),
+            (root.pack([fdb.tuple.Element.bytes(b"version")]), [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec()),
+        ]
+        want.sort()
+        assert got == want
+    }
+}
+
+test "the default layer keeps its nodes under 0xFE" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let dl = DirectoryLayer.default()
+        let name = "blood-tests-default-layer"
+        // `\xfe\x01\xfe\x00` is the root node, `node_subspace[b"\xfe"]`.
+        let entry: Vec<u8> = [0xfeu8, 0x01, 0xfe, 0x00]
+        entry.append_move(fdb.tuple.pack([.Int(0), fdb.tuple.Element.str(name)]))
+        let d = dl.create_or_open_db(db, [name.clone()], [])?
+        let stored = db.run { mut tr => try { tr.get(entry.view_of())? } }?
+        assert stored == .Some(d.key())
+        assert d.key()[0] != 0xfe
+        // Remove what the test made: the entry and the node (`remove` comes with a later step).
+        let node: Vec<u8> = [0xfeu8]
+        node.append_move(fdb.tuple.pack([.Bytes(d.key())]))
+        let node_end = fdb.tuple.strinc(node.view_of())?
+        db.write { mut tr =>
+            tr.clear(entry.view_of())
+            tr.clear_range(node.view_of(), node_end.view_of())
+        }?
+        assert !dl.exists_db(db, [name])?
+    }
+}
+
+test "a subspace's operations are relative to it" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "relative")?
+        let app = dl.create_db(db, ["app"], [])?
+        let users = run(db) { mut tr => try { app.create_or_open(tr, ["users"], [])? } }?
+        assert users.path == ["app", "users"]
+        assert users.directory_layer().open_db(db, ["app", "users"], [])?.key() == users.key()
+        let listed = run(db) { mut tr => try { app.list(tr, [])? } }?
+        assert listed == ["users"]
+        assert run(db) { mut tr => try { app.exists(tr, [])? } }?
+        assert run(db) { mut tr => try { app.exists(tr, ["users"])? } }?
+        let opened = run(db) { mut tr => try { app.open(tr, ["users"], [])? } }?
+        assert opened.key() == users.key()
+        let r = try run(db) { mut tr => try { app.create(tr, ["users"], [])? } }
+        assert r.err() == .Some(.AlreadyExists)
+        // Keys of the contents.
+        let k = users.pack([.Int(7)])
+        assert users.contains(k.view_of())
+        assert users.unpack(k.view_of())? == [fdb.tuple.Element.Int(7)]
+        assert !app.contains(k.view_of()) || users.key().len() > app.key().len()
+    }
+}
+
+test "concurrent creations of one path agree on its prefix" {
+    provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "concurrent")?
+        let workers: Vec<u64> = [i for i in 0..8]
+        let got = std.tasks.par_map(workers.view_of()) { _ =>
+            try dl.create_or_open_db(db, ["shared", "dir"], [])
+        }
+        let keys: Set<Vec<u8>> = Set.new()
+        for r in got {
+            let .Ok(d) = r else { fail Error.InvalidMetadata }
+            keys.insert(d.key())
+        }
+        assert keys.len() == 1
+        assert dl.list_db(db, [])? == ["shared"]
+        assert dl.list_db(db, ["shared"])? == ["dir"]
+    }
+}
+
+test "a partition is refused until partitions are supported" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let (_, dl) = fresh_layer(db, "partition")?
+        dl.create_db(db, ["p"], b"partition")?
+        assert open_error(dl, db, ["p"], []) == .Some(.PartitionUnsupported)
+        assert open_error(dl, db, ["p", "inner"], []) == .Some(.PartitionUnsupported)
+        assert list_error(dl, db, ["p"]) == .Some(.PartitionUnsupported)
+    }
+}
