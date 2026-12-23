@@ -32,7 +32,7 @@
 
 // The functions of fdb_blood.c that this program calls (it has no header: fdb/native.blood
 // declares them for Blood).
-int bfdb_boot(int api_version);
+int bfdb_boot(int api_version, const uint8_t* options, size_t options_len);
 int bfdb_stop(void);
 size_t bfdb_error_message(int code, uint8_t* out, size_t cap);
 int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db);
@@ -319,7 +319,7 @@ static void one_operation(unsigned* rng) {
 }
 
 static void boot(void) {
-    int err = bfdb_boot(API_VERSION);
+    int err = bfdb_boot(API_VERSION, NULL, 0);
     if (err) {
         die("boot", err);
     }
