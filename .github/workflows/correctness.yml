@@ -1,0 +1,92 @@
+name: Correctness
+
+# A long bindingtester run: the regression seeds, then a few hundred random rounds, in three
+# parallel jobs. Runs every night, on pull requests labelled `correctness`, and by hand.
+# A failed run uploads its output, the client traces of the harness and the tester, and
+# failures.txt with the command that reproduces each failure from the repository root.
+
+on:
+  schedule:
+    # https://crontab.guru/#23_1_*_*_* (01:23 UTC)
+    - cron: "23 1 * * *"
+  pull_request:
+    types: [labeled, opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Random rounds per job
+        default: "300"
+      tests:
+        description: Tests of a round, separated by spaces (empty for the default of run_bindingtester.sh)
+        default: ""
+      seed:
+        description: Base seed, for a reproducible run (empty for random seeds)
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: correctness-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bindingtester:
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'correctness')
+    runs-on: ubuntu-latest
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
+      - name: Start FoundationDB
+        run: |
+          nix develop -c scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
+      - name: Set up the bindingtester
+        run: nix develop -c scripts/setup_bindingtester.sh
+      # Runner speed varies: the time budget stops starting new rounds after 3 hours, well
+      # before the step timeout.
+      - name: Run the bindingtester
+        timeout-minutes: 240
+        env:
+          BINDINGTESTER_TRACE: ${{ runner.temp }}/bindingtester-logs
+          BINDINGTESTER_TIME_BUDGET: "10800"
+          BINDINGTESTER_TESTS: ${{ inputs.tests }}
+          SEED: ${{ inputs.seed }}
+          ITERATIONS: ${{ inputs.iterations || '300' }}
+        run: |
+          if [ -n "$SEED" ]; then
+            export BINDINGTESTER_SEED=$((SEED + 1000000 * ${{ matrix.job }}))
+          fi
+          [ -n "$BINDINGTESTER_TESTS" ] || unset BINDINGTESTER_TESTS
+          nix develop -c scripts/run_bindingtester.sh "$ITERATIONS"
+      - name: List the failed runs
+        if: failure()
+        run: |
+          failures="$RUNNER_TEMP/bindingtester-logs/failures.txt"
+          if [ -f "$failures" ]; then
+            {
+              echo "### Failed bindingtester runs (job ${{ matrix.job }})"
+              echo "Run from the repository root after \`scripts/setup_bindingtester.sh\`:"
+              echo '```'
+              cat "$failures"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the logs of the failed runs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindingtester-logs-${{ matrix.job }}
+          path: ${{ runner.temp }}/bindingtester-logs
+          if-no-files-found: ignore
+          retention-days: 14

@@ -132,6 +132,28 @@ blood run documents.main
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
 
+## Bindingtester
+
+The client is checked against FoundationDB's
+[bindingtester](https://github.com/apple/foundationdb/tree/main/bindings/bindingtester), which
+runs random instruction streams through the Blood tester (`bindingtester/`) and compares the
+results with the Python bindings. With the cluster running:
+
+```sh
+scripts/setup_bindingtester.sh   # builds the tester, pins the harness, makes a Python venv
+scripts/run_bindingtester.sh 10  # the regression seeds, then 10 random rounds
+```
+
+Every run starts with the seeds of `bindingtester/regression_seeds.txt`. The comment at the top
+of `scripts/run_bindingtester.sh` lists its settings: a base seed, a time budget, a failure
+limit, the tests of a round, and a directory that keeps the output and client traces of failed
+runs. A failure prints the command that replays it; pass the same arguments to
+`scripts/bisect_bindingtester.sh` to shrink it to its smallest failing test.
+
+CI runs two rounds on every push. The `Correctness` workflow runs a few hundred rounds every
+night, on pull requests labelled `correctness`, and by hand, and uploads the logs of the runs
+that failed.
+
 ## Roadmap
 
 See [the roadmap issue](https://github.com/PierreZ/blood-foundationdb/issues/10).
