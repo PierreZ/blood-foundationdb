@@ -76,6 +76,9 @@
               # (compiler-rt) into its resource directory, as does the clang Blood uses for
               # `blood test --asan` / `--ubsan`.
               pkgs.clang
+              # llvm-symbolizer: LeakSanitizer matches sanitizers/lsan.supp against function
+              # names, so without it every leak of libfdb_c's network thread is reported.
+              pkgs.llvmPackages.llvm
             ];
             # The client loads libfdb_c at run time (dlopen), from FDB_LIBRARY_PATH or else
             # LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS); nothing links it.

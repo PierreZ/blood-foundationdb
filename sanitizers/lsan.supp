@@ -1,5 +1,6 @@
 # LeakSanitizer suppressions for scripts/sanitizer_check.sh and `blood test --asan` (#79).
-# Each one is memory this repository does not own and cannot free.
+# Each one is memory this repository does not own and cannot free. They match function names,
+# so llvm-symbolizer must be on PATH (the dev shell has it).
 #
 # libfdb_c's network thread keeps its state until the process ends (needs
 # ASAN_OPTIONS=malloc_context_size=255: its stacks are deeper than the default 30 frames).
