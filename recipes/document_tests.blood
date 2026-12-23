@@ -1,0 +1,169 @@
+namespace fdb.recipes
+
+/// The documents of one test, cleared before it starts.
+priv fn dt_fresh(db: fdb.Database, name: str) -> Documents needs { fdb.Sys } fails { fdb.Error } {
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("document"), fdb.tuple.Element.str(name)])
+    let (b, e) = space.range([])
+    db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
+    Documents.new(space)
+}
+
+/// A document with every kind of value, nested maps and lists, and empty ones.
+priv fn dt_sample() -> Doc {
+    .Map([
+        doc_entry("name", .Str("Ada \"the\" Countess")),
+        doc_entry("born", .Int(1815)),
+        doc_entry("height", .Double(1.65)),
+        doc_entry("alive", .Bool(false)),
+        doc_entry("spouse", .Null),
+        doc_entry("tags", .List([.Str("math"), .Str("poetry"), .Int(-3), .List([]), .Map([])])),
+        doc_entry("address", .Map([
+            doc_entry("city", .Str("London")),
+            doc_entry("lines", .List([.Str("St James's Square"), .Str("No. 12")])),
+        ])),
+        doc_entry("notes", .Map([])),
+        doc_entry("children", .List([])),
+    ])
+}
+
+/// `doc` as JSON, `"none"` when absent.
+priv fn dt_json(doc: Option<Doc>) -> str {
+    match doc {
+        .Some(d) => d.to_json(),
+        .None => "none",
+    }
+}
+
+priv fn dt_get(db: fdb.Database, docs: Documents, id: i64, path: [fdb.tuple.Element]) -> str needs { fdb.Sys } fails { Error } {
+    let p = path.to_vec()
+    let got = run(db) { mut tr => try { docs.get_at(tr, id, p.view_of())? } }?
+    dt_json(got)
+}
+
+priv fn dt_rows(db: fdb.Database, docs: Documents) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = docs.space.range([])
+    db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})?.len() } }?
+}
+
+test "a document reads back whole, keys in tuple order" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "roundtrip")?
+        let doc = dt_sample()
+        run(db) { mut tr =>
+            docs.insert(tr, 7, doc)
+            .Ok(())
+        }?
+        let want = "{\"address\": {\"city\": \"London\", \"lines\": [\"St James's Square\", \"No. 12\"]}, \"alive\": false, \"born\": 1815, \"children\": [], \"height\": 1.65, \"name\": \"Ada \\\"the\\\" Countess\", \"notes\": {}, \"spouse\": null, \"tags\": [\"math\", \"poetry\", -3, [], {}]}"
+        assert dt_get(db, docs, 7, [])? == want
+        // One key per leaf or empty container: 3 under address, 5 tags, 7 other fields.
+        assert dt_rows(db, docs)? == 15
+    }
+}
+
+test "a path reads one subdocument or one leaf" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "paths")?
+        let doc = dt_sample()
+        run(db) { mut tr =>
+            docs.insert(tr, 1, doc)
+            .Ok(())
+        }?
+        assert dt_get(db, docs, 1, [doc_key("address")])? == "{\"city\": \"London\", \"lines\": [\"St James's Square\", \"No. 12\"]}"
+        assert dt_get(db, docs, 1, [doc_key("address"), doc_key("lines")])? == "[\"St James's Square\", \"No. 12\"]"
+        assert dt_get(db, docs, 1, [doc_key("address"), doc_key("lines"), doc_index(1)])? == "\"No. 12\""
+        assert dt_get(db, docs, 1, [doc_key("born")])? == "1815"
+        assert dt_get(db, docs, 1, [doc_key("spouse")])? == "null"
+        assert dt_get(db, docs, 1, [doc_key("tags"), doc_index(3)])? == "[]"
+        assert dt_get(db, docs, 1, [doc_key("notes")])? == "{}"
+        assert dt_get(db, docs, 1, [doc_key("missing")])? == "none"
+        assert dt_get(db, docs, 2, [])? == "none"
+    }
+}
+
+test "lists keep their order past ten elements" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "long-list")?
+        let items: Vec<Doc> = []
+        for i in 0..12 { items.push(.Int(100 - i.to_i64())) }
+        let doc: Doc = .List(items)
+        run(db) { mut tr =>
+            docs.insert(tr, 3, doc)
+            .Ok(())
+        }?
+        assert dt_get(db, docs, 3, [])? == "[100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89]"
+    }
+}
+
+test "insert replaces the old document, delete removes it" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "replace")?
+        let doc = dt_sample()
+        run(db) { mut tr =>
+            docs.insert(tr, 5, doc)
+            .Ok(())
+        }?
+        // A scalar document lives at the key `(id)` itself.
+        run(db) { mut tr =>
+            docs.insert(tr, 5, .Str("just text"))
+            .Ok(())
+        }?
+        assert dt_get(db, docs, 5, [])? == "\"just text\""
+        assert dt_rows(db, docs)? == 1
+        let small: Doc = .Map([doc_entry("a", .Int(1))])
+        run(db) { mut tr =>
+            docs.insert(tr, 5, small)
+            .Ok(())
+        }?
+        assert dt_get(db, docs, 5, [])? == "{\"a\": 1}"
+        assert dt_rows(db, docs)? == 1
+        assert run(db) { mut tr => try { docs.exists(tr, 5)? } }?
+        run(db) { mut tr =>
+            docs.delete(tr, 5)
+            .Ok(())
+        }?
+        assert !run(db) { mut tr => try { docs.exists(tr, 5)? } }?
+        assert dt_rows(db, docs)? == 0
+    }
+}
+
+test "insert_new picks distinct free ids" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "new-ids")?
+        let a: Doc = .Map([doc_entry("n", .Int(1))])
+        let b: Doc = .Map([doc_entry("n", .Int(2))])
+        let ia = run(db) { mut tr => try { docs.insert_new(tr, a)? } }?
+        let ib = run(db) { mut tr => try { docs.insert_new(tr, b)? } }?
+        assert ia != ib
+        assert ia >= 0 && ib >= 0
+        assert dt_get(db, docs, ia, [])? == "{\"n\": 1}"
+        assert dt_get(db, docs, ib, [])? == "{\"n\": 2}"
+    }
+}
+
+test "keys the recipe did not write are invalid data" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let docs = dt_fresh(db, "invalid")?
+        // A map key next to a list index under the same parent.
+        let k1 = docs.space.pack([.Int(9), .Int(0)])
+        let k2 = docs.space.pack([.Int(9), fdb.tuple.Element.str("x")])
+        let v = fdb.tuple.pack([.Int(1)])
+        db.write { mut tr =>
+            tr.set(k1.view_of(), v.view_of())
+            tr.set(k2.view_of(), v.view_of())
+        }?
+        let r: Result<str, Error> = try dt_get(db, docs, 9, [])
+        assert r is .Err(.InvalidData)
+    }
+}

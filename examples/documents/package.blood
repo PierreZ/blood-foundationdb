@@ -1,0 +1,12 @@
+/// Store JSON-like documents and read parts of them back, with the hierarchical documents recipe.
+Package {
+    name: "documents"
+    version: "0.1.0"
+    src: "."
+    entry: "documents.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}
