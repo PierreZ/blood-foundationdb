@@ -1,0 +1,149 @@
+/// Boot and stop are process-wide and stop is final, so each rule of #72 gets a process of its
+/// own: `scripts/boot_check.sh` runs this program once per case, named by `BOOT_CHECK_CASE`.
+///
+/// - `failed-boot`: run with a bad `FDB_NETWORK_OPTION_*` variable. Every boot fails with the
+///   cause (2022), not with `api_version_already_set` (2201) from the second one on.
+/// - `other-version`: a boot at another version than the one selected fails with 2201, and
+///   `boot()` keeps the selected version.
+/// - `restart`: a boot after `stop` fails with `network_cannot_be_restarted` (2025).
+/// - `wait-after-stop`: a wait on a pending future (a watch) fails with `shutdown_in_progress`
+///   (1043) once the network is stopped, whether it started before the stop or after.
+///
+/// Exits 0 when the case holds, 1 otherwise.
+namespace boot_stop
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        fdb.Cluster,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let case = std.sys.Env.var_non_empty("BOOT_CHECK_CASE") ?? ""
+        let problems = match case {
+            "failed-boot" => failed_boot(),
+            "other-version" => other_version(),
+            "restart" => restart(),
+            "wait-after-stop" => wait_after_stop(),
+            _ => {
+                std.sys.Stdio.eprintln("unknown BOOT_CHECK_CASE '$case'")
+                1
+            }
+        }
+        if problems != 0 { return 1 }
+    }
+    0
+}
+
+/// 0, or the error code of a boot at `api_version` (0: `fdb.boot()`).
+priv fn boot_code(api_version: i32) -> i32 needs { fdb.Sys } {
+    try {
+        if api_version == 0 { fdb.boot()? } else { fdb.boot_with_version(api_version)? }
+        0
+    } catch {
+        fdb.Error { code } => code,
+    }
+}
+
+priv fn stop_code() -> i32 needs { fdb.Sys } {
+    try { fdb.stop()?; 0 } catch { fdb.Error { code } => code }
+}
+
+/// 0 when `got` is `want`, else 1 and a line on stderr.
+priv fn expect(what: str, got: i32, want: i32) -> u64 needs { std.sys.Stdio } {
+    if got == want { return 0 }
+    std.sys.Stdio.eprintln("$what: expected $want, got $got")
+    1
+}
+
+priv fn failed_boot() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let p = expect("first boot", boot_code(0), 2022)
+    p + expect("second boot", boot_code(0), 2022)
+}
+
+priv fn other_version() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let p = expect("boot", boot_code(0), 0)
+    p += expect("boot at 630 after a boot at ${fdb.API_VERSION}", boot_code(630), fdb.API_VERSION_ALREADY_SET)
+    p += expect("boot() again", boot_code(0), 0)
+    p += expect("boot at ${fdb.API_VERSION} again", boot_code(fdb.API_VERSION), 0)
+    p + expect("write after the boots", write_code(), 0)
+}
+
+priv fn restart() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let p = expect("boot", boot_code(0), 0)
+    p += expect("stop", stop_code(), 0)
+    p += expect("boot after stop", boot_code(0), fdb.NETWORK_CANNOT_BE_RESTARTED)
+    p + expect("stop again", stop_code(), 0)
+}
+
+priv fn write_code() -> i32 needs { fdb.Sys } {
+    try {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        db.write { mut tr => tr.set(std.bytes.of_str("boot_stop").view_of(), std.bytes.of_str("1").view_of()) }?
+        0
+    } catch {
+        fdb.Error { code } => code,
+    }
+}
+
+/// Worker 0 waits on a watch, worker 1 stops the network once the wait has had time to park.
+/// Then a wait on another watch, made before the stop, starts after it.
+priv fn wait_after_stop() -> u64 needs { fdb.Sys, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let db = try { fdb.Database.open_default()? } catch {
+        fdb.Error { code } => {
+            std.sys.Stdio.eprintln("open: fdb error $code")
+            return 1
+        }
+    }
+    defer db.close()
+    let tr = try { db.create_transaction()? } catch {
+        fdb.Error { code } => {
+            std.sys.Stdio.eprintln("create_transaction: fdb error $code")
+            return 1
+        }
+    }
+    defer tr.close()
+    // Waited on only after the stop.
+    let later = tr.watch(std.bytes.of_str("boot_stop_later").view_of())
+    let watching = std.sync.Latch.new(1)
+    let waited = std.sync.Atomic.new(-1i32)
+    let stopped = std.sync.Atomic.new(-1i32)
+    std.tasks.parallel_for(2) { i => worker(i, db, watching, waited, stopped) }
+    let late = try { later.wait()?; 0 } catch { fdb.Error { code } => code }
+    let p = expect("stop", stopped.load(.SeqCst), 0)
+    p += expect("wait parked before the stop", waited.load(.SeqCst), fdb.SHUTDOWN_IN_PROGRESS)
+    p + expect("wait started after the stop", late, fdb.SHUTDOWN_IN_PROGRESS)
+}
+
+priv fn worker(
+    i: u64,
+    db: fdb.Database,
+    watching: std.sync.Latch,
+    waited: std.sync.Atomic<i32>,
+    stopped: std.sync.Atomic<i32>,
+) needs { fdb.Sys, std.sys.Clock } {
+    if i == 0 {
+        waited.store(wait_watch(db, watching), .SeqCst)
+    } else {
+        watching.wait()
+        std.time.sleep(std.time.millis(300))
+        stopped.store(stop_code(), .SeqCst)
+    }
+}
+
+/// Wait on a watch of a transaction that is never committed, so the watch stays pending:
+/// 0 or the error code. Counts `watching` down once the watch exists.
+priv fn wait_watch(db: fdb.Database, watching: std.sync.Latch) -> i32 needs { fdb.Sys } {
+    let tr = try { db.create_transaction()? } catch {
+        fdb.Error { code } => {
+            watching.count_down()
+            return code
+        }
+    }
+    defer tr.close()
+    let f = tr.watch(std.bytes.of_str("boot_stop_watch").view_of())
+    watching.count_down()
+    try { f.wait()?; 0 } catch { fdb.Error { code } => code }
+}

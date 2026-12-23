@@ -16,7 +16,10 @@ namespace fdb
 /// FoundationDB, as the client uses it.
 pub shareable service Sys {
     priv fn max_api_version() -> i32;
+    /// Select `api_version` (0: the one selected already, else the default), set up the network
+    /// and run it. The rules for a second boot are the C shim's ("Booting and stopping").
     priv fn boot(api_version: i32) fails { Error };
+    /// Stop the network. Final: a wait on a pending future then fails with `shutdown_in_progress`.
     priv fn stop() fails { Error };
     priv fn network_set_option(option: i32, value: [u8]) fails { Error };
 
@@ -319,22 +322,30 @@ priv struct Parked {
     priv code: i32
 }
 
-/// Steps 1 to 3: return once `raw` is ready, or once the task is cancelled (`code` is then
-/// `operation_cancelled` and the future may still be pending).
+/// Steps 1 to 3: return once `raw` is ready, once the task is cancelled (`code` is then
+/// `operation_cancelled` and the future may still be pending), or once the network is stopped
+/// (`shutdown_in_progress`, and the future stays pending).
 ///
-/// Each park takes descriptors: the handoff's signal, and the poller's. When the process has
-/// none left, the park blocks its thread in `fdb_future_block_until_ready` instead, which needs
-/// none but cannot be cancelled (#71). Failing there would fail the transaction with an error
-/// that is not retryable.
+/// A park takes two descriptors: the handoff's signal and the poller's. When the process has
+/// none left for either, it blocks its thread on the handoff instead, which needs no new
+/// descriptor and still wakes at the stop, but cannot be cancelled (#71). Failing there would
+/// fail the transaction with an error that is not retryable.
 priv fn park(raw: u64) -> Parked needs { Native, std.sys.Poll } {
     if Native.future_is_ready(raw) != 0 { return Parked { handoff: 0, code: 0 } }
     let handoff: u64 = 0
     let fd: i32 = -1
     let code = Native.future_wait_start(raw, mut handoff, mut fd)
     if code != 0 { return Parked { handoff, code } }
-    let waited = if fd < 0 { NO_POLLER } else { wait_readable(fd) }
-    if waited == NO_POLLER { return Parked { handoff, code: Native.future_block_until_ready(raw) } }
-    Parked { handoff, code: waited }
+    let polled = if fd < 0 { NO_POLLER } else { wait_readable(fd) }
+    let woke = if polled == NO_POLLER {
+        Native.future_wait_blocking(handoff)
+        0
+    } else {
+        polled
+    }
+    // Woken while the future is not ready: the network stopped, so it never will be.
+    if woke == 0 && Native.future_is_ready(raw) == 0 { return Parked { handoff, code: SHUTDOWN_IN_PROGRESS } }
+    Parked { handoff, code: woke }
 }
 
 /// `wait_readable` could not poll (out of descriptors, most likely).

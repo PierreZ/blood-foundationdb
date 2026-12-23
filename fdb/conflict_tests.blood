@@ -1,0 +1,253 @@
+namespace fdb
+
+// Conflict rules, one case at a time and both ways: a reader transaction takes its read version,
+// reads (or declares a conflict range), a writer commits, and the reader commits a write of its
+// own. The reader must fail with not_committed exactly when its reads overlap the writer's
+// write conflict ranges. The bindingtester runs one machine at a time and cannot see these.
+//
+// Each body runs on `Sys.Memory` and on a cluster, like database_tests.blood.
+
+/// What the reader does after taking its read version.
+priv enum Read {
+    Get(Vec<u8>)
+    SnapshotGet(Vec<u8>)
+    /// A range read from the first key to the second.
+    Range(Vec<u8>, Vec<u8>)
+    SnapshotRange(Vec<u8>, Vec<u8>)
+    /// A range read from `first_greater_than` the first key to `first_greater_than` the second:
+    /// the first key left out, the second one in.
+    RangeAfter(Vec<u8>, Vec<u8>)
+    /// A range read of at most this many rows.
+    RangeLimit(Vec<u8>, Vec<u8>, u64)
+    ReverseRangeLimit(Vec<u8>, Vec<u8>, u64)
+    /// `get_key` of `first_greater_or_equal`.
+    GetKey(Vec<u8>)
+    SnapshotGetKey(Vec<u8>)
+    ReadConflict(Vec<u8>, Vec<u8>)
+    /// A write conflict range only: it never makes the reader conflict.
+    WriteConflict(Vec<u8>, Vec<u8>)
+    /// An atomic add: no read, so no read conflict.
+    Add(Vec<u8>)
+}
+
+/// What the writer commits.
+priv enum Write {
+    Set(Vec<u8>)
+    Clear(Vec<u8>)
+    ClearRange(Vec<u8>, Vec<u8>)
+    Add(Vec<u8>)
+    CompareAndClear(Vec<u8>)
+    /// A versionstamped key under this prefix.
+    Stamped(Vec<u8>)
+    /// An explicit write conflict range and no mutation in it.
+    WriteConflict(Vec<u8>, Vec<u8>)
+    /// A read conflict range: never a reason for others to conflict.
+    ReadConflict(Vec<u8>, Vec<u8>)
+    /// `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`, then a set of the key.
+    SetNoConflict(Vec<u8>)
+    /// `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`, then two sets of the key: only the first is exempt.
+    SetNoConflictTwice(Vec<u8>)
+    /// `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`, a set of the first key, then a set of the second.
+    SetNoConflictThen(Vec<u8>, Vec<u8>)
+}
+
+priv fn do_read(tr: Transaction, r: Read) needs { Sys } fails { Error } {
+    match r {
+        .Get(k) => { let _ = tr.get(k.view_of())? }
+        .SnapshotGet(k) => { let _ = tr.snapshot_get(k.view_of())? }
+        .Range(b, e) => { let _ = tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? }
+        .SnapshotRange(b, e) => { let _ = tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { snapshot: true })? }
+        .RangeAfter(b, e) => { let _ = tr.get_range(KeySelector.first_greater_than(b.view_of()), KeySelector.first_greater_than(e.view_of()), RangeOptions {})? }
+        .RangeLimit(b, e, n) => { let _ = tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: n })? }
+        .ReverseRangeLimit(b, e, n) => { let _ = tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: n, reverse: true })? }
+        .GetKey(k) => { let _ = tr.get_key(KeySelector.first_greater_or_equal(k.view_of()), false)? }
+        .SnapshotGetKey(k) => { let _ = tr.get_key(KeySelector.first_greater_or_equal(k.view_of()), true)? }
+        .ReadConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Read)?,
+        .WriteConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Write)?,
+        .Add(k) => tr.atomic_op(k.view_of(), [1u8], .Add),
+    }
+}
+
+priv fn do_write(tr: Transaction, w: Write) needs { Sys } fails { Error } {
+    match w {
+        .Set(k) => tr.set(k.view_of(), bytes("w").view_of()),
+        .Clear(k) => tr.clear(k.view_of()),
+        .ClearRange(b, e) => tr.clear_range(b.view_of(), e.view_of()),
+        .Add(k) => tr.atomic_op(k.view_of(), [1u8], .Add),
+        .CompareAndClear(k) => tr.atomic_op(k.view_of(), bytes("no such value").view_of(), .CompareAndClear),
+        .Stamped(prefix) => {
+            let key = fdb.tuple.pack_with_versionstamp(prefix.view_of(), [fdb.tuple.Element.Versionstamp(fdb.tuple.Versionstamp.incomplete(0))]) catch {
+                fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+            }
+            tr.atomic_op(key.view_of(), bytes("w").view_of(), .SetVersionstampedKey)
+        }
+        .WriteConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Write)?,
+        .ReadConflict(b, e) => {
+            let _ = tr.get_read_version()?
+            tr.add_conflict_range(b.view_of(), e.view_of(), .Read)?
+        }
+        .SetNoConflict(k) => {
+            tr.set_option(TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+            tr.set(k.view_of(), bytes("w").view_of())
+        }
+        .SetNoConflictTwice(k) => {
+            tr.set_option(TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+            tr.set(k.view_of(), bytes("w").view_of())
+            tr.set(k.view_of(), bytes("w2").view_of())
+        }
+        .SetNoConflictThen(a, b) => {
+            tr.set_option(TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+            tr.set(a.view_of(), bytes("w").view_of())
+            tr.set(b.view_of(), bytes("w").view_of())
+        }
+    }
+}
+
+/// Whether the reader, doing `r` at a read version older than the writer's commit of `w`, fails
+/// with not_committed. Any other failure fails the test.
+priv fn conflicts_with(db: Database, s: fdb.tuple.Subspace, r: Read, w: Write) -> bool needs { Sys } fails { Error } {
+    let reader = db.create_transaction()?
+    defer reader.close()
+    let _ = reader.get_read_version()?
+    do_read(reader, r)?
+    let writer = db.create_transaction()?
+    defer writer.close()
+    do_write(writer, w)?
+    writer.commit()?
+    // The reader writes outside everything the writer touches, so the commit is not read-only.
+    reader.set(s.pack([fdb.tuple.Element.str("reader-own")]).view_of(), bytes("r").view_of())
+    let committed = try reader.commit()
+    match committed {
+        .Ok(_) => false,
+        .Err(e) => {
+            if e.code != NOT_COMMITTED { fail e }
+            true
+        }
+    }
+}
+
+/// `conflicts_with` must answer `want`; `what` names the case when it does not.
+/// Each case starts from rows a, c, e and g only.
+priv fn expect_conflict(db: Database, s: fdb.tuple.Subspace, r: Read, w: Write, want: bool, what: str) needs { Sys } fails { Error } {
+    seed_rows(db, s)?
+    let got = conflicts_with(db, s, r, w)?
+    let says = if want { "conflict" } else { "no conflict" }
+    expect(got == want, "$what: $says")?
+}
+
+/// Clear `s` and write rows a, c, e and g under it.
+priv fn seed_rows(db: Database, s: fdb.tuple.Subspace) needs { Sys } fails { Error } {
+    let (b, e) = s.range([])
+    db.write { mut tr =>
+        tr.clear_range(b.view_of(), e.view_of())
+        for n in ["a", "c", "e", "g"] { tr.set(s.pack([fdb.tuple.Element.str(n)]).view_of(), bytes("1").view_of()) }
+    }?
+}
+
+priv fn k(s: fdb.tuple.Subspace, name: str) -> Vec<u8> { s.pack([fdb.tuple.Element.str(name)]) }
+
+priv fn point_conflicts() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-point")?
+    expect_conflict(db, s, .Get(k(s, "a")), .Set(k(s, "a")), true, "get a, other sets a")?
+    expect_conflict(db, s, .Get(k(s, "a")), .Set(k(s, "b")), false, "get a, other sets b")?
+    // An absent key conflicts the same way.
+    expect_conflict(db, s, .Get(k(s, "b")), .Set(k(s, "b")), true, "get absent b, other sets b")?
+    expect_conflict(db, s, .Get(k(s, "a")), .Clear(k(s, "a")), true, "get a, other clears a")?
+    expect_conflict(db, s, .Get(k(s, "a")), .Add(k(s, "a")), true, "get a, other adds to a")?
+    // A compare_and_clear that leaves the value alone still writes the key.
+    expect_conflict(db, s, .Get(k(s, "a")), .CompareAndClear(k(s, "a")), true, "get a, other compare_and_clears a")?
+    expect_conflict(db, s, .Get(k(s, "a")), .ClearRange(k(s, "a"), k(s, "b")), true, "get a, other clears [a, b)")?
+    expect_conflict(db, s, .Get(k(s, "b")), .ClearRange(k(s, "a"), k(s, "b")), false, "get b, other clears [a, b)")?
+    expect_conflict(db, s, .Get(k(s, "a")), .ReadConflict(k(s, "a"), k(s, "b")), false, "get a, other only reads a")?
+}
+
+test "point reads conflict with writes of the same key only (memory)" { provide { Sys.Memory } { point_conflicts()? } }
+test "point reads conflict with writes of the same key only (cluster)" { provide { Cluster } { point_conflicts()? } }
+
+priv fn snapshot_conflicts() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-snapshot")?
+    expect_conflict(db, s, .SnapshotGet(k(s, "a")), .Set(k(s, "a")), false, "snapshot get a, other sets a")?
+    expect_conflict(db, s, .SnapshotRange(k(s, "a"), k(s, "z")), .Set(k(s, "c")), false, "snapshot range, other sets c")?
+    expect_conflict(db, s, .SnapshotGetKey(k(s, "b")), .Set(k(s, "c")), false, "snapshot get_key, other sets c")?
+    // The same reads without snapshot do conflict.
+    expect_conflict(db, s, .Range(k(s, "a"), k(s, "z")), .Set(k(s, "c")), true, "range, other sets c")?
+    expect_conflict(db, s, .GetKey(k(s, "b")), .Set(k(s, "c")), true, "get_key b, other sets c")?
+}
+
+test "snapshot reads never conflict (memory)" { provide { Sys.Memory } { snapshot_conflicts()? } }
+test "snapshot reads never conflict (cluster)" { provide { Cluster } { snapshot_conflicts()? } }
+
+priv fn range_conflicts() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-range")?
+    let b = k(s, "b")
+    let f = k(s, "f")
+    // [b, f) holds c and e.
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Set(k(s, "d")), true, "range [b, f), other inserts d")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Set(k(s, "b")), true, "range [b, f), other inserts its begin b")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Set(k(s, "f")), false, "range [b, f), other inserts its end f")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Set(k(s, "a")), false, "range [b, f), other sets a before it")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Set(k(s, "g")), false, "range [b, f), other sets g after it")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .ClearRange(k(s, "e"), k(s, "z")), true, "range [b, f), other clears [e, z)")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .ClearRange(k(s, "f"), k(s, "z")), false, "range [b, f), other clears [f, z)")?
+    // Selectors: (b, f] holds c and e and f; b itself is not read.
+    expect_conflict(db, s, .RangeAfter(b.clone(), f.clone()), .Set(k(s, "b")), false, "range (b, f], other inserts b")?
+    expect_conflict(db, s, .RangeAfter(b.clone(), f.clone()), .Set(k(s, "f")), true, "range (b, f], other inserts f")?
+    expect_conflict(db, s, .RangeAfter(b.clone(), f.clone()), .Set(k(s, "ff")), false, "range (b, f], other inserts ff")?
+    // A limited read only read up to its last row: forward [b, ...) with limit 1 read b..c.
+    expect_conflict(db, s, .RangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "bb")), true, "first row of [b, z), other inserts bb")?
+    expect_conflict(db, s, .RangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "d")), false, "first row of [b, z), other inserts d")?
+    // Reverse with limit 1 read from the last row (g) to the end.
+    expect_conflict(db, s, .ReverseRangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "h")), true, "last row of [b, z), other inserts h")?
+    expect_conflict(db, s, .ReverseRangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "d")), false, "last row of [b, z), other inserts d")?
+    // A versionstamped key under the read range conflicts once its key is known, at commit.
+    let stamped = s.sub([fdb.tuple.Element.str("stamped")])
+    let (sb, se) = stamped.range([])
+    expect_conflict(db, s, .Range(sb.clone(), se.clone()), .Stamped(stamped.prefix.clone()), true, "range over stamped keys, other writes one")?
+    expect_conflict(db, s, .Range(b.clone(), f.clone()), .Stamped(stamped.prefix.clone()), false, "range [b, f), other writes a stamped key elsewhere")?
+}
+
+test "range reads conflict with writes inside what they read (memory)" { provide { Sys.Memory } { range_conflicts()? } }
+test "range reads conflict with writes inside what they read (cluster)" { provide { Cluster } { range_conflicts()? } }
+
+priv fn explicit_ranges() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-explicit")?
+    let b = k(s, "b")
+    let f = k(s, "f")
+    expect_conflict(db, s, .ReadConflict(b.clone(), f.clone()), .Set(k(s, "c")), true, "read conflict [b, f), other sets c")?
+    expect_conflict(db, s, .ReadConflict(b.clone(), f.clone()), .Set(k(s, "f")), false, "read conflict [b, f), other sets f")?
+    // A write conflict range of the writer conflicts with reads like a write, with no mutation.
+    expect_conflict(db, s, .Get(k(s, "c")), .WriteConflict(b.clone(), f.clone()), true, "get c, other declares a write on [b, f)")?
+    expect_conflict(db, s, .Get(k(s, "g")), .WriteConflict(b.clone(), f.clone()), false, "get g, other declares a write on [b, f)")?
+    expect_conflict(db, s, .ReadConflict(b.clone(), f.clone()), .WriteConflict(k(s, "e"), k(s, "z")), true, "read conflict [b, f), other declares a write on [e, z)")?
+    // A write conflict range of the reader is no read.
+    expect_conflict(db, s, .WriteConflict(b.clone(), f.clone()), .Set(k(s, "c")), false, "own write conflict [b, f), other sets c")?
+}
+
+test "explicit read and write conflict ranges (memory)" { provide { Sys.Memory } { explicit_ranges()? } }
+test "explicit read and write conflict ranges (cluster)" { provide { Cluster } { explicit_ranges()? } }
+
+priv fn write_side_rules() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-writes")?
+    seed_rows(db, s)?
+    // An atomic operation reads nothing: two adds to one key never conflict.
+    expect_conflict(db, s, .Add(k(s, "a")), .Add(k(s, "a")), false, "add a, other adds to a")?
+    expect_conflict(db, s, .Add(k(s, "a")), .Set(k(s, "a")), false, "add a, other sets a")?
+    // NEXT_WRITE_NO_WRITE_CONFLICT_RANGE exempts exactly the next write.
+    expect_conflict(db, s, .Get(k(s, "a")), .SetNoConflict(k(s, "a")), false, "get a, other sets a without a write conflict")?
+    expect_conflict(db, s, .Get(k(s, "a")), .SetNoConflictTwice(k(s, "a")), true, "get a, other sets a twice, the first without a write conflict")?
+    expect_conflict(db, s, .Get(k(s, "c")), .SetNoConflictThen(k(s, "a"), k(s, "c")), true, "get c, other sets a without a write conflict, then c")?
+    expect_conflict(db, s, .Get(k(s, "a")), .SetNoConflictThen(k(s, "a"), k(s, "c")), false, "get a, other sets a without a write conflict, then c")?
+}
+
+test "atomic operations and NEXT_WRITE_NO_WRITE_CONFLICT_RANGE (memory)" { provide { Sys.Memory } { write_side_rules()? } }
+test "atomic operations and NEXT_WRITE_NO_WRITE_CONFLICT_RANGE (cluster)" { provide { Cluster } { write_side_rules()? } }

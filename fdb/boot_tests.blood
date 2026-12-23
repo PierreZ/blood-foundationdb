@@ -1,0 +1,71 @@
+namespace fdb
+
+// The rules of boot and stop (#72) on the memory layer, which follows those of the C shim
+// ("Booting and stopping" in `c/fdb_blood.c`). Boot and stop are process-wide on a cluster, so
+// the same rules are checked there by `checks/boot_stop`, one child process per case
+// (`scripts/boot_check.sh`).
+
+/// 0, or the error code of a boot at `api_version` (0: `boot()`).
+priv fn boot_code(api_version: i32) -> i32 needs { Sys } {
+    try {
+        if api_version == 0 { boot()? } else { boot_with_version(api_version)? }
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+priv fn stop_code() -> i32 needs { Sys } {
+    try { stop()?; 0 } catch { Error { code } => code }
+}
+
+priv fn expect_code(got: i32, want: i32, what: str) fails { Error } {
+    if got != want {
+        dbg("$what: expected error $want, got $got")
+        fail Error { code: INTERNAL_ERROR }
+    }
+}
+
+test "a boot that failed can be tried again" {
+    provide { Sys.Memory } {
+        expect_code(boot_code(API_VERSION + 10), 2203, "boot at a version too new")?
+        expect_code(boot_code(0), 0, "boot after the failed boot")?
+    }
+}
+
+test "the process keeps the API version of its first boot" {
+    provide { Sys.Memory } {
+        expect_code(boot_code(630), 0, "first boot at 630")?
+        expect_code(boot_code(0), 0, "boot() keeps 630")?
+        expect_code(boot_code(630), 0, "boot at 630 again")?
+        expect_code(boot_code(API_VERSION), API_VERSION_ALREADY_SET, "boot at another version")?
+    }
+}
+
+test "a boot after stop fails with network_cannot_be_restarted" {
+    provide { Sys.Memory } {
+        expect_code(boot_code(0), 0, "boot")?
+        expect_code(stop_code(), 0, "stop")?
+        expect_code(boot_code(0), NETWORK_CANNOT_BE_RESTARTED, "boot after stop")?
+    }
+}
+
+/// Wait on a future that is still pending (the versionstamp of a transaction that is not
+/// committed) after `stop`.
+priv fn wait_pending_after_stop() -> i32 needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let f = tr.get_versionstamp()
+    let stopped = stop_code()
+    let waited = try { let _ = f.wait()?; 0 } catch { Error { code } => code }
+    expect_code(stopped, 0, "stop")?
+    waited
+}
+
+test "a wait on a pending future after stop fails with shutdown_in_progress" {
+    provide { Sys.Memory } {
+        expect_code(wait_pending_after_stop()?, SHUTDOWN_IN_PROGRESS, "wait after stop")?
+    }
+}

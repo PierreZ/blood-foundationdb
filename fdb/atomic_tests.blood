@@ -1,0 +1,77 @@
+namespace fdb
+
+// The edges of each atomic operation that "atomic operations" in database_tests.blood leaves out:
+// absent keys, parameters shorter or longer than the value, and values that would not fit. Each
+// body runs on `Sys.Memory` and on a cluster.
+
+/// `atomic_result` must give `want`; the message names the case.
+priv fn expect_atomic(db: Database, s: fdb.tuple.Subspace, name: str, start: Option<Vec<u8>>, param: Vec<u8>, op: MutationType, want: Option<Vec<u8>>) needs { Sys } fails { Error } {
+    let got = atomic_result(db, s, name, start, param, op)?
+    expect(got == want, "atomic $name")?
+}
+
+priv fn atomic_edges() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "atomic-edges")?
+    // Add: overflow wraps, a longer parameter extends the value.
+    expect_atomic(db, s, "add-wrap", .Some([255u8, 255]), [1u8, 0], .Add, .Some([0u8, 0]))?
+    expect_atomic(db, s, "add-long", .Some([1u8]), [1u8, 1, 1], .Add, .Some([2u8, 1, 1]))?
+    // Bitwise operations: an absent key is the parameter, a short value is padded with zeros.
+    expect_atomic(db, s, "or-absent", .None, [0x30u8], .BitOr, .Some([0x30u8]))?
+    expect_atomic(db, s, "xor-absent", .None, [0x30u8], .BitXor, .Some([0x30u8]))?
+    expect_atomic(db, s, "or-short", .Some([0x01u8]), [0x10u8, 0x20], .BitOr, .Some([0x11u8, 0x20]))?
+    expect_atomic(db, s, "xor-long", .Some([0x0fu8, 0xff]), [0xffu8], .BitXor, .Some([0xf0u8]))?
+    expect_atomic(db, s, "and-short", .Some([0xffu8]), [0x0fu8, 0xff], .BitAnd, .Some([0x0fu8, 0x00]))?
+    // Max and Min compare little-endian integers of the parameter's length.
+    expect_atomic(db, s, "max-absent", .None, [3u8, 0], .Max, .Some([3u8, 0]))?
+    expect_atomic(db, s, "max-short", .Some([5u8]), [3u8, 0], .Max, .Some([5u8, 0]))?
+    expect_atomic(db, s, "max-long", .Some([1u8, 9]), [3u8], .Max, .Some([3u8]))?
+    expect_atomic(db, s, "min-short", .Some([5u8]), [3u8, 1], .Min, .Some([5u8, 0]))?
+    expect_atomic(db, s, "min-long", .Some([1u8, 9]), [3u8], .Min, .Some([1u8]))?
+    // ByteMin and ByteMax compare bytes, and keep whole values.
+    expect_atomic(db, s, "byte-min-absent", .None, bytes("m"), .ByteMin, .Some(bytes("m")))?
+    expect_atomic(db, s, "byte-max-absent", .None, bytes("m"), .ByteMax, .Some(bytes("m")))?
+    expect_atomic(db, s, "byte-min-prefix", .Some(bytes("ab")), bytes("a"), .ByteMin, .Some(bytes("a")))?
+    expect_atomic(db, s, "byte-max-prefix", .Some(bytes("ab")), bytes("a"), .ByteMax, .Some(bytes("ab")))?
+    // AppendIfFits: an absent key is the parameter; a value that would pass 100,000 bytes stays.
+    expect_atomic(db, s, "append-absent", .None, bytes("cd"), .AppendIfFits, .Some(bytes("cd")))?
+    let big: Vec<u8> = Vec.filled(99999, 0x61u8)
+    let fits = big.clone()
+    fits.push(0x62)
+    expect_atomic(db, s, "append-fits", .Some(big.clone()), [0x62u8], .AppendIfFits, .Some(fits))?
+    expect_atomic(db, s, "append-too-big", .Some(big.clone()), bytes("bc"), .AppendIfFits, .Some(big))?
+    // CompareAndClear on an absent key leaves it absent; an empty value equals an empty parameter.
+    expect_atomic(db, s, "cac-absent", .None, bytes("x"), .CompareAndClear, .None)?
+    expect_atomic(db, s, "cac-empty", .Some([]), [], .CompareAndClear, .None)?
+    expect_atomic(db, s, "cac-prefix", .Some(bytes("xy")), bytes("x"), .CompareAndClear, .Some(bytes("xy")))?
+}
+
+test "atomic operations at their edges (memory)" { provide { Sys.Memory } { atomic_edges()? } }
+test "atomic operations at their edges (cluster)" { provide { Cluster } { atomic_edges()? } }
+
+/// Atomic operations on a key the transaction already wrote are applied on top of that write, and
+/// a read in the same transaction sees the result.
+priv fn atomic_read_your_writes() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "atomic-ryw")?
+    let key = s.pack([fdb.tuple.Element.str("k")])
+    let seen = db.run { mut tr =>
+        try {
+            tr.set(key.view_of(), [1u8, 0])
+            tr.atomic_op(key.view_of(), [2u8, 0], .Add)
+            tr.atomic_op(key.view_of(), [0x10u8, 0], .BitOr)
+            let mid = tr.get(key.view_of())?
+            tr.atomic_op(key.view_of(), [0x13u8, 0], .CompareAndClear)
+            (mid, tr.get(key.view_of())?)
+        }
+    }?
+    let (mid, last) = seen
+    expect(mid == .Some([0x13u8, 0]), "set, add, or: read back in the transaction")?
+    expect(last.is_none(), "compare_and_clear of the same value: cleared in the transaction")?
+    expect(db.run { mut tr => try { tr.get(key.view_of())? } }?.is_none(), "cleared after the commit")?
+}
+
+test "atomic operations read back in their own transaction (memory)" { provide { Sys.Memory } { atomic_read_your_writes()? } }
+test "atomic operations read back in their own transaction (cluster)" { provide { Cluster } { atomic_read_your_writes()? } }
