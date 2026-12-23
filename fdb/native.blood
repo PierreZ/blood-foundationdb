@@ -8,9 +8,8 @@ namespace fdb
 /// The C API. Programs provide it through the `fdb.Cluster` bundle.
 pub shareable extern service Native {
     priv fn get_max_api_version() -> i32 = "bfdb_get_max_api_version";
-    priv fn boot(api_version: i32) -> i32 = "bfdb_boot";
+    priv fn boot(api_version: i32, options: [u8]) -> i32 = "bfdb_boot";
     priv fn stop() -> i32 = "bfdb_stop";
-    priv fn network_set_option(option: i32, value: [u8]) -> i32 = "bfdb_network_set_option";
 
     priv fn error_message(code: i32, mut out: [u8]) -> u64 = "bfdb_error_message";
     priv fn error_predicate(predicate: i32, code: i32) -> i32 = "bfdb_error_predicate";

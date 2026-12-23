@@ -42,8 +42,29 @@ selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
 
 An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
 A cluster of another release than the library's is reached through the multi-version client
-(`FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`). The bindingtester runs at API 740 and, in
-turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
+(`NetworkOption.external_client_directory` at boot, or `FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`).
+The bindingtester runs at API 740 and, in turn, at older API versions down to 520
+(`scripts/run_bindingtester.sh`).
+
+## Options
+
+Every option of `fdb_c_options.g.h` has a typed constructor (`fdb/option_types.blood`, generated
+by `scripts/gen_options.py`) that takes the parameter type of the header: nothing, `str`, `[u8]`
+or `i64`. Network options (tracing, TLS, external clients, knobs) only apply at boot, between
+the selection of the API version and the setup of the network, so they go in a `BootConfig`:
+
+```
+fdb.boot_with(fdb.BootConfig.new()
+    .option(fdb.NetworkOption.trace_enable("/var/log/app"))
+    .option(fdb.NetworkOption.trace_format("json")))?
+let db = fdb.Database.open_default()?
+db.apply(fdb.DatabaseOption.transaction_timeout(5000))?
+db.run { mut tr => try { tr.apply(fdb.TransactionOption.retry_limit(3))?; ... } }?
+```
+
+Boot before anything opens a database, since `Database.open` boots with no options. Once the
+network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009). The
+`FDB_NETWORK_OPTION_*` environment variables still work. `set_option` takes a raw code and bytes.
 
 ## Layout
 
