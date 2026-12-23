@@ -38,6 +38,8 @@ jobs:
           nix develop -c blood run scan.main
           nix develop -c blood run directories.main
           nix develop -c blood run blob.main
+          nix develop -c blood run queue.main
+          nix develop -c blood run priority_queue.main
 
   bindingtester:
     runs-on: ubuntu-latest
