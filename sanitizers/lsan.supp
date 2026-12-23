@@ -1,0 +1,9 @@
+# LeakSanitizer suppressions for scripts/sanitizer_check.sh and `blood test --asan` (#79).
+# Each one is memory this repository does not own and cannot free.
+#
+# libfdb_c's network thread keeps its state until the process ends (needs
+# ASAN_OPTIONS=malloc_context_size=255: its stacks are deeper than the default 30 frames).
+leak:fdb_run_network
+# The Blood runtime: blocks of its task pool and the host telemetry buffers of its pool threads.
+leak:std.rt.rt_host_alloc_aligned
+leak:std.sys.telemetry_

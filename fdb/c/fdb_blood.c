@@ -890,6 +890,21 @@ int bfdb_future_key_copy(uint64_t f, uint8_t* out, size_t cap) {
     return err;
 }
 
+// libfdb_c hands out its key-value and key arrays at addresses that are not always aligned for
+// their packed structs (UBSan sees misaligned FDBKeyValue reads), so every element is copied out
+// with memcpy instead of being read in place.
+static FDBKeyValue kv_at(const FDBKeyValue* kv, int i) {
+    FDBKeyValue row;
+    memcpy(&row, (const unsigned char*)kv + (size_t)i * sizeof row, sizeof row);
+    return row;
+}
+
+static FDBKey key_at(const FDBKey* keys, int i) {
+    FDBKey key;
+    memcpy(&key, (const unsigned char*)keys + (size_t)i * sizeof key, sizeof key);
+    return key;
+}
+
 // The key-value array of a ready get_range: its count, whether more rows remain, and the size of
 // its encoding by bfdb_future_kv_copy.
 int bfdb_future_kv_size(uint64_t f, int* out_count, int* out_more, size_t* out_bytes) {
@@ -900,7 +915,8 @@ int bfdb_future_kv_size(uint64_t f, int* out_count, int* out_more, size_t* out_b
     size_t bytes = 0;
     if (!err) {
         for (int i = 0; i < count; i++) {
-            bytes += 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+            FDBKeyValue row = kv_at(kv, i);
+            bytes += 8 + (size_t)row.key_length + (size_t)row.value_length;
         }
     }
     *out_count = count;
@@ -930,16 +946,17 @@ int bfdb_future_kv_copy(uint64_t f, uint8_t* out, size_t cap) {
     uint8_t* p = out;
     uint8_t* end = out + cap;
     for (int i = 0; i < count; i++) {
-        size_t need = 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+        FDBKeyValue row = kv_at(kv, i);
+        size_t need = 8 + (size_t)row.key_length + (size_t)row.value_length;
         if ((size_t)(end - p) < need) {
             return ERR_CLIENT_INVALID_OPERATION;
         }
-        p = put_u32_le(p, (uint32_t)kv[i].key_length);
-        memcpy(p, kv[i].key, (size_t)kv[i].key_length);
-        p += kv[i].key_length;
-        p = put_u32_le(p, (uint32_t)kv[i].value_length);
-        memcpy(p, kv[i].value, (size_t)kv[i].value_length);
-        p += kv[i].value_length;
+        p = put_u32_le(p, (uint32_t)row.key_length);
+        memcpy(p, row.key, (size_t)row.key_length);
+        p += row.key_length;
+        p = put_u32_le(p, (uint32_t)row.value_length);
+        memcpy(p, row.value, (size_t)row.value_length);
+        p += row.value_length;
     }
     return 0;
 }
@@ -963,7 +980,7 @@ int bfdb_future_key_array_size(uint64_t f, int* out_count, size_t* out_bytes) {
     size_t bytes = 0;
     if (!err) {
         for (int i = 0; i < count; i++) {
-            bytes += 4 + (size_t)keys[i].key_length;
+            bytes += 4 + (size_t)key_at(keys, i).key_length;
         }
     }
     *out_count = count;
@@ -981,13 +998,14 @@ int bfdb_future_key_array_copy(uint64_t f, uint8_t* out, size_t cap) {
     uint8_t* p = out;
     uint8_t* end = out + cap;
     for (int i = 0; i < count; i++) {
-        size_t need = 4 + (size_t)keys[i].key_length;
+        FDBKey key = key_at(keys, i);
+        size_t need = 4 + (size_t)key.key_length;
         if ((size_t)(end - p) < need) {
             return ERR_CLIENT_INVALID_OPERATION;
         }
-        p = put_u32_le(p, (uint32_t)keys[i].key_length);
-        memcpy(p, keys[i].key, (size_t)keys[i].key_length);
-        p += keys[i].key_length;
+        p = put_u32_le(p, (uint32_t)key.key_length);
+        memcpy(p, key.key, (size_t)key.key_length);
+        p += key.key_length;
     }
     return 0;
 }

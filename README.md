@@ -139,6 +139,22 @@ blood run vector.main
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
 
+### Sanitizers
+
+CI runs the C layer under AddressSanitizer and UndefinedBehaviorSanitizer, and also runs on macOS
+(Apple silicon). To do the same locally, against the cluster above:
+
+```sh
+scripts/sanitizer_check.sh   # sanitizers/stress.c: threads, watches, cancelled waits, exit with and without stop
+ASAN_OPTIONS=malloc_context_size=255 LSAN_OPTIONS=suppressions=$PWD/sanitizers/lsan.supp \
+  blood test fdb directory recipes --asan
+blood test fdb directory recipes --ubsan
+```
+
+`sanitizers/lsan.supp` only suppresses leaks that belong to libfdb_c's network thread and to the
+Blood runtime. ThreadSanitizer is not run, because libfdb_c is not instrumented and every handoff
+through its network thread then shows up as a race.
+
 ## Roadmap
 
 See [the roadmap issue](https://github.com/PierreZ/blood-foundationdb/issues/10).
