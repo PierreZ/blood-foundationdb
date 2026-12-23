@@ -26,6 +26,11 @@ pub fn Database.set_option(db: Database, option: i32, value: [u8]) needs { Sys }
     Sys.database_set_option(db.raw, option, value)?
 }
 
+/// Set a database option, typed: `db.apply(fdb.DatabaseOption.max_watches(20000))?`.
+pub fn Database.apply(db: Database, o: DatabaseOption) needs { Sys } fails { Error } {
+    Sys.database_set_option(db.raw, o.code, o.value.view_of())?
+}
+
 /// The client's status report, a JSON document. Fails with `unsupported_operation` (2108) when
 /// libfdb_c is older than 7.2, and on `Sys.Memory`, whose future fails with it.
 pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } fails { Error } {
