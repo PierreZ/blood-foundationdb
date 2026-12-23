@@ -17,6 +17,7 @@ pub shareable extern service Sys {
     priv fn create_database(path: [u8], mut out_db: u64) -> i32 = "bfdb_create_database";
     priv fn database_destroy(db: u64) = "bfdb_database_destroy";
     priv fn database_set_option(db: u64, option: i32, value: [u8]) -> i32 = "bfdb_database_set_option";
+    priv fn database_get_client_status(db: u64) -> u64 = "bfdb_database_get_client_status";
     priv fn database_create_transaction(db: u64, mut out_tr: u64) -> i32 = "bfdb_database_create_transaction";
 
     priv fn transaction_destroy(tr: u64) = "bfdb_transaction_destroy";

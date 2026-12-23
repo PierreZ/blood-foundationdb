@@ -61,6 +61,11 @@ pub fn ValueFuture.wait(move f: ValueFuture) -> Option<Vec<u8>> needs { Sys } fa
     .Some(out)
 }
 
+/// Whether `f` is ready, without blocking.
+pub fn KeyFuture.is_ready(f: KeyFuture) -> bool needs { Sys } {
+    Sys.future_is_ready(f.raw) != 0
+}
+
 /// Block until `f` is ready: the key.
 pub fn KeyFuture.wait(move f: KeyFuture) -> Vec<u8> needs { Sys } fails { Error } {
     let KeyFuture { raw } = f

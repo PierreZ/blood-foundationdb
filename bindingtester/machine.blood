@@ -45,12 +45,18 @@ pub fn TrMap.ensure(mut m: TrMap, db: fdb.Database, name: [u8]) needs { fdb.Sys 
     }
 }
 
-/// The state of one stack machine.
-pub struct Machine {
+/// The state of one stack machine. `linear` for its stack: end it with `close`.
+pub linear struct Machine {
     pub prefix: Vec<u8>
-    pub stack: Stack = Stack {}
+    pub stack: Stack
     pub tr_name: Vec<u8>
     pub last_version: i64 = 0
+}
+
+pub fn Machine.close(move m: Machine) needs { fdb.Sys } {
+    let Machine { prefix, stack, tr_name, last_version } = m
+    let _ = (prefix, tr_name, last_version)
+    stack.close()
 }
 
 /// Values the spec pushes as byte strings.
@@ -60,7 +66,8 @@ priv const RESULT_NOT_PRESENT: str = "RESULT_NOT_PRESENT"
 pub fn run_machine(db: fdb.Database, prefix: [u8], mut trs: TrMap) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let (begin, end) = fdb.tuple.range([.Bytes(prefix.to_vec())])
     let instructions = db.run { mut tr => try { tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})? } }?
-    let m = Machine { prefix: prefix.to_vec(), tr_name: prefix.to_vec() }
+    let m = Machine { prefix: prefix.to_vec(), stack: Stack.new(), tr_name: prefix.to_vec() }
+    defer m.close()
     for idx in 0..instructions.len() {
         let op_tuple = fdb.tuple.unpack(instructions[idx].value.view_of()) catch {
             fdb.tuple.Error { msg } => fail Fatal { msg: "instruction $idx: $msg" }
@@ -70,8 +77,7 @@ pub fn run_machine(db: fdb.Database, prefix: [u8], mut trs: TrMap) needs { fdb.S
             _ => ?,
         }
         if outcome is .Some(code) {
-            let err = fdb.tuple.pack([fdb.tuple.Element.bytes(std.bytes.of_str("ERROR").view_of()), .Bytes(std.bytes.of_str("$code"))])
-            m.stack.push_bytes(idx, err.view_of())
+            m.stack.push_bytes(idx, error_bytes(code).view_of())
         }
     }
 }
@@ -117,6 +123,7 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
     }
     if n == "LOG_STACK" {
         let prefix = m.stack.pop_bytes()?
+        m.stack.resolve_all()
         log_stack(db, prefix.view_of(), mut m.stack)?
         return .None
     }
@@ -132,7 +139,14 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
         m.stack.push_str_bytes(idx, "WAITED_FOR_EMPTY")
         return .None
     }
-    if n == "START_THREAD" || n == "UNIT_TESTS" || n.starts_with("DIRECTORY_") || n == "GET_VERSIONSTAMP" {
+    if n == "UNIT_TESTS" {
+        run_unit_tests(db) catch {
+            fdb.Error { code } => fail Fatal { msg: "unit tests failed: FoundationDB error $code: ${fdb.Error { code }.message()}" },
+            _ => ?,
+        }
+        return .None
+    }
+    if n == "START_THREAD" || n.starts_with("DIRECTORY_") {
         fail Fatal { msg: "instruction $n is not supported yet" }
     }
 
@@ -147,14 +161,14 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
 }
 
 /// Stack-only instructions. Whether `n` was one.
-priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> bool fails { Fatal } {
+priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> bool needs { fdb.Sys } fails { Fatal } {
     if n == "PUSH" {
         if t.len() < 2 { fail Fatal { msg: "PUSH without an item" } }
         m.stack.push(idx, t[1].clone())
     } else if n == "DUP" {
         let len = m.stack.items.len()
         if len == 0 { fail Fatal { msg: "DUP on an empty stack" } }
-        let top = Item { value: m.stack.items[len - 1].value.clone(), num: m.stack.items[len - 1].num }
+        let top = m.stack.items[len - 1].clone()
         m.stack.items.push(top)
     } else if n == "EMPTY_STACK" {
         m.stack.items.clear()
@@ -163,13 +177,9 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
         let len = m.stack.items.len()
         if depth >= len { fail Fatal { msg: "SWAP past the bottom of the stack" } }
         if depth > 0 {
-            let top = m.stack.items[len - 1].value.clone()
-            let other = m.stack.items[len - 1 - depth].value.clone()
-            m.stack.items[len - 1].value = other
-            m.stack.items[len - 1 - depth].value = top
-            let top_num = m.stack.items[len - 1].num
-            m.stack.items[len - 1].num = m.stack.items[len - 1 - depth].num
-            m.stack.items[len - 1 - depth].num = top_num
+            let top = m.stack.items[len - 1].clone()
+            m.stack.items[len - 1] = m.stack.items[len - 1 - depth].clone()
+            m.stack.items[len - 1 - depth] = top
         }
     } else if n == "POP" {
         let _ = m.stack.pop()?
@@ -191,7 +201,7 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
         }
         m.stack.push(idx, joined)
     } else if n == "WAIT_FUTURE" {
-        // Every result is already waited for: the item stays as it is.
+        // Popping waits for a pending item; every other result is already there.
         let it = m.stack.pop()?
         m.stack.items.push(it)
     } else {
@@ -201,7 +211,7 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
 }
 
 /// Tuple instructions. Whether `n` was one.
-priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool fails { Fatal } {
+priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool needs { fdb.Sys } fails { Fatal } {
     if n == "TUPLE_PACK" {
         let count = m.stack.pop_count()?
         let items = m.stack.pop_n(count)?
@@ -329,7 +339,7 @@ priv enum Read {
 }
 
 /// Pop the arguments of read instruction `n`, or `.None` if `n` is not a read.
-priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> fails { Fatal } {
+priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> needs { fdb.Sys } fails { Fatal } {
     if n == "GET" { return .Some(.Get(m.stack.pop_bytes()?)) }
     if n == "GET_KEY" {
         let key = m.stack.pop_bytes()?
@@ -366,7 +376,7 @@ priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> fails {
     .None
 }
 
-priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions fails { Fatal } {
+priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions needs { fdb.Sys } fails { Fatal } {
     let limit = m.stack.pop_int()?
     let reverse = m.stack.pop_bool()?
     let mode = mode_of(m.stack.pop_int()?)?
@@ -506,6 +516,9 @@ priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, sn
     } else if n == "GET_COMMITTED_VERSION" {
         m.last_version = tr.get_committed_version()?
         m.stack.push_str_bytes(idx, "GOT_COMMITTED_VERSION")
+    } else if n == "GET_VERSIONSTAMP" {
+        // Known only once the transaction commits: the item waits for it when popped.
+        m.stack.push_pending(idx, move tr.get_versionstamp())
     } else if n == "GET_APPROXIMATE_SIZE" {
         let _ = tr.get_approximate_size_future().wait()?
         m.stack.push_str_bytes(idx, "GOT_APPROXIMATE_SIZE")

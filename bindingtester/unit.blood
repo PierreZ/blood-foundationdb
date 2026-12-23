@@ -1,0 +1,1091 @@
+/// The `UNIT_TESTS` instruction: a port of the Python binding's unit tests
+/// (`bindings/python/tests/unit_tests.py`, `cancellation_timeout_tests.py`,
+/// `size_limit_tests.py`), following the Rust tester's port.
+///
+/// A failed check fails with `Fatal`, which makes the tester exit non-zero, like the exception
+/// the Python tester raises. Unexpected FoundationDB errors go back to the retry loop of each
+/// test, as in Python.
+///
+/// No wait reads the wall clock: `delay` waits on a transaction timeout, so the time comes from
+/// the FoundationDB client.
+namespace bindingtester
+
+priv const DEFAULT_TIMEOUT_MS: i64 = 60000
+priv const TRANSACTION_CANCELLED: i32 = 1025
+priv const TRANSACTION_TIMED_OUT: i32 = 1031
+priv const TRANSACTION_TOO_LARGE: i32 = 2101
+/// `transaction_too_old`, the retryable error the tests hand to `on_error`.
+priv const TOO_OLD: i32 = 1007
+
+/// How one attempt of a retried test body ends.
+priv enum Step<T> {
+    /// The body succeeded with this value.
+    Done(T)
+    /// A FoundationDB error: run the body again on a fresh transaction.
+    Retry(fdb.Error)
+    /// A check failed.
+    Failed(str)
+}
+
+/// Run every unit test, in the order of the Python tester.
+pub fn run_unit_tests(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    test_db_options(db)?
+    test_options(db)?
+    test_watches(db)?
+    test_cancellation(db)?
+    test_retry_limits(db)?
+    test_db_retry_limits(db)?
+    test_timeouts(db)?
+    test_db_timeouts(db)?
+    test_combinations(db)?
+    // test_locality needs get_boundary_keys, which the client does not have.
+    test_predicates()?
+    test_size_limit_option(db)?
+    test_get_approximate_size(db)?
+    test_get_client_status(db)?
+    test_range_split_points(db)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+/// The Python `retry_with_timeout` decorator: a transaction that only counts the time and the
+/// retries of a test, with a 60 s timeout.
+priv linear struct Retrier { priv tr: fdb.Transaction }
+
+priv fn Retrier.start(db: fdb.Database) -> Retrier needs { fdb.Sys } fails { fdb.Error } {
+    Retrier { tr: db.create_transaction()? }
+}
+
+/// Arm the timeout before an attempt.
+priv fn Retrier.arm(r: Retrier) needs { fdb.Sys } fails { fdb.Error } {
+    r.tr.set_option(fdb.TR_OPTION_TIMEOUT, fdb.option_int(DEFAULT_TIMEOUT_MS).view_of())?
+}
+
+/// After a failed attempt: back off, or fail when `e` is not retryable or the time is up.
+priv fn Retrier.next(r: Retrier, e: fdb.Error) needs { fdb.Sys } fails { fdb.Error } {
+    r.tr.on_error(e)?
+}
+
+priv fn Retrier.close(move r: Retrier) needs { fdb.Sys } {
+    let Retrier { tr } = r
+    tr.close()
+}
+
+/// Run `body` on fresh transactions until it is `.Done`.
+priv fn retry<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Step<T>) -> T needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    let r = Retrier.start(db)?
+    defer r.close()
+    loop {
+        r.arm()?
+        let tr = db.create_transaction()?
+        let step = body(mut tr)
+        tr.close()
+        match step {
+            .Done(v) => return v,
+            .Retry(e) => r.next(e)?,
+            .Failed(msg) => fail Fatal { msg: "unit test failed: $msg" },
+        }
+    }
+}
+
+/// Apply `body` and commit, with retries: the Python `@fdb.transactional` decorator.
+priv fn transact(db: fdb.Database, body: (mut fdb.Transaction) -> ()) needs { fdb.Sys } fails { fdb.Error } {
+    let r = Retrier.start(db)?
+    defer r.close()
+    loop {
+        r.arm()?
+        let tr = db.create_transaction()?
+        body(mut tr)
+        let committed: Result<(), fdb.Error> = try tr.commit()
+        tr.close()
+        let .Err(e) = committed else { return }
+        r.next(e)?
+    }
+}
+
+/// Accept error `code`, fail the test if `r` succeeded, and hand any other error back.
+priv fn expect_error<T>(move r: Result<T, fdb.Error>, code: i32, what: str) fails { fdb.Error, Fatal } {
+    match r {
+        .Ok(_) => fail Fatal { msg: what.clone() },
+        .Err(e) => if e.code != code { fail e },
+    }
+}
+
+priv fn check(ok: bool, what: str) fails { Fatal } {
+    if !ok { fail Fatal { msg: what.clone() } }
+}
+
+/// Map the failures of an attempt to a `Step`.
+priv fn retry_on(code: i32) -> Step<()> {
+    .Retry(fdb.Error { code })
+}
+
+priv fn set_tr_int(tr: fdb.Transaction, option: i32, v: i64) needs { fdb.Sys } fails { fdb.Error } {
+    tr.set_option(option, fdb.option_int(v).view_of())?
+}
+
+priv fn set_db_int(db: fdb.Database, option: i32, v: i64) needs { fdb.Sys } fails { fdb.Error } {
+    db.set_option(option, fdb.option_int(v).view_of())?
+}
+
+priv fn on_error(tr: fdb.Transaction, code: i32) -> Result<(), fdb.Error> needs { fdb.Sys } {
+    try tr.on_error(fdb.Error { code })
+}
+
+priv fn commit(tr: fdb.Transaction) -> Result<(), fdb.Error> needs { fdb.Sys } {
+    try tr.commit()
+}
+
+/// A wait of `ms` milliseconds as the FoundationDB client measures it: a fresh transaction
+/// with that timeout waits for the versionstamp of a commit that never happens, until the
+/// timeout fails it. The time starts when `delay` is called.
+priv linear struct Delay {
+    priv tr: fdb.Transaction
+    priv stamp: fdb.KeyFuture
+}
+
+priv fn delay(db: fdb.Database, ms: i64) -> Delay needs { fdb.Sys } fails { fdb.Error } {
+    let tr = db.create_transaction()?
+    let armed: Result<(), fdb.Error> = try set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, ms)
+    if armed is .Err(e) {
+        tr.close()
+        fail e
+    }
+    let stamp = tr.get_versionstamp()
+    Delay { tr, stamp }
+}
+
+/// Whether the time is up, without blocking.
+priv fn Delay.is_done(d: Delay) -> bool needs { fdb.Sys } {
+    d.stamp.is_ready()
+}
+
+/// Block until the time is up.
+priv fn Delay.wait(move d: Delay) needs { fdb.Sys } fails { Fatal } {
+    let Delay { tr, stamp } = d
+    let waited: Result<Vec<u8>, fdb.Error> = try stamp.wait()
+    tr.close()
+    let timed_out = waited is .Err(fdb.Error { code: TRANSACTION_TIMED_OUT })
+    check(timed_out, "the delay transaction did not time out")?
+}
+
+priv fn Delay.cancel(move d: Delay) needs { fdb.Sys } {
+    let Delay { tr, stamp } = d
+    stamp.cancel()
+    tr.close()
+}
+
+priv fn sleep(db: fdb.Database, ms: i64) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    delay(db, ms)?.wait()?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------------------------
+
+priv fn test_db_options(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error } {
+    set_db_int(db, fdb.DB_OPTION_LOCATION_CACHE_SIZE, 100001)?
+    set_db_int(db, fdb.DB_OPTION_MAX_WATCHES, 100001)?
+    db.set_option(fdb.DB_OPTION_DATACENTER_ID, std.bytes.of_str("dc_id").view_of())?
+    db.set_option(fdb.DB_OPTION_MACHINE_ID, std.bytes.of_str("machine_id").view_of())?
+    db.set_option(fdb.DB_OPTION_SNAPSHOT_RYW_ENABLE, [])?
+    db.set_option(fdb.DB_OPTION_SNAPSHOT_RYW_DISABLE, [])?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_LOGGING_MAX_FIELD_LENGTH, 1000)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 100000)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 0)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 0)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_MAX_RETRY_DELAY, 100)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 100000)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, 10)?
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, -1)?
+    db.set_option(fdb.DB_OPTION_TRANSACTION_CAUSAL_READ_RISKY, [])?
+    db.set_option(fdb.DB_OPTION_TRANSACTION_INCLUDE_PORT_IN_ADDRESS, [])?
+}
+
+priv fn set_all_options(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error } {
+    tr.set_option(fdb.TR_OPTION_PRIORITY_SYSTEM_IMMEDIATE, [])?
+    tr.set_option(fdb.TR_OPTION_PRIORITY_BATCH, [])?
+    tr.set_option(fdb.TR_OPTION_CAUSAL_READ_RISKY, [])?
+    tr.set_option(fdb.TR_OPTION_CAUSAL_WRITE_RISKY, [])?
+    tr.set_option(fdb.TR_OPTION_READ_YOUR_WRITES_DISABLE, [])?
+    tr.set_option(fdb.TR_OPTION_READ_SYSTEM_KEYS, [])?
+    tr.set_option(fdb.TR_OPTION_ACCESS_SYSTEM_KEYS, [])?
+    set_tr_int(tr, fdb.TR_OPTION_TRANSACTION_LOGGING_MAX_FIELD_LENGTH, 1000)?
+    set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 60 * 1000)?
+    set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 50)?
+    set_tr_int(tr, fdb.TR_OPTION_MAX_RETRY_DELAY, 100)?
+    tr.set_option(fdb.TR_OPTION_USED_DURING_COMMIT_PROTECTION_DISABLE, [])?
+    tr.set_option(fdb.TR_OPTION_DEBUG_TRANSACTION_IDENTIFIER, std.bytes.of_str("my_transaction").view_of())?
+    tr.set_option(fdb.TR_OPTION_LOG_TRANSACTION, [])?
+    tr.set_option(fdb.TR_OPTION_READ_LOCK_AWARE, [])?
+    tr.set_option(fdb.TR_OPTION_LOCK_AWARE, [])?
+    tr.set_option(fdb.TR_OPTION_INCLUDE_PORT_IN_ADDRESS, [])?
+}
+
+priv fn test_options(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    retry(db) { tr =>
+        try {
+            set_all_options(tr)?
+            let _ = tr.get([0xff])?
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+        }
+    }?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watches
+// ---------------------------------------------------------------------------------------------
+
+priv fn cancel_watches(move ws: Vec<fdb.UnitFuture>) needs { fdb.Sys } {
+    ws.drain_with { move w => w.cancel() }
+}
+
+/// A watch made in a committed transaction, in one of the Python test's four ways.
+@derive(Copy)
+priv enum WatchHow {
+    /// Watch `w0`, then set it to the value it has: the watch must not be ready before commit.
+    SetAfter
+    /// clear_and_watch `w1`.
+    Clear
+    /// set_and_watch `w2`.
+    Set
+    /// get_and_watch `w3`, which must read `3`.
+    Get
+}
+
+priv fn make_watch(db: fdb.Database, how: WatchHow) -> fdb.UnitFuture needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    let r = Retrier.start(db)?
+    defer r.close()
+    loop {
+        r.arm()?
+        let tr = db.create_transaction()?
+        let key: Vec<u8> = match how {
+            .SetAfter => std.bytes.of_str("w0"),
+            .Clear => std.bytes.of_str("w1"),
+            .Set => std.bytes.of_str("w2"),
+            .Get => std.bytes.of_str("w3"),
+        }
+        match how {
+            .Clear => tr.clear(key.view_of()),
+            .Set => tr.set(key.view_of(), std.bytes.of_str("2").view_of()),
+            _ => {},
+        }
+        if how is .Get {
+            let got: Result<Option<Vec<u8>>, fdb.Error> = try tr.get(key.view_of())
+            match got {
+                .Err(e) => {
+                    tr.close()
+                    r.next(e)?
+                    continue
+                }
+                .Ok(v) => {
+                    if !(v is .Some(b) && b.view_of().eq(std.bytes.of_str("3").view_of())) {
+                        tr.close()
+                        fail Fatal { msg: "unit test failed: get_and_watch did not read 3" }
+                    }
+                }
+            }
+        }
+        let w = tr.watch(key.view_of())
+        if how is .SetAfter {
+            tr.set(key.view_of(), std.bytes.of_str("0").view_of())
+            if w.is_ready() {
+                w.cancel()
+                tr.close()
+                fail Fatal { msg: "unit test failed: watch 0 is ready before commit" }
+            }
+        }
+        let committed = commit(tr)
+        tr.close()
+        match committed {
+            .Ok(_) => return w,
+            .Err(e) => {
+                w.cancel()
+                r.next(e)?
+            }
+        }
+    }
+}
+
+/// Back off after a failed watch, on a fresh transaction.
+priv fn on_error_fresh(db: fdb.Database, e: fdb.Error) needs { fdb.Sys } fails { fdb.Error } {
+    let tr = db.create_transaction()?
+    let r: Result<(), fdb.Error> = try tr.on_error(e)
+    tr.close()
+    let .Err(err) = r else { return }
+    fail err
+}
+
+/// Whether no watch is ready. A watch that failed is backed off, and the test must start over
+/// (`.Some(false)` then).
+priv fn watches_quiet(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    for i in 0..ws.len_linear() {
+        if ws.view_linear()[i].is_ready() {
+            let w = ws.remove(i) catch { NotFound { .. } => fail Fatal { msg: "watch $i vanished" } }
+            let waited: Result<(), fdb.Error> = try w.wait()
+            let .Err(e) = waited else { fail Fatal { msg: "unit test failed: watch $i is ready" } }
+            on_error_fresh(db, e)?
+            return false
+        }
+    }
+    true
+}
+
+/// Wait for every watch. False, after backing off, when one failed.
+priv fn watches_fire(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys } fails { fdb.Error } {
+    while !ws.is_empty_linear() {
+        let w = ws.pop_linear() catch { NotFound { .. } => return true }
+        let waited: Result<(), fdb.Error> = try w.wait()
+        if waited is .Err(e) {
+            on_error_fresh(db, e)?
+            return false
+        }
+    }
+    true
+}
+
+/// One round of the watch test. False when a watch failed and the round must run again.
+priv fn watch_round(db: fdb.Database) -> bool needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    transact(db) { tr =>
+        tr.set(std.bytes.of_str("w0").view_of(), std.bytes.of_str("0").view_of())
+        tr.set(std.bytes.of_str("w3").view_of(), std.bytes.of_str("3").view_of())
+    }?
+    let ws: Vec<fdb.UnitFuture> = Vec.new_linear()
+    defer cancel_watches(ws)
+    ws.push_linear(make_watch(db, .SetAfter)?)
+    ws.push_linear(make_watch(db, .Clear)?)
+    ws.push_linear(make_watch(db, .Set)?)
+    ws.push_linear(make_watch(db, .Get)?)
+
+    sleep(db, 1000)?
+    if !watches_quiet(db, mut ws)? { return false }
+
+    transact(db) { tr => tr.clear(std.bytes.of_str("w1").view_of()) }?
+    sleep(db, 5000)?
+    if !watches_quiet(db, mut ws)? { return false }
+
+    transact(db) { tr =>
+        tr.set(std.bytes.of_str("w0").view_of(), std.bytes.of_str("a").view_of())
+        tr.set(std.bytes.of_str("w1").view_of(), std.bytes.of_str("b").view_of())
+        tr.clear(std.bytes.of_str("w2").view_of())
+        tr.atomic_op(std.bytes.of_str("w3").view_of(), [0xff, 0xff], .BitXor)
+    }?
+    watches_fire(db, mut ws)?
+}
+
+priv fn test_watches(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    while !watch_round(db)? {}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancellation
+// ---------------------------------------------------------------------------------------------
+
+priv fn test_cancellation(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    // (1) Basic cancellation
+    retry(db) { tr =>
+        try {
+            tr.cancel()
+            expect_error(commit(tr), TRANSACTION_CANCELLED, "basic cancellation")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (2) Cancellation does not survive reset
+    retry(db) { tr =>
+        try {
+            tr.cancel()
+            tr.reset()
+            let committed = commit(tr)
+            if committed is .Err(fdb.Error { code: TRANSACTION_CANCELLED }) {
+                fail Fatal { msg: "cancellation survived reset" }
+            }
+            committed?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (3) Cancellation does survive on_error()
+    retry(db) { tr =>
+        try {
+            tr.cancel()
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "on_error() did not notice cancellation")?
+            expect_error(commit(tr), TRANSACTION_CANCELLED, "cancellation did not survive on_error()")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (4) Cancellation works with weird operations
+    retry(db) { tr =>
+        try {
+            // A read in flight when the transaction is cancelled, never waited for, as in Python.
+            let pending = tr.get_future(std.bytes.of_str("foo").view_of(), false)
+            tr.cancel()
+            pending.cancel()
+            expect_error(try tr.get_read_version(), TRANSACTION_CANCELLED, "cancellation didn't throw on weird operation")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Retry limits
+// ---------------------------------------------------------------------------------------------
+
+priv fn set_foo(tr: fdb.Transaction) needs { fdb.Sys } {
+    tr.set(std.bytes.of_str("foo").view_of(), std.bytes.of_str("bar").view_of())
+}
+
+priv fn test_retry_limits(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    // (1) Basic retry limits
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(1) retry limit was ignored")?
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(1) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (2) Retry limits don't survive resets
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(2) retry limit was ignored")?
+            tr.reset()
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (3) Number of retries does not survive resets
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 0)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(3) retry limit was ignored")?
+            tr.reset()
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (4) Retries accumulate when limits are turned off, and are respected retroactively
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(4) retry limit was ignored")?
+            tr.reset()
+            for limit in 1..5 {
+                set_foo(tr)
+                set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, limit.to_i64())?
+                on_error(tr, TOO_OLD)?
+            }
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 4)?
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(4) retry limit was ignored")?
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 4)?
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(4) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (5) Retry limits survive on_error()
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 2)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(5) retry limit was ignored")?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(5) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+priv fn test_db_retry_limits(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, 1)?
+
+    // (1) Basic retry limit
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(1) retry limit from database was ignored")?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(1) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (2) More retries in transaction than database
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 2)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(2) retry limit from transaction was ignored")?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(2) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (3) More retries in database than transaction
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, 2)?
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(3) retry limit from transaction was ignored")?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(3) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (4) Reset resets to database default
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 1)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(4) retry limit from transaction was ignored")?
+            tr.reset()
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            expect_error(on_error(tr, TOO_OLD), TOO_OLD, "(4) retry limit from database was ignored")?
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "(4) transaction not cancelled after error")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // Back to the default, infinite retries.
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, -1)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timeouts
+// ---------------------------------------------------------------------------------------------
+
+priv fn test_timeouts(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    // (1) Basic timeouts
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 10)?
+            sleep(db, 1000)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (2) Timeout survives on_error()
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            on_error(tr, TOO_OLD)?
+            sleep(db, 1000)?
+            let committed = commit(tr)
+            if committed is .Err(e) && e.code != TRANSACTION_TIMED_OUT { fail e }
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (3) Timeout having fired survives on_error()
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            sleep(db, 1000)?
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (4) Timeout does not survive reset
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            tr.reset()
+            sleep(db, 1000)?
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (5) Timeout having fired does not survive reset
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            sleep(db, 1000)?
+            let committed = commit(tr)
+            if committed is .Err(e) && e.code != TRANSACTION_TIMED_OUT { fail e }
+            tr.reset()
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (6) Timeout will fire "retroactively"
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            sleep(db, 1000)?
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 10)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (7) Transaction reset also resets time from which timeout is measured
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            sleep(db, 1000)?
+            reset_restarts_timeout(db, tr)?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (8) on_error() does not reset time from which timeout is measured
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            sleep(db, 1000)?
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (9) Timeouts can be unset
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 0)?
+            sleep(db, 1000)?
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (10) Unsetting a timeout after it has fired doesn't help
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            sleep(db, 1000)?
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 0)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (11) An error thrown in commit does not reset time from which timeout is measured
+    retry(db) { tr =>
+        try {
+            commit_error_keeps_timeout(tr)?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+        }
+    }?
+}
+
+/// Test (7): after a reset, a 500 ms timeout counts from the reset, so it cannot fire before
+/// 490 ms have passed since then.
+priv fn reset_restarts_timeout(db: fdb.Database, tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error } {
+    let min_elapsed = delay(db, 490)?
+    tr.reset()
+    set_foo(tr)
+    let armed: Result<(), fdb.Error> = try set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 500)
+    if armed is .Err(e) {
+        min_elapsed.cancel()
+        fail e
+    }
+    let committed = commit(tr)
+    // Could time out if the commit were slow, but not before the timeout itself.
+    let too_early = !min_elapsed.is_done()
+    min_elapsed.cancel()
+    if committed is .Err(e) {
+        if e.code != TRANSACTION_TIMED_OUT || too_early { fail e }
+    }
+}
+
+/// Test (11): a commit that fails with `future_version` keeps the time the timeout counts from.
+priv fn commit_error_keeps_timeout(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error } {
+    for i in 0..2 {
+        set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 1500)?
+        tr.set_read_version(0x7FFFFFFFFFFFFFF0)
+        let _ = tr.get(std.bytes.of_str("foo").view_of()) ?? .None
+        let committed = commit(tr)
+        match committed {
+            .Ok(_) => tr.reset(),
+            .Err(e) => {
+                if i == 0 {
+                    // Something weird happened: run the transaction again.
+                    if e.code != fdb.FUTURE_VERSION { fail fdb.Error { code: TOO_OLD } }
+                    tr.on_error(e)?
+                } else if e.code != TRANSACTION_TIMED_OUT {
+                    fail e
+                } else {
+                    tr.reset()
+                }
+            }
+        }
+    }
+}
+
+priv fn test_db_timeouts(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 500)?
+
+    // (1) Basic timeout
+    retry(db) { tr =>
+        try {
+            sleep(db, 1000)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(1) timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (2) Timeout after on_error
+    retry(db) { tr =>
+        try {
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            sleep(db, 1000)?
+            let _ = tr.get(std.bytes.of_str("foo").view_of()) ?? .None
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(2) timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (3) Longer timeout than database timeout
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 1000)?
+            sleep(db, 750)?
+            set_foo(tr)
+            on_error(tr, TOO_OLD)?
+            let _ = tr.get(std.bytes.of_str("foo").view_of()) ?? .None
+            sleep(db, 750)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(3) timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (4) Shorter timeout than database timeout
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            set_foo(tr)
+            sleep(db, 200)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(4) timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // (5) Reset resets timeout to database timeout
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 100)?
+            set_foo(tr)
+            sleep(db, 200)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(5) timeout didn't fire")?
+            tr.reset()
+            set_foo(tr)
+            sleep(db, 200)?
+            on_error(tr, TOO_OLD)?
+            set_foo(tr)
+            sleep(db, 800)?
+            expect_error(commit(tr), TRANSACTION_TIMED_OUT, "(5) timeout didn't fire")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+
+    // Back to the default, no timeout.
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 0)?
+}
+
+priv fn test_combinations(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    // (1) Cancellation does survive on_error() even when retry limit is hit
+    retry(db) { tr =>
+        try {
+            set_tr_int(tr, fdb.TR_OPTION_RETRY_LIMIT, 0)?
+            tr.cancel()
+            expect_error(on_error(tr, TOO_OLD), TRANSACTION_CANCELLED, "on_error() did not notice cancellation")?
+            expect_error(commit(tr), TRANSACTION_CANCELLED, "cancellation did not survive on_error()")?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+priv fn test_predicates() needs { fdb.Sys } fails { Fatal } {
+    check(fdb.Error { code: fdb.NOT_COMMITTED }.is_retryable(), "unit test failed: 1020 is not retryable")?
+    check(!fdb.Error { code: 10 }.is_retryable(), "unit test failed: 10 is retryable")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Size limits, sizes, client status, split points
+// ---------------------------------------------------------------------------------------------
+
+/// Set `key` to 1024 bytes, with the transaction size limit `limit` if not 0.
+priv fn set_big_value(db: fdb.Database, key: str, limit: i64) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    retry(db) { tr =>
+        try {
+            if limit != 0 { set_tr_int(tr, fdb.TR_OPTION_SIZE_LIMIT, limit)? }
+            tr.set(std.bytes.of_str(key).view_of(), big_value().view_of())
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+        }
+    }?
+}
+
+/// `set_big_value`, with its FoundationDB error as a value.
+priv fn big_value_result(db: fdb.Database, key: str, limit: i64) -> Result<(), fdb.Error> needs { fdb.Sys } fails { Fatal } {
+    try {
+        set_big_value(db, key, limit)?
+        .Ok(())
+    } catch {
+        fdb.Error { code } => .Err(fdb.Error { code }),
+        _ => ?,
+    }
+}
+
+priv fn big_value() -> Vec<u8> {
+    Vec.filled(1024, 0x61u8)
+}
+
+priv fn test_size_limit_option(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    set_big_value(db, "t1", 0)?
+    let read: Option<Vec<u8>> = retry(db) { tr =>
+        try {
+            .Done(tr.get(std.bytes.of_str("t1").view_of())?)
+        } catch {
+            fdb.Error { code } => .Retry(fdb.Error { code }),
+        }
+    }?
+    check(read is .Some(v) && v.view_of().eq(big_value().view_of()), "unit test failed: t1 does not hold the value set")?
+
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 1000)?
+    expect_error(big_value_result(db, "t2", 0)?, TRANSACTION_TOO_LARGE, "unit test failed: database size limit was ignored")?
+
+    // Per transaction option overrides database option
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 1000000)?
+    expect_error(big_value_result(db, "t3", 1000)?, TRANSACTION_TOO_LARGE, "unit test failed: transaction size limit was ignored")?
+
+    // DB default survives on_error reset
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 1000)?
+    let tr = db.create_transaction()?
+    defer tr.close()
+    tr.set(std.bytes.of_str("t4").view_of(), std.bytes.of_str("bar").view_of())
+    tr.on_error(fdb.Error { code: TOO_OLD })?
+    tr.set(std.bytes.of_str("t4").view_of(), big_value().view_of())
+    expect_error(commit(tr), TRANSACTION_TOO_LARGE, "unit test failed: database size limit did not survive on_error()")?
+
+    // Reset the size limit for future tests
+    set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 10000000)?
+}
+
+priv fn test_get_approximate_size(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    retry(db) { tr =>
+        try {
+            approximate_sizes_grow(tr)?
+            tr.commit()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+priv fn approximate_size(tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { fdb.Error } {
+    tr.get_approximate_size_future().wait()?
+}
+
+priv fn approximate_sizes_grow(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    tr.set(std.bytes.of_str("key1").view_of(), std.bytes.of_str("value1").view_of())
+    let s1 = approximate_size(tr)?
+    tr.set(std.bytes.of_str("key2").view_of(), std.bytes.of_str("value2").view_of())
+    let s2 = approximate_size(tr)?
+    check(s1 < s2, "approximate size after set")?
+    tr.clear(std.bytes.of_str("key3").view_of())
+    let s3 = approximate_size(tr)?
+    check(s2 < s3, "approximate size after clear")?
+    tr.add_conflict_range(std.bytes.of_str("key3+").view_of(), [0x6b, 0x65, 0x79, 0x33, 0x2b, 0x00], .Read)?
+    let s4 = approximate_size(tr)?
+    check(s3 < s4, "approximate size after read conflict")?
+    tr.add_conflict_range(std.bytes.of_str("key4").view_of(), [0x6b, 0x65, 0x79, 0x34, 0x00], .Write)?
+    let s5 = approximate_size(tr)?
+    check(s4 < s5, "approximate size after write conflict")?
+}
+
+priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    // A simple transaction first, so the database is initialized.
+    retry(db) { tr =>
+        try {
+            let _ = tr.get_read_version()?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+        }
+    }?
+    // Only check that a meaningful report comes back. The C API tests cover the details.
+    let status = std.text.from_utf8_lossy(db.get_client_status().wait()?.view_of())
+    let compact = status.replace(" ", "").replace("\n", "").replace("\t", "")
+    check(compact.contains("\"Healthy\":true"), "unit test failed: client status is not healthy: $status")?
+}
+
+priv fn test_range_split_points(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    retry(db) { tr =>
+        try {
+            let begin = range_split_key(0x61)
+            let end = range_split_key(0x7a)
+            let points = tr.get_range_split_points_future(begin.view_of(), end.view_of(), 1000000).wait()?
+            let n = points.len()
+            if n == 0 || !points[0].view_of().eq(begin.view_of()) || !points[n - 1].view_of().eq(end.view_of()) {
+                fail Fatal { msg: "range split points do not start and end at the range" }
+            }
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+/// `\x02range-split-points-<last>`.
+priv fn range_split_key(last: u8) -> Vec<u8> {
+    let k: Vec<u8> = [0x02]
+    k.append_copy(std.bytes.of_str("range-split-points-"))
+    k.push(last)
+    k
+}
