@@ -114,10 +114,17 @@ priv fn gen_double(mut tape: std.Tape) -> Element {
     }
 }
 
-priv fn gen_uuid(mut tape: std.Tape) -> Vec<u8> {
+priv fn gen_uuid(mut tape: std.Tape) -> Uuid {
     let b: Vec<u8> = []
     for _ in 0..16 { b.push(gen_byte(mut tape)) }
-    b
+    // 16 bytes, so this never fails.
+    Uuid.from_bytes(b.view_of()) catch { Error { .. } => Uuid { bytes: Vec.filled(16, 0x00u8) } }
+}
+
+/// The element of `-1 - m`: a `NegInt` for `m >= 2^63`.
+priv fn neg_int(m: u64) -> Element {
+    let x = std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg()
+    Element.from_bigint(x) catch { Error { .. } => .Nil }
 }
 
 /// An incomplete versionstamp, or a complete one whose commit version may still hold `0xff`.

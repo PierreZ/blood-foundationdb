@@ -13,6 +13,45 @@ test "unpack(pack(t)) == t" {
     }
 }
 
+test "a uuid or versionstamp builds exactly from its own length, and round-trips" {
+    verify.property(.{ seed: 3, trials: 500, name: "fixed-lengths" }) { mut tape =>
+        let n = tape.pick(33)
+        let b: Vec<u8> = []
+        for _ in 0..n { b.push(gen_byte(mut tape)) }
+        let u: Result<Uuid, Error> = try Uuid.from_bytes(b.view_of())
+        let v: Result<Versionstamp, Error> = try Versionstamp.from_bytes(b.view_of())
+        let uuid_ok = match u {
+            .Ok(x) => n == 16 && x.bytes() == b && same_element(.Uuid(x)),
+            .Err(_) => n != 16,
+        }
+        let stamp_ok = match v {
+            .Ok(x) => n == 12 && x.bytes() == b && same_element(.Versionstamp(x)),
+            .Err(_) => n != 12,
+        }
+        uuid_ok && stamp_ok
+    }
+}
+
+test "a u64 builds the element its value decodes to" {
+    verify.property(.{ seed: 4, trials: 500, name: "from-u64" }) { mut tape =>
+        let n: u64 = match tape.pick(3) {
+            0 => tape.draw<u64>(),
+            1 => std.i64.MAX.to_u64() + tape.pick(3) - 1,
+            _ => std.u64.MAX - tape.pick(3),
+        }
+        let e = Element.from_u64(n)
+        let big = Element.from_bigint(std.bigint.BigInt.from_u64(n)) catch { Error { .. } => return false }
+        e == big && same_element(e)
+    }
+}
+
+/// Whether `e` packs and unpacks to itself.
+priv fn same_element(e: Element) -> bool {
+    let t: Vec<Element> = [e.clone()]
+    let back = unpack(pack(t.view_of()).view_of()) catch { Error { .. } => return false }
+    back == t
+}
+
 /// Bytes that look like an encoding: type codes, escapes and terminators, a few random bytes.
 priv fn gen_raw(mut tape: std.Tape) -> Vec<u8> {
     let codes: Vec<u8> = [

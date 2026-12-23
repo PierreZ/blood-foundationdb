@@ -23,7 +23,7 @@ impl std.Ord for Element {
             (.Float(x), .Float(y)) => float_key(x).cmp(float_key(y)),
             (.Double(x), .Double(y)) => double_key(x).cmp(double_key(y)),
             (.Bool(x), .Bool(y)) => x.cmp(y),
-            (.Uuid(x), .Uuid(y)) => std.bytes.cmp(x.view_of(), y.view_of()),
+            (.Uuid(x), .Uuid(y)) => std.bytes.cmp(x.bytes.view_of(), y.bytes.view_of()),
             (.Versionstamp(x), .Versionstamp(y)) => std.bytes.cmp(x.bytes.view_of(), y.bytes.view_of()),
             _ => {
                 if type_rank(a) == INT_ZERO {
@@ -77,8 +77,8 @@ priv fn type_rank(e: Element) -> u8 {
 priv fn int_key(e: Element) -> (u8, u64) {
     match e {
         .Int(n) => if n >= 0 { (1u8, n.to_u64()) } else { (0u8, ~(-(n + 1)).to_u64()) },
-        .UInt(n) => (1u8, n),
-        .NegInt(m) => (0u8, ~m),
+        .UInt(n) => (1u8, n.value),
+        .NegInt(n) => (0u8, ~n.abs_minus_one),
         _ => (0u8, 0u64),
     }
 }

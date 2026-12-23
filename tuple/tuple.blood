@@ -12,17 +12,19 @@ pub enum Element {
     Nested(Vec<Element>)
     /// An integer that fits in `i64`.
     Int(i64)
-    /// A positive integer above `std.i64.MAX`, up to `std.u64.MAX`.
-    UInt(u64)
-    /// A negative integer below `std.i64.MIN`: the value is `-1 - n`, down to `-2^64`.
-    NegInt(u64)
+    /// A positive integer above `std.i64.MAX`, up to `std.u64.MAX`. Built by `Element.from_u64`
+    /// or `Element.from_bigint`, so a value that fits `Int` is never a `UInt`.
+    UInt(UInt)
+    /// A negative integer below `std.i64.MIN`, down to `-2^64`. Built by `Element.from_bigint`,
+    /// so a value that fits `Int` is never a `NegInt`.
+    NegInt(NegInt)
     /// A 32-bit float, its bits kept (NaN payloads included).
     Float(u32)
     /// A 64-bit float, its bits kept (NaN payloads included).
     Double(u64)
     Bool(bool)
-    /// 16 bytes.
-    Uuid(Vec<u8>)
+    /// A 16-byte UUID, built by `Uuid.from_bytes`.
+    Uuid(Uuid)
     Versionstamp(Versionstamp)
     /// An integer beyond the 64-bit forms: above `std.u64.MAX` or below `-2^64`, with a
     /// magnitude of at most 255 bytes. Built by `Element.from_bigint`, which picks `Int`, `UInt`
@@ -40,6 +42,47 @@ pub struct BigInt {
 /// The integer.
 pub fn BigInt.value(b: BigInt) -> std.bigint.BigInt { b.value.clone() }
 
+/// The value of an `Element.UInt`: an integer in `[2^63, 2^64 - 1]`. Only `Element.from_u64`
+/// and `Element.from_bigint` build one.
+@derive(Eq, Copy)
+pub struct UInt {
+    priv value: u64
+}
+
+/// The integer, above `std.i64.MAX`.
+pub fn UInt.value(u: UInt) -> u64 { u.value }
+
+/// The value of an `Element.NegInt`: an integer in `[-2^64, -2^63 - 1]`, kept as its magnitude
+/// minus one so that `-2^64` fits. Only `Element.from_bigint` builds one.
+@derive(Eq, Copy)
+pub struct NegInt {
+    priv abs_minus_one: u64
+}
+
+/// The magnitude of the integer minus one, `m` where the integer is `-1 - m`: from `2^63` (for
+/// `-2^63 - 1`) to `std.u64.MAX` (for `-2^64`).
+pub fn NegInt.abs_minus_one(n: NegInt) -> u64 { n.abs_minus_one }
+
+/// A 16-byte UUID. Only `Uuid.from_bytes` and `unpack` build one, so its length is always 16.
+@derive(Eq)
+pub struct Uuid {
+    priv bytes: Vec<u8>
+}
+
+/// The UUID of the 16 bytes `b`. Fails when `b` is not 16 bytes long.
+pub fn Uuid.from_bytes(b: [u8]) -> Uuid fails { Error } {
+    if b.len() != 16 { fail Error { msg: "a UUID must be 16 bytes, not ${b.len()}" } }
+    Uuid { bytes: b.to_vec() }
+}
+
+/// The 16 bytes.
+pub fn Uuid.bytes(u: Uuid) -> Vec<u8> { u.bytes.clone() }
+
+/// The tuple element of `n`: `Int` when it fits, `UInt` above `std.i64.MAX`.
+pub fn Element.from_u64(n: u64) -> Element {
+    if n <= std.i64.MAX.to_u64() { .Int(n.to_i64()) } else { .UInt(UInt { value: n }) }
+}
+
 /// The most bytes the magnitude of a tuple integer can take: the length byte of the big-integer
 /// codes is one byte.
 pub const MAX_INT_BYTES: u64 = 255
@@ -49,10 +92,10 @@ pub const MAX_INT_BYTES: u64 = 255
 pub fn Element.from_bigint(x: std.bigint.BigInt) -> Element fails { Error } {
     if (try x.to_i64_checked()) is .Ok(n) { return .Int(n) }
     if !x.is_neg() {
-        if (try x.to_u64_checked()) is .Ok(n) { return .UInt(n) }
+        if (try x.to_u64_checked()) is .Ok(n) { return .UInt(UInt { value: n }) }
     } else {
         // x = -1 - m, so m = -x - 1.
-        if (try x.neg().sub(std.bigint.BigInt.one()).to_u64_checked()) is .Ok(m) { return .NegInt(m) }
+        if (try x.neg().sub(std.bigint.BigInt.one()).to_u64_checked()) is .Ok(m) { return .NegInt(NegInt { abs_minus_one: m }) }
     }
     if (x.bit_len() + 7) / 8 > MAX_INT_BYTES {
         fail Error { msg: "integer magnitude needs more than $MAX_INT_BYTES bytes" }
@@ -65,9 +108,9 @@ pub fn Element.from_bigint(x: std.bigint.BigInt) -> Element fails { Error } {
 pub fn Element.to_bigint(e: Element) -> std.bigint.BigInt fails { Error } {
     match e {
         .Int(n) => std.bigint.BigInt.from_i64(n),
-        .UInt(n) => std.bigint.BigInt.from_u64(n),
+        .UInt(n) => std.bigint.BigInt.from_u64(n.value),
         // -1 - m
-        .NegInt(m) => std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg(),
+        .NegInt(n) => std.bigint.BigInt.from_u64(n.abs_minus_one).add(std.bigint.BigInt.one()).neg(),
         .BigInt(b) => b.value.clone(),
         _ => fail Error { msg: "element is not an integer" },
     }
@@ -77,12 +120,23 @@ pub fn Element.to_bigint(e: Element) -> std.bigint.BigInt fails { Error } {
 priv fn make_big(x: std.bigint.BigInt) -> BigInt { BigInt { value: x.clone() } }
 
 /// A 96-bit versionstamp: a 10-byte commit version followed by a 2-byte user version. It is
-/// incomplete while its commit version is all `0xff`, until a commit fills it in.
+/// incomplete while its commit version is all `0xff`, until a commit fills it in. Only
+/// `Versionstamp.incomplete`, `Versionstamp.complete`, `Versionstamp.from_bytes` and `unpack`
+/// build one, so its length is always 12.
 @derive(Eq)
 pub struct Versionstamp {
-    /// 12 bytes.
-    pub bytes: Vec<u8>
+    priv bytes: Vec<u8>
 }
+
+/// The versionstamp of the 12 bytes `b`: commit version then user version, as it is encoded.
+/// Fails when `b` is not 12 bytes long.
+pub fn Versionstamp.from_bytes(b: [u8]) -> Versionstamp fails { Error } {
+    if b.len() != 12 { fail Error { msg: "a versionstamp must be 12 bytes, not ${b.len()}" } }
+    Versionstamp { bytes: b.to_vec() }
+}
+
+/// The 12 bytes: the commit version then the user version.
+pub fn Versionstamp.bytes(v: Versionstamp) -> Vec<u8> { v.bytes.clone() }
 
 /// A versionstamp to be filled in by the commit, with `user_version` as its last two bytes.
 pub fn Versionstamp.incomplete(user_version: u16) -> Versionstamp {
@@ -236,8 +290,8 @@ priv fn encode(mut out: Vec<u8>, e: Element, nested: bool, mut stamps: StampScan
                 encode_neg(mut out, (-(n + 1)).to_u64())
             }
         }
-        .UInt(n) => encode_pos(mut out, n),
-        .NegInt(m) => encode_neg(mut out, m),
+        .UInt(n) => encode_pos(mut out, n.value),
+        .NegInt(n) => encode_neg(mut out, n.abs_minus_one),
         .Float(bits) => {
             out.push(FLOAT)
             let x: u32 = if (bits >> 31) == 1 { ~bits } else { bits ^ 0x80000000u32 }
@@ -251,7 +305,7 @@ priv fn encode(mut out: Vec<u8>, e: Element, nested: bool, mut stamps: StampScan
         .Bool(b) => out.push(if b { TRUE } else { FALSE }),
         .Uuid(u) => {
             out.push(UUID)
-            out.append_copy(u.clone())
+            out.append_copy(u.bytes.clone())
         }
         .Versionstamp(v) => {
             out.push(VERSIONSTAMP)
@@ -497,8 +551,7 @@ priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
         let len = (code - INT_ZERO).to_u64()
         need(b, p, len)?
         let v = load_be_n(b, p, len)
-        let e: Element = if v <= std.i64.MAX.to_u64() { .Int(v.to_i64()) } else { .UInt(v) }
-        return (e, p + len)
+        return (Element.from_u64(v), p + len)
     }
     if code == NEG_INT_BIG {
         need(b, p, 1)?
@@ -528,7 +581,7 @@ priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
     if code == TRUE { return (.Bool(true), p) }
     if code == UUID {
         need(b, p, 16)?
-        return (.Uuid(b[p..p + 16].to_vec()), p + 16)
+        return (.Uuid(Uuid { bytes: b[p..p + 16].to_vec() }), p + 16)
     }
     if code == VERSIONSTAMP {
         need(b, p, 12)?
@@ -542,7 +595,7 @@ priv fn neg_element(a: u64) -> Element {
     let min_abs: u64 = 1u64 << 63
     if a < min_abs { .Int(-(a.to_i64())) }
     else if a == min_abs { .Int(std.i64.MIN) }
-    else { .NegInt(a - 1) }
+    else { .NegInt(NegInt { abs_minus_one: a - 1 }) }
 }
 
 priv fn load_be_n(b: [u8], at: u64, len: u64) -> u64 {
