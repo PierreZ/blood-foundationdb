@@ -1,0 +1,86 @@
+{
+  description = "A FoundationDB client for the Blood programming language";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # The Blood compiler (built from its release source) and buildBloodPackage.
+    blood-nix = {
+      url = "github:sakompella/blood.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # libfdb_c, fdbserver and fdbcli, one attribute per release series.
+    fdb-overlay = {
+      url = "github:foundationdb-rs/overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  # The Blood compiler takes a while to bootstrap from source; this cache has it prebuilt.
+  nixConfig = {
+    extra-substituters = [ "https://sakompella.cachix.org" ];
+    extra-trusted-public-keys = [
+      "sakompella.cachix.org-1:OjPugcb7pcTP4SjrmPXLV1TdP8v6XvoetfHnigyDtiA="
+    ];
+  };
+
+  outputs =
+    {
+      self,
+      nixpkgs,
+      blood-nix,
+      fdb-overlay,
+    }:
+    let
+      # The systems that both Blood and the FoundationDB overlay support.
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      pkgsFor = nixpkgs.lib.genAttrs systems (
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [
+            blood-nix.overlays.default
+            fdb-overlay.overlays.default
+          ];
+        }
+      );
+      eachSystem = f: nixpkgs.lib.mapAttrs (_: f) pkgsFor;
+
+      # The FoundationDB series the client is built and tested against.
+      fdbFor = pkgs: {
+        lib = pkgs.libfdb74;
+        server = pkgs.fdbserver74;
+        cli = pkgs.fdbcli74;
+      };
+    in
+    {
+      devShells = eachSystem (
+        pkgs:
+        let
+          fdb = fdbFor pkgs;
+        in
+        {
+          default = pkgs.mkShellNoCC {
+            packages = [
+              pkgs.blood
+              fdb.lib
+              fdb.server
+              fdb.cli
+            ];
+            # Blood links through clang, which reads LIBRARY_PATH for `-lfdb_c`; programs and
+            # tests then load libfdb_c from LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS).
+            shellHook = ''
+              export LIBRARY_PATH="${fdb.lib}/lib''${LIBRARY_PATH:+:$LIBRARY_PATH}"
+              export LD_LIBRARY_PATH="${fdb.lib}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              export DYLD_LIBRARY_PATH="${fdb.lib}/lib''${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+            '';
+          };
+        }
+      );
+
+      formatter = eachSystem (pkgs: pkgs.nixfmt-tree);
+    };
+}
