@@ -1,0 +1,79 @@
+/// Directories as subspaces.
+namespace fdb.directory
+
+/// An open directory: the subspace of its contents, with the path it was opened at and its
+/// layer. Its directory operations take paths relative to it.
+pub struct DirectorySubspace {
+    /// The contents of the directory: every key the application stores in it starts with
+    /// `subspace.prefix`.
+    pub subspace: fdb.tuple.Subspace
+    /// The path of the directory, from the root of its directory layer.
+    pub path: Vec<str>
+    /// The layer the directory was created with, empty when it has none.
+    pub layer: Vec<u8>
+    priv directory_layer: DirectoryLayer
+}
+
+/// The prefix of the directory's contents.
+pub fn DirectorySubspace.key(d: DirectorySubspace) -> Vec<u8> {
+    d.subspace.prefix.clone()
+}
+
+/// The key of `t` in the directory.
+pub fn DirectorySubspace.pack(d: DirectorySubspace, t: [fdb.tuple.Element]) -> Vec<u8> {
+    d.subspace.pack(t)
+}
+
+/// The tuple of a key in the directory.
+pub fn DirectorySubspace.unpack(d: DirectorySubspace, key: [u8]) -> Vec<fdb.tuple.Element> fails { fdb.tuple.Error } {
+    d.subspace.unpack(key)?
+}
+
+/// Every key of a tuple in the directory that starts with `t`.
+pub fn DirectorySubspace.range(d: DirectorySubspace, t: [fdb.tuple.Element]) -> (Vec<u8>, Vec<u8>) {
+    d.subspace.range(t)
+}
+
+/// Whether `key` belongs to the directory's contents.
+pub fn DirectorySubspace.contains(d: DirectorySubspace, key: [u8]) -> bool {
+    d.subspace.contains(key)
+}
+
+/// The directory layer the directory belongs to.
+pub fn DirectorySubspace.directory_layer(d: DirectorySubspace) -> DirectoryLayer {
+    d.directory_layer.clone()
+}
+
+/// `path` under this directory, as a path from the root.
+priv fn DirectorySubspace.absolute(d: DirectorySubspace, path: [str]) -> Vec<str> {
+    let out = d.path.clone()
+    for name in path { out.push(name.clone()) }
+    out
+}
+
+/// `DirectoryLayer.create_or_open` of `path` under this directory.
+pub fn DirectorySubspace.create_or_open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.create_or_open(tr, d.absolute(path).view_of(), layer)?
+}
+
+/// `DirectoryLayer.open` of `path` under this directory.
+pub fn DirectorySubspace.open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.open(tr, d.absolute(path).view_of(), layer)?
+}
+
+/// `DirectoryLayer.create` of `path` under this directory.
+pub fn DirectorySubspace.create(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.create(tr, d.absolute(path).view_of(), layer)?
+}
+
+/// `DirectoryLayer.exists` of `path` under this directory: the empty path is the directory
+/// itself.
+pub fn DirectorySubspace.exists(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    d.directory_layer.exists(tr, d.absolute(path).view_of())?
+}
+
+/// `DirectoryLayer.list` of `path` under this directory: the empty path lists the directory
+/// itself.
+pub fn DirectorySubspace.list(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    d.directory_layer.list(tr, d.absolute(path).view_of())?
+}

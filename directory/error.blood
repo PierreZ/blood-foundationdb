@@ -10,6 +10,23 @@ pub enum Error {
     InvalidMetadata
     /// `std.sys.Random` failed with this `errno`.
     Random(i32)
+    /// `create` found a directory at the path.
+    AlreadyExists
+    /// `open`, `list` or a relative operation found no directory at the path.
+    DoesNotExist
+    /// The directory was created with another layer than the one asked for.
+    IncompatibleLayer
+    /// The root directory holds the layer's metadata: it cannot be opened or created.
+    CannotOpenRoot
+    /// The directory layer's keys were written by a newer version (major, minor, patch): it
+    /// cannot be read when the major version is newer, nor written when the minor version is.
+    VersionTooNew(u32, u32, u32)
+    /// The prefix the allocator gave out already holds keys, written outside the directory layer.
+    PrefixNotEmpty
+    /// The prefix the allocator gave out overlaps the prefix of another directory.
+    PrefixInUse
+    /// The path goes through a directory partition, which this version does not open yet.
+    PartitionUnsupported
 }
 
 /// Run `body` in a transaction and commit it, retrying FoundationDB errors as `fdb.Database.run`
