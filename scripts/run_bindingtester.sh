@@ -17,9 +17,11 @@
 #
 # Environment:
 #   BINDINGTESTER_TESTS  The tests of a round, separated by spaces (default: "tuple api
-#                        api_concurrent"). Known: tuple, api, api_concurrent, directory,
-#                        directory_snapshot, directory_hca. The directory tests need the
-#                        directory instructions of the tester (#26).
+#                        api_concurrent tuple_older api_older"). Known: tuple, api,
+#                        api_concurrent, tuple_older, api_older (tuple and api at an older API
+#                        version the seed picks, #73), directory, directory_snapshot,
+#                        directory_hca. The directory tests need the directory
+#                        instructions of the tester (#26).
 #   BINDINGTESTER_SEED   Base seed. When set, iteration i, test k of a round uses seed
 #                        BINDINGTESTER_SEED + 10 * i + k, so the run is reproducible
 #                        (concurrent tests still depend on scheduling). Parallel jobs give
@@ -38,13 +40,16 @@
 set -uo pipefail
 
 api=740
+# Older API versions the client supports (#73), for tuple_older and api_older: the oldest, 520,
+# and the first of each release line since.
+older=(520 610 620 630 700 710 720 730)
 root=$(pwd)
 fdb_dir="$root/target/foundationdb"
 if [ ! -x "$root/target/bt-venv/bin/python" ] || [ ! -d "$fdb_dir/bindings/bindingtester" ]; then
   echo "run scripts/setup_bindingtester.sh first" >&2
   exit 1
 fi
-read -r -a tests <<< "${BINDINGTESTER_TESTS:-tuple api api_concurrent}"
+read -r -a tests <<< "${BINDINGTESTER_TESTS:-tuple api api_concurrent tuple_older api_older}"
 max_failures=${BINDINGTESTER_MAX_FAILURES:-10}
 trace=""
 if [ -n "${BINDINGTESTER_TRACE:-}" ]; then
@@ -132,9 +137,12 @@ round_test() {
   # A multiplicative hash, so that the consecutive seeds of BINDINGTESTER_SEED still spread.
   local h=$((seed * 1103515245 % 4294967296))
   local ops=$((100 + h / 65536 % 1901)) machines=$((2 + h / 2048 % 9)) hca_machines=$((1 + h / 2048 % 10))
+  local old=${older[$((h / 256 % ${#older[@]}))]}
   case "$name" in
     tuple) run_test --num-ops "$ops" --api-version $api --test-name tuple --compare python --seed "$seed" ;;
     api) run_test --num-ops "$ops" --api-version $api --test-name api --compare python --seed "$seed" ;;
+    tuple_older) run_test --num-ops "$ops" --api-version "$old" --test-name tuple --compare python --seed "$seed" ;;
+    api_older) run_test --num-ops "$ops" --api-version "$old" --test-name api --compare python --seed "$seed" ;;
     api_concurrent) run_test --num-ops "$ops" --api-version $api --test-name api --concurrency "$machines" --seed "$seed" ;;
     directory) run_test --num-ops "$ops" --api-version $api --test-name directory --no-directory-snapshot-ops --compare python --seed "$seed" ;;
     directory_snapshot) run_test --num-ops "$ops" --api-version $api --test-name directory --compare python --seed "$seed" ;;
@@ -145,7 +153,7 @@ round_test() {
 
 for name in "${tests[@]}"; do
   case "$name" in
-    tuple | api | api_concurrent | directory | directory_snapshot | directory_hca) ;;
+    tuple | api | api_concurrent | tuple_older | api_older | directory | directory_snapshot | directory_hca) ;;
     *)
       echo "unknown test '$name' in BINDINGTESTER_TESTS" >&2
       exit 2

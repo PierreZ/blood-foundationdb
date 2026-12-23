@@ -26,6 +26,25 @@ does not link it: it loads it the first time it boots, from `FDB_LIBRARY_PATH` w
 else by name through those paths, like the Python bindings. Code that never talks to a cluster
 runs without it.
 
+## Supported versions
+
+The client embeds the headers of FoundationDB 7.4 and runs with any `libfdb_c` from 7.1 on. Like
+the official bindings, the API version is chosen at run time: `fdb.boot()` selects 740, or the
+library's maximum when it is older (730 with a 7.3 library), and `fdb.boot_with_version(v)`
+selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
+
+| `libfdb_c` | Status | Missing |
+|---|---|---|
+| 7.4 | tested in CI (tests, bindingtester) | |
+| 7.3 | tested in CI (tests) | |
+| 7.2 | not tested (no cluster packaged) | `Database.get_client_status` |
+| 7.1 | tested in CI (tests) | `Database.get_client_status` |
+
+An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
+A cluster of another release than the library's is reached through the multi-version client
+(`FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`). The bindingtester runs at API 740 and, in
+turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
+
 ## Layout
 
 | Path | Package | What |
@@ -34,7 +53,7 @@ runs without it.
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial` | Small programs that show the client. |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `transfer` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -66,7 +85,13 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `db.run` retries the closure and the commit on retryable errors. The closure returns a `Result`
 (`try { ... }`), because Blood cannot forward a callback's failures to a concrete `fails` row and
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
-body that only writes.
+body that only writes. A body that returns `.Err` commits nothing.
+
+A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
+that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
+`transact` retries those, and stops on any other error without committing, as Python and Java
+do on an exception (`examples/transfer`). It is the one retry loop: `run`, `write`,
+`fdb.directory.run` and `fdb.recipes.run` call it.
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
@@ -136,9 +161,12 @@ blood run table.main
 blood run documents.main
 blood run vector.main
 blood run spatial.main
+blood run transfer.main
 ```
 
-The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
+The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and
+`nix develop .#fdb71` give the same shell over FoundationDB 7.3 or 7.1; start the cluster in a
+fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs to one release.
 
 ### Sanitizers
 

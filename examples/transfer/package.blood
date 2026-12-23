@@ -1,0 +1,11 @@
+/// Move money between accounts, refusing an overdraft with an error of its own.
+Package {
+    name: "transfer"
+    version: "0.1.0"
+    src: "."
+    entry: "transfer.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}

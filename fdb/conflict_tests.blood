@@ -204,7 +204,10 @@ priv fn range_conflicts() needs { Sys } fails { Error } {
     expect_conflict(db, s, .RangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "d")), false, "first row of [b, z), other inserts d")?
     // Reverse with limit 1 read from the last row (g) to the end.
     expect_conflict(db, s, .ReverseRangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "h")), true, "last row of [b, z), other inserts h")?
-    expect_conflict(db, s, .ReverseRangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "d")), false, "last row of [b, z), other inserts d")?
+    // libfdb_c 7.1 adds a wider read conflict range here, which conflicts with d too: a needless
+    // conflict, not a missed one. 7.3 and 7.4 do not (7.2 has no cluster to check against).
+    let wider = max_api_version() < 730
+    expect_conflict(db, s, .ReverseRangeLimit(b.clone(), k(s, "z"), 1), .Set(k(s, "d")), wider, "last row of [b, z), other inserts d")?
     // A versionstamped key under the read range conflicts once its key is known, at commit.
     let stamped = s.sub([fdb.tuple.Element.str("stamped")])
     let (sb, se) = stamped.range([])

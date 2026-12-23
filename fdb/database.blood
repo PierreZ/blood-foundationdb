@@ -26,9 +26,10 @@ pub fn Database.set_option(db: Database, option: i32, value: [u8]) needs { Sys }
     Sys.database_set_option(db.raw, option, value)?
 }
 
-/// The client's status report, a JSON document (API version 730 and later).
-pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } {
-    KeyFuture { raw: Sys.database_get_client_status(db.raw) }
+/// The client's status report, a JSON document. Fails with `unsupported_operation` (2108) when
+/// libfdb_c is older than 7.2, and on `Sys.Memory`, whose future fails with it.
+pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } fails { Error } {
+    KeyFuture { raw: Sys.database_get_client_status(db.raw)? }
 }
 
 /// A new transaction, for callers that drive it themselves. Most code wants `run`.
@@ -41,7 +42,9 @@ pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fa
 /// the database through `tr`.
 ///
 /// `body` returns a `Result` (write `try { ... }`): Blood cannot forward a callback's failures
-/// to a concrete `fails` row, and `run` must see FoundationDB errors to retry them.
+/// to a concrete `fails` row, and `run` must see FoundationDB errors to retry them. A body that
+/// returns `.Err` commits nothing: `run` retries the error when it is retryable and fails with it
+/// otherwise. For a body that fails with an error type of its own, use `transact`.
 ///
 /// A commit can land and still fail with an error for which `Error.is_maybe_committed` is true,
 /// such as `commit_unknown_result` (1021). `run` retries it, so `body` may be applied twice:
@@ -50,28 +53,78 @@ pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fa
 /// that ran out), `run` starts no new attempt; a commit in flight then fails with
 /// `commit_unknown_result`, since it usually lands (`CommitFuture`).
 pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>) -> T needs { Sys } fails { Error } {
-    let tr = db.create_transaction()?
+    match db.transact(body) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// `run` for a body that fails with an error type of the caller's, `E`, which holds FoundationDB
+/// errors (`Failure`). This is the one retry loop: `run`, `write`, `fdb.directory.run` and
+/// `fdb.recipes.run` call it.
+///
+/// - A FoundationDB error, from `body` (`E.to_fdb` gives it) or from the commit, is retried as
+///   `run` retries it; when it is not retryable, `transact` returns it as `E.from_fdb(e)`.
+/// - Any other error of `body` (`E.to_fdb` gives `None`) is the caller's: nothing is committed,
+///   there is no new attempt, and `transact` returns it. Like an exception in Python or Java, or
+///   `FdbBindingError::CustomError` in Rust.
+///
+/// It returns a `Result` rather than failing with `E`: in Blood 0.0.20 a function cannot name a
+/// type parameter in its `fails` row. What `run` says about commits that may have landed and
+/// about cancellation holds here too.
+///
+/// ```blood
+/// enum AppError { Fdb(fdb.Error), Overdrawn }
+/// impl fdb.Failure for AppError { ... }
+///
+/// let r = db.transact { mut tr => try {
+///     let balance = read_balance(tr)?   // fails with AppError.Fdb on a FoundationDB error
+///     if balance < amount { fail AppError.Overdrawn }
+///     write_balance(tr, balance - amount)
+/// } }
+/// ```
+pub fn Database.transact<T, E: Failure>(db: Database, body: (mut Transaction) -> Result<T, E>) -> Result<T, E> needs { Sys } {
+    let created: Result<Transaction, Error> = try db.create_transaction()
+    let tr = match created {
+        .Ok(tr) => tr,
+        .Err(e) => return .Err(E.from_fdb(e)),
+    }
     defer tr.close()
     loop {
         match body(mut tr) {
             .Ok(v) => {
                 let committed: Result<(), Error> = try tr.commit()
-                if committed is .Err(e) { tr.on_commit_error(e)? } else { return v }
+                let .Err(e) = committed else { return .Ok(v) }
+                let retried: Result<(), Error> = try tr.on_commit_error(e)
+                if retried is .Err(next) { return .Err(E.from_fdb(next)) }
             }
-            .Err(e) => tr.on_error(e)?,
+            .Err(e) => {
+                let .Some(f) = e.to_fdb() else { return .Err(e) }
+                let retried: Result<(), Error> = try tr.on_error(f)
+                if retried is .Err(next) { return .Err(E.from_fdb(next)) }
+            }
         }
     }
+}
+
+/// An error type for `Database.transact`: one that holds FoundationDB errors, so that the retry
+/// loop can tell them from the caller's own errors and retry them.
+pub trait Failure {
+    /// The error that stands for the FoundationDB error `e`.
+    fn from_fdb(e: Error) -> Self;
+    /// The FoundationDB error `f` holds, or `None` when `f` is an error of the caller's.
+    fn to_fdb(f: Self) -> Option<Error>;
+}
+
+/// `Error` is its own `Failure`: `run` is `transact` with `E = Error`.
+impl Failure for Error {
+    fn from_fdb(e: Error) -> Error { e }
+    fn to_fdb(f: Error) -> Option<Error> { .Some(f) }
 }
 
 /// `run` for a body that only writes, and so cannot fail: `db.write { mut tr => tr.set(k, v) }`.
 /// What `run` says about commits that may have landed and about cancellation holds here too.
 pub fn Database.write(db: Database, body: (mut Transaction) -> ()) needs { Sys } fails { Error } {
-    let tr = db.create_transaction()?
-    defer tr.close()
-    loop {
-        body(mut tr)
-        let committed: Result<(), Error> = try tr.commit()
-        let .Err(e) = committed else { return }
-        tr.on_commit_error(e)?
-    }
+    let r: Result<(), Error> = db.transact { mut tr => .Ok(body(mut tr)) }
+    if r is .Err(e) { fail e }
 }
