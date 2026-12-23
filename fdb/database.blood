@@ -84,6 +84,61 @@ pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>
 /// } }
 /// ```
 pub fn Database.transact<T, E: Failure>(db: Database, body: (mut Transaction) -> Result<T, E>) -> Result<T, E> needs { Sys } {
+    let r = db.transact_with(body) { move _v => () }
+    match r {
+        .Ok(c) => .Ok(c.value),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// What `transact_with` and `run_with` return: the value of the body's attempt that committed,
+/// and the version that commit wrote at (`Transaction.get_committed_version`: -1 when the
+/// transaction wrote nothing, since a read-only transaction commits nothing).
+pub struct Committed<T> {
+    value: T
+    version: i64
+}
+
+/// `transact` for a body whose value can't simply be dropped, such as a watch or a versionstamp
+/// future, and that also gives the commit version (`Committed`).
+///
+/// Each attempt that does not commit (its commit failed, or the retry loop gave up after it)
+/// hands its value to `abandon`, which ends it: `fdb.UnitFuture.cancel` for a watch,
+/// `fdb.KeyFuture.cancel` for a versionstamp, a function of the caller's for a struct of them. So
+/// only the value of the attempt that committed reaches the caller. A body that returns `.Err`
+/// has no value to abandon.
+///
+/// Blood traits are pure and cannot cancel a future (it needs `Sys`), so the bound on `T` of
+/// `transact` and `run` cannot be relaxed to linear values; `abandon` stands in for it.
+///
+/// A watch made in the body:
+/// - starts watching only once its transaction commits: in an attempt that does not commit, it
+///   would fail (`transaction_cancelled` or `operation_cancelled`), which is why it is abandoned;
+/// - outlives the transaction (and `transact_with` closes the transaction before it returns);
+/// - fires once the key no longer holds the value it had when the transaction committed (its own
+///   write included; a write of the same value may fire it too), and fails when it is cancelled,
+///   when its database is closed, or with `too_many_watches` (1032) past the database's limit
+///   (10,000 by default).
+///
+/// A versionstamp future from `tr.get_versionstamp()` is ready once the commit is, so it can be
+/// waited right away.
+///
+/// ```blood
+/// linear struct Look { seen: Option<Vec<u8>>, watch: fdb.UnitFuture }
+/// fn Look.abandon(move l: Look) needs { fdb.Sys } { let Look { seen: _, watch } = l; watch.cancel() }
+///
+/// let c = db.run_with({ mut tr => try {
+///     Look { seen: tr.get(key)?, watch: tr.watch(key) }
+/// } }, Look.abandon)?
+/// let fdb.Committed { value, version } = c
+/// let Look { seen, watch } = value
+/// watch.wait()?   // returns once `key` no longer holds `seen` (examples/watch)
+/// ```
+pub fn Database.transact_with<T: ?Discard, E: Failure>(
+    db: Database,
+    body: (mut Transaction) -> Result<T, E>,
+    abandon: (move T) -> (),
+) -> Result<Committed<T>, E> needs { Sys } {
     let created: Result<Transaction, Error> = try db.create_transaction()
     let tr = match created {
         .Ok(tr) => tr,
@@ -94,7 +149,13 @@ pub fn Database.transact<T, E: Failure>(db: Database, body: (mut Transaction) ->
         match body(mut tr) {
             .Ok(v) => {
                 let committed: Result<(), Error> = try tr.commit()
-                let .Err(e) = committed else { return .Ok(v) }
+                let .Err(e) = committed else {
+                    // A successful commit always has a version; -1 if it wrote nothing.
+                    let read: Result<i64, Error> = try tr.get_committed_version()
+                    let version = match read { .Ok(n) => n, .Err(_) => -1 }
+                    return .Ok(Committed { value: v, version })
+                }
+                abandon(v)
                 let retried: Result<(), Error> = try tr.on_commit_error(e)
                 if retried is .Err(next) { return .Err(E.from_fdb(next)) }
             }
@@ -104,6 +165,26 @@ pub fn Database.transact<T, E: Failure>(db: Database, body: (mut Transaction) ->
                 if retried is .Err(next) { return .Err(E.from_fdb(next)) }
             }
         }
+    }
+}
+
+/// `run` for a body whose value can't simply be dropped, as `transact_with` describes: each
+/// attempt that does not commit hands its value to `abandon`, and the caller gets the value of
+/// the one that committed, with the commit version.
+///
+/// ```blood
+/// let c = db.run_with({ mut tr => .Ok(tr.watch(key)) }, fdb.UnitFuture.cancel)?
+/// let fdb.Committed { value, version: _ } = c
+/// value.wait()?
+/// ```
+pub fn Database.run_with<T: ?Discard>(
+    db: Database,
+    body: (mut Transaction) -> Result<T, Error>,
+    abandon: (move T) -> (),
+) -> Committed<T> needs { Sys } fails { Error } {
+    match db.transact_with(body, abandon) {
+        .Ok(c) => c,
+        .Err(e) => fail e,
     }
 }
 
