@@ -1,0 +1,161 @@
+namespace fdb.recipes
+
+/// A multimap for one test, cleared before it starts.
+priv fn mm_fresh_multimap(db: fdb.Database, name: str) -> Multimap needs { fdb.Sys } fails { fdb.Error } {
+    let m = Multimap.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("multimap"), fdb.tuple.Element.str(name)]))
+    db.write { mut tr => m.clear(tr) }?
+    m
+}
+
+priv fn mm_s(text: str) -> fdb.tuple.Element { fdb.tuple.Element.str(text) }
+
+priv fn mm_add_n(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element, n: u64) needs { fdb.Sys } fails { fdb.Error } {
+    db.write { mut tr =>
+        for _ in 0..n { m.add(tr, index, value) }
+    }?
+}
+
+priv fn mm_subtract(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { m.subtract(tr, index, value)? } }?
+}
+
+priv fn mm_counts(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<Counted> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { m.counts(tr, index)? } }?
+}
+
+priv fn mm_count(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { m.count(tr, index, value)? } }?
+}
+
+priv fn mm_contains(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> bool needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { m.contains(tr, index, value)? } }?
+}
+
+priv fn mm_values(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { m.get(tr, index)? } }?
+}
+
+/// How many keys the multimap holds, all indexes together.
+priv fn mm_key_count(db: fdb.Database, m: Multimap) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = m.space.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+    rows.len()
+}
+
+test "multimap: an empty multimap has no values" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "empty")?
+        assert mm_values(db, m, mm_s("fruit"))?.len() == 0
+        assert mm_count(db, m, mm_s("fruit"), mm_s("apple"))? == 0
+        assert !mm_contains(db, m, mm_s("fruit"), mm_s("apple"))?
+        assert mm_subtract(db, m, mm_s("fruit"), mm_s("apple"))? == 0
+        assert mm_key_count(db, m)? == 0
+    }
+}
+
+test "multimap: add counts each value of an index" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "add")?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("pear"), 1)?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("apple"), 3)?
+        mm_add_n(db, m, mm_s("fruit"), .Int(7), 2)?
+        mm_add_n(db, m, mm_s("veg"), mm_s("leek"), 1)?
+        // Tuple order: strings sort before integers (type code 0x02 before 0x15).
+        let got = mm_counts(db, m, mm_s("fruit"))?
+        assert got.len() == 3
+        assert got[0].value == mm_s("apple") && got[0].count == 3
+        assert got[1].value == mm_s("pear") && got[1].count == 1
+        assert got[2].value == .Int(7) && got[2].count == 2
+        let vs = mm_values(db, m, mm_s("fruit"))?
+        assert vs.len() == 3 && vs[0] == mm_s("apple") && vs[2] == .Int(7)
+        assert mm_count(db, m, mm_s("fruit"), mm_s("apple"))? == 3
+        assert mm_contains(db, m, mm_s("veg"), mm_s("leek"))?
+        assert !mm_contains(db, m, mm_s("veg"), mm_s("apple"))?
+        // One key per (index, value) pair, however many times it was added.
+        assert mm_key_count(db, m)? == 4
+    }
+}
+
+test "multimap: subtract decrements and clears the last one" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "subtract")?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("apple"), 2)?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("pear"), 1)?
+        assert mm_subtract(db, m, mm_s("fruit"), mm_s("apple"))? == 1
+        assert mm_count(db, m, mm_s("fruit"), mm_s("apple"))? == 1
+        assert mm_subtract(db, m, mm_s("fruit"), mm_s("apple"))? == 0
+        assert !mm_contains(db, m, mm_s("fruit"), mm_s("apple"))?
+        // The key is gone, not left at 0.
+        assert mm_key_count(db, m)? == 1
+        assert mm_subtract(db, m, mm_s("fruit"), mm_s("apple"))? == 0
+        assert mm_key_count(db, m)? == 1
+    }
+}
+
+test "multimap: clear_index removes one index only" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "clear")?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("apple"), 2)?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("pear"), 1)?
+        mm_add_n(db, m, mm_s("veg"), mm_s("leek"), 1)?
+        db.write { mut tr => m.clear_index(tr, mm_s("fruit")) }?
+        assert mm_values(db, m, mm_s("fruit"))?.len() == 0
+        assert mm_count(db, m, mm_s("veg"), mm_s("leek"))? == 1
+        db.write { mut tr => m.clear(tr) }?
+        assert mm_key_count(db, m)? == 0
+    }
+}
+
+test "multimap: concurrent adds do not conflict, a subtract does" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "conflicts")?
+        mm_add_n(db, m, mm_s("fruit"), mm_s("apple"), 2)?
+
+        // Two adds of the same value from transactions that overlap in time: both commit.
+        let a = db.create_transaction()?
+        defer a.close()
+        let b = db.create_transaction()?
+        defer b.close()
+        a.get_read_version()?
+        b.get_read_version()?
+        m.add(a, mm_s("fruit"), mm_s("apple"))
+        m.add(b, mm_s("fruit"), mm_s("apple"))
+        a.commit()?
+        b.commit()?
+        assert mm_count(db, m, mm_s("fruit"), mm_s("apple"))? == 4
+
+        // A subtract reads the count, so another writer committing first makes it conflict.
+        let c = db.create_transaction()?
+        defer c.close()
+        let left: Result<u64, Error> = try m.subtract(c, mm_s("fruit"), mm_s("apple"))
+        assert left is .Ok(3)
+        mm_add_n(db, m, mm_s("fruit"), mm_s("apple"), 1)?
+        let committed: Result<(), fdb.Error> = try c.commit()
+        assert committed is .Err(fdb.Error { code: 1020 })
+        assert mm_count(db, m, mm_s("fruit"), mm_s("apple"))? == 5
+    }
+}
+
+test "multimap: a count that is not 8 bytes is invalid data" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let m = mm_fresh_multimap(db, "invalid")?
+        let stray = m.space.pack([mm_s("fruit"), mm_s("apple")])
+        db.write { mut tr => tr.set(stray.view_of(), std.bytes.of_str("x").view_of()) }?
+        let got: Result<u64, Error> = try mm_count(db, m, mm_s("fruit"), mm_s("apple"))
+        assert got is .Err(.InvalidData)
+        let all: Result<Vec<Counted>, Error> = try mm_counts(db, m, mm_s("fruit"))
+        assert all is .Err(.InvalidData)
+    }
+}
