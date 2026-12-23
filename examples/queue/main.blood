@@ -10,7 +10,7 @@
 namespace queue
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -36,7 +36,7 @@ priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
 priv const PRODUCERS: [str; 3] = ["alice", "bob", "carol"]
 priv const JOBS_EACH: u64 = 4
 
-priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks, std.sys.Poll } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 
@@ -88,7 +88,7 @@ priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails {
 }
 
 /// Enqueue `JOBS_EACH` jobs named after `who`.
-priv fn produce(db: fdb.Database, q: fdb.recipes.Queue, who: str) needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+priv fn produce(db: fdb.Database, q: fdb.recipes.Queue, who: str) needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.recipes.Error } {
     for n in 1..JOBS_EACH + 1 {
         let job = std.bytes.of_str("$who-$n")
         fdb.recipes.run(db) { mut tr => try { q.enqueue(tr, job.view_of())? } }?
@@ -96,7 +96,7 @@ priv fn produce(db: fdb.Database, q: fdb.recipes.Queue, who: str) needs { fdb.Sy
 }
 
 /// Dequeue until the queue is empty.
-priv fn consume(db: fdb.Database, q: fdb.recipes.Queue) -> Vec<str> needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn consume(db: fdb.Database, q: fdb.recipes.Queue) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
     let jobs: Vec<str> = []
     loop {
         let next = fdb.recipes.run(db) { mut tr => try { q.dequeue(tr)? } }?
@@ -121,6 +121,6 @@ priv fn hex(b: [u8]) -> str {
 }
 
 /// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
-priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
     tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
