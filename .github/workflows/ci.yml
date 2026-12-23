@@ -39,6 +39,8 @@ jobs:
         run: nix develop -c scripts/exit_check.sh 20
       - name: Boot and stop
         run: nix develop -c scripts/boot_check.sh
+      - name: Out of descriptors
+        run: nix develop -c scripts/descriptor_check.sh 5
       - name: Examples
         run: |
           nix develop -c blood run hello.main

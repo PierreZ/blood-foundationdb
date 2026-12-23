@@ -35,7 +35,7 @@ runs without it.
 | `directory/` | `fdb.directory` | The directory layer, in progress: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, `DirectorySubspace`, and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector (#45 tracks the rest). |
 | `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector` | Small programs that show the client. |
-| `checks/` | `exit_without_stop`, `boot_stop` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`). |
+| `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
 
@@ -79,7 +79,9 @@ operation and fails with `operation_cancelled` (1101). A commit is the exception
 sent cannot be taken back and usually lands, so its interrupted wait fails with
 `commit_unknown_result` (1021), for which `is_maybe_committed()` is true, and a cancelled `run`
 or `write` starts no new attempt. As in every binding, a body that `run` may apply twice should
-be idempotent.
+be idempotent. A wait takes two descriptors while it is parked; when the process has none left,
+it blocks its thread until the future is ready instead of failing, and such a wait cannot be
+cancelled.
 
 ## Testing without a cluster
 
