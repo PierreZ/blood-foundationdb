@@ -1,0 +1,151 @@
+namespace fdb.directory
+
+/// A subspace for one test, cleared before it starts.
+priv fn fresh(db: fdb.Database, name: str) -> fdb.tuple.Subspace needs { fdb.Sys } fails { fdb.Error } {
+    let s = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("hca"), fdb.tuple.Element.str(name)])
+    let (b, e) = s.range([])
+    db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
+    s
+}
+
+/// `n` allocations, each in its own transaction.
+priv fn allocate_many(db: fdb.Database, hca: HighContentionAllocator, n: u64) -> Vec<i64> needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let out: Vec<i64> = []
+    for _ in 0..n {
+        out.push(run(db) { mut tr => try { hca.allocate_int(tr)? } }?)
+    }
+    out
+}
+
+priv fn all_distinct(xs: [i64]) -> bool {
+    let seen: Set<i64> = Set.new()
+    for x in xs {
+        if !seen.insert(x) { return false }
+    }
+    true
+}
+
+test "sequential allocations are unique and short" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let hca = HighContentionAllocator.new(fresh(db, "sequential")?)
+        let got = allocate_many(db, hca, 500)?
+        assert all_distinct(got.view_of())
+        // Four windows of 64 hold 4 * 31 allocations, the rest fit in the first window of 1024.
+        for n in got {
+            assert n >= 0 && n < 256 + 1024
+        }
+        let prefix = run(db) { mut tr => try { hca.allocate(tr)? } }?
+        assert prefix.len() <= 3
+        assert window_size(0) == 64
+        assert window_size(254) == 64
+        assert window_size(255) == 1024
+        assert window_size(65534) == 1024
+        assert window_size(65535) == 8192
+    }
+}
+
+test "allocations in one transaction are unique" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let hca = HighContentionAllocator.new(fresh(db, "one-transaction")?)
+        let got = run(db) { mut tr =>
+            try {
+                let out: Vec<i64> = []
+                for _ in 0..100 { out.push(hca.allocate_int(tr)?) }
+                out
+            }
+        }?
+        assert got.len() == 100
+        assert all_distinct(got.view_of())
+    }
+}
+
+test "concurrent transactions never get the same integer" {
+    provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let hca = HighContentionAllocator.new(fresh(db, "concurrent")?)
+        let workers: Vec<u64> = [i for i in 0..8]
+        let per_worker = std.tasks.par_map(workers.view_of()) { _ =>
+            try allocate_many(db, hca, 40)
+        }
+        let all: Vec<i64> = []
+        for r in per_worker {
+            let .Ok(got) = r else { fail Error.InvalidMetadata }
+            for n in got { all.push(n) }
+        }
+        assert all.len() == 320
+        assert all_distinct(all.view_of())
+    }
+}
+
+test "the stored layout matches the other bindings" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "layout")?
+        let hca = HighContentionAllocator.new(s)
+        let n = run(db) { mut tr => try { hca.allocate_int(tr)? } }?
+        assert n >= 0 && n < 64
+        let (b, e) = s.range([])
+        let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+        assert rows.len() == 2
+        assert rows[0].key == s.pack([.Int(0), .Int(0)])
+        assert rows[0].value == [1u8, 0, 0, 0, 0, 0, 0, 0]
+        assert rows[1].key == s.pack([.Int(1), .Int(n)])
+        assert rows[1].value.is_empty()
+    }
+}
+
+test "advancing the window clears the older counters and markers" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "advance")?
+        let hca = HighContentionAllocator.new(s)
+        // The 32nd allocation finds the first window half full and moves to the next one.
+        let got = allocate_many(db, hca, 40)?
+        assert all_distinct(got.view_of())
+        for i in 0..31 { assert got[i] < 64 }
+        for i in 31..40 { assert got[i] >= 64 && got[i] < 128 }
+        let (cb, ce) = s.range([.Int(0)])
+        let counters = db.run { mut tr => try { tr.get_range_keys(cb.view_of(), ce.view_of(), fdb.RangeOptions {})? } }?
+        assert counters.len() == 1
+        assert counters[0].key == s.pack([.Int(0), .Int(64)])
+        assert counters[0].value == [9u8, 0, 0, 0, 0, 0, 0, 0]
+        let (rb, re) = s.range([.Int(1)])
+        let markers = db.run { mut tr => try { tr.get_range_keys(rb.view_of(), re.view_of(), fdb.RangeOptions {})? } }?
+        assert markers.len() == 9
+        assert markers[0].key >= s.pack([.Int(1), .Int(64)])
+    }
+}
+
+test "a fixed random source gives a known sequence" {
+    provide { fdb.Sys, std.sys.Random.Fixed } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let first = allocate_many(db, HighContentionAllocator.new(fresh(db, "fixed-a")?), 6)?
+        let second = allocate_many(db, HighContentionAllocator.new(fresh(db, "fixed-b")?), 6)?
+        assert first == second
+        assert all_distinct(first.view_of())
+        // `Fixed` seeds every call with the same stream: each allocation tries the integers the
+        // earlier ones took before it finds a free one.
+        assert first == [19i64, 43, 39, 62, 38, 54]
+    }
+}
+
+test "corrupt counters are reported, not trusted" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "corrupt")?
+        // A window start that is not an integer.
+        db.write { mut tr => tr.set(s.pack([.Int(0), .Bool(true)]).view_of(), [1u8, 0, 0, 0, 0, 0, 0, 0]) }?
+        let hca = HighContentionAllocator.new(s)
+        let got = try run(db) { mut tr => try { hca.allocate_int(tr)? } }
+        assert got.err() == .Some(.InvalidMetadata)
+    }
+}
