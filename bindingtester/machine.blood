@@ -1,21 +1,28 @@
 /// One stack machine: reads its instructions under a prefix and runs them.
 namespace bindingtester
 
-/// The transactions of the tester, by name. Shared by every machine of the process.
+/// The transactions of the tester, by name. Shared by every machine of the process, under the
+/// lock of [[Machines]]: each transaction is behind its own lock, so a machine holds the map's
+/// lock only to find one, and machines on different transactions run at the same time.
 pub linear struct TrMap {
     priv names: Vec<Vec<u8>>
-    priv trs: Vec<fdb.Transaction>
+    priv trs: Vec<Shared<Mutex<fdb.Transaction>>>
 }
 
 pub fn TrMap.new() -> TrMap {
     TrMap { names: [], trs: Vec.new_linear() }
 }
 
-/// Close every transaction.
+/// Close every transaction (or let the machines that still use one close it).
 pub fn TrMap.close(move m: TrMap) needs { fdb.Sys } {
     let TrMap { names, trs } = m
     let _ = names
-    trs.drain_with { move tr => tr.close() }
+    trs.drain_with { move tr => release_tr(move tr) }
+}
+
+/// Give back a reference to a transaction of the map. The last one closes it.
+pub fn release_tr(move tr: Shared<Mutex<fdb.Transaction>>) needs { fdb.Sys } {
+    Shared.release_mutex_with(move tr) { move t => t.close() }
 }
 
 priv fn TrMap.index(m: TrMap, name: [u8]) -> Option<u64> {
@@ -25,24 +32,27 @@ priv fn TrMap.index(m: TrMap, name: [u8]) -> Option<u64> {
     .None
 }
 
-/// Store a new transaction under `name`, replacing (and closing) the one there.
-pub fn TrMap.replace(mut m: TrMap, name: [u8], move tr: fdb.Transaction) needs { fdb.Sys } {
+/// Store a new transaction under `name`, replacing the one there.
+pub fn TrMap.renew(mut m: TrMap, db: fdb.Database, name: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+    let tr = Shared.new_mutex(move db.create_transaction()?)
     if m.index(name) is .Some(i) {
-        let old = m.trs.remove(i) catch { NotFound { .. } => { tr.close(); return } }
-        old.close()
+        let old = m.trs.remove(i) catch { NotFound { .. } => { release_tr(move tr); return } }
+        release_tr(move old)
         let _ = m.names.remove(i) ?? []
     }
     m.names.push(name.to_vec())
     m.trs.push_linear(move tr)
 }
 
-/// Make sure `name` has a transaction.
-pub fn TrMap.ensure(mut m: TrMap, db: fdb.Database, name: [u8]) needs { fdb.Sys } fails { fdb.Error } {
-    if m.index(name).is_none() {
-        let tr = db.create_transaction()?
-        m.names.push(name.to_vec())
-        m.trs.push_linear(move tr)
-    }
+/// The transaction under `name`, created if there is none: a new reference to it, to give back
+/// with [[release_tr]].
+pub fn TrMap.get(mut m: TrMap, db: fdb.Database, name: [u8]) -> Shared<Mutex<fdb.Transaction>> needs { fdb.Sys } fails { fdb.Error } {
+    if m.index(name) is .Some(i) { return m.trs[i].share() }
+    let tr = Shared.new_mutex(move db.create_transaction()?)
+    let shared = tr.share()
+    m.names.push(name.to_vec())
+    m.trs.push_linear(move tr)
+    shared
 }
 
 /// The state of one stack machine. `linear` for its stack: end it with `close`.
@@ -63,16 +73,17 @@ pub fn Machine.close(move m: Machine) needs { fdb.Sys } {
 priv const RESULT_NOT_PRESENT: str = "RESULT_NOT_PRESENT"
 
 /// Run the machine of `prefix` to the end of its instructions.
-pub fn run_machine(db: fdb.Database, prefix: [u8], mut trs: TrMap) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+pub fn run_machine(db: fdb.Database, prefix: [u8], ms: Machines) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let (begin, end) = fdb.tuple.range([.Bytes(prefix.to_vec())])
     let instructions = db.run { mut tr => try { tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})? } }?
     let m = Machine { prefix: prefix.to_vec(), stack: Stack.new(), tr_name: prefix.to_vec() }
     defer m.close()
     for idx in 0..instructions.len() {
+        if ms.failed() { return }
         let op_tuple = fdb.tuple.unpack(instructions[idx].value.view_of()) catch {
             fdb.tuple.Error { msg } => fail Fatal { msg: "instruction $idx: $msg" }
         }
-        let outcome = try { step(db, mut m, mut trs, idx, op_tuple)? } catch {
+        let outcome = try { step(db, mut m, ms, idx, op_tuple)? } catch {
             fdb.Error { code } => .Some(code),
             _ => ?,
         }
@@ -105,20 +116,19 @@ priv fn parse_op(t: [fdb.tuple.Element]) -> Op fails { Fatal } {
 }
 
 /// Run one instruction. Returns `.None`; FoundationDB errors fail, and `run_machine` pushes them.
-priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys } fails { fdb.Error, Fatal } {
+priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let op = parse_op(t.view_of())?
     let n = op.name
     if data_op(mut m, idx, n, t.view_of())? { return .None }
     if tuple_op(mut m, idx, n)? { return .None }
 
     if n == "NEW_TRANSACTION" {
-        let tr = db.create_transaction()?
-        trs.replace(m.tr_name.view_of(), move tr)
+        ms.renew_tr(db, m.tr_name.view_of())?
         return .None
     }
     if n == "USE_TRANSACTION" {
         m.tr_name = m.stack.pop_bytes()?
-        trs.ensure(db, m.tr_name.view_of())?
+        release_tr(move ms.tr(db, m.tr_name.view_of())?)
         return .None
     }
     if n == "LOG_STACK" {
@@ -133,7 +143,7 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
         db.run { mut tr =>
             try {
                 let rows = tr.get_range_keys(prefix.view_of(), end.view_of(), fdb.RangeOptions { limit: 1 })?
-                if rows.len() > 0 { fail fdb.Error { code: fdb.NOT_COMMITTED } }
+                if rows.len() > 0 && !ms.failed() { fail fdb.Error { code: fdb.NOT_COMMITTED } }
             }
         }?
         m.stack.push_str_bytes(idx, "WAITED_FOR_EMPTY")
@@ -146,7 +156,11 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
         }
         return .None
     }
-    if n == "START_THREAD" || n.starts_with("DIRECTORY_") {
+    if n == "START_THREAD" {
+        ms.start(m.stack.pop_bytes()?.view_of())?
+        return .None
+    }
+    if n.starts_with("DIRECTORY_") {
         fail Fatal { msg: "instruction $n is not supported yet" }
     }
 
@@ -154,9 +168,9 @@ priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<
         database_op(db, mut m, idx, n)?
         return .None
     }
-    trs.ensure(db, m.tr_name.view_of())?
-    let i = trs.index(m.tr_name.view_of()) ?? 0
-    transaction_op(trs.trs[i], mut m, idx, n, op.snapshot)?
+    let tr = ms.tr(db, m.tr_name.view_of())?
+    defer release_tr(tr)
+    Shared.with_mutex(tr) { t => transaction_op(t, mut m, idx, n, op.snapshot)? }
     .None
 }
 

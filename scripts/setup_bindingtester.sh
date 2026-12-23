@@ -39,6 +39,6 @@ sed -i.bak '/^testers\[.blood.\]/d' "$known"
 # Keyword arguments: release-7.4 has a tenants_enabled argument the others lack. Capabilities
 # widen as the bindingtester stages of the repository land.
 cat >> "$known" <<PY
-testers['blood'] = Tester('blood', '$tester', max_int_bits=2040, min_api_version=740, max_api_version=740, threads_enabled=False, types=COMMON_TYPES, directory_snapshot_ops_enabled=False)
+testers['blood'] = Tester('blood', '$tester', max_int_bits=2040, min_api_version=740, max_api_version=740, threads_enabled=True, types=COMMON_TYPES, directory_snapshot_ops_enabled=False)
 PY
 echo "bindingtester ready in $fdb_dir, tester $tester"

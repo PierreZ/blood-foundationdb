@@ -8,6 +8,7 @@ Package {
     version: "0.1.0"
     src: "."
     deps: [Dep { name: "fdb.tuple" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
     ffi: Ffi {
         symbols: ["bfdb_*"]
         linux: Link {

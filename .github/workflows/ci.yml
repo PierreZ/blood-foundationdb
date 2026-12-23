@@ -19,6 +19,8 @@ jobs:
           name: sakompella
       - name: Flake check
         run: nix flake check
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
       - name: Start FoundationDB
         run: |
           nix develop -c scripts/start-fdb.sh .fdb
@@ -44,6 +46,8 @@ jobs:
       - uses: cachix/cachix-action@v16
         with:
           name: sakompella
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
       - name: Start FoundationDB
         run: |
           nix develop -c scripts/start-fdb.sh .fdb

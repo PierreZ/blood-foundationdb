@@ -1,0 +1,108 @@
+/// Stack machines running at the same time (`START_THREAD`).
+///
+/// `fork` cannot take the linear `fdb.Database` (it is not `Shareable`), but a `parallel_for`
+/// worker borrows it. So the process starts a fixed set of workers up front, each looping on a
+/// queue of prefixes: `START_THREAD` queues one, and an idle worker runs that machine.
+///
+/// Futures block their OS thread inside `libfdb_c`, and a C call does not lend its `PoolTasks`
+/// slot, so machines waiting on each other (the scripted test's `WAIT_EMPTY`) could take every
+/// slot while a worker that would run the machine they wait for has not started. Every worker
+/// therefore starts, and parks on the queue, before the first machine runs: a parked worker gives
+/// its slot back, and wakes up without waiting for one. Callback futures (#4) will lift this.
+namespace bindingtester
+
+/// How many machines can run at once: the workers the process starts. The most `parallel_for`
+/// runs side by side. The bindingtester runs `--concurrency` plus one, or three (scripted).
+priv const MAX_MACHINES: u64 = 64
+
+/// What the machines of the process share. `linear`: end it with `close`.
+pub linear struct Machines {
+    /// Prefixes of machines to run.
+    priv queue: std.sync.Channel<Vec<u8>>
+    /// Counts the workers down as they start.
+    priv started: std.sync.Latch
+    /// Machines queued or running. The last one to end closes `queue`, which ends the workers.
+    priv live: std.sync.Atomic<u64>
+    /// Set by the first machine that fails: the others stop at their next instruction, as they
+    /// may wait on it forever (`WAIT_EMPTY`).
+    priv failed: std.sync.Atomic<bool>
+    /// What the first failed machine reports.
+    priv failure: Mutex<str>
+    pub trs: Mutex<TrMap>
+}
+
+priv fn Machines.new() -> Machines {
+    Machines {
+        queue: std.sync.Channel.unbounded()
+        started: std.sync.Latch.new(MAX_MACHINES)
+        live: std.sync.Atomic.new(0u64)
+        failed: std.sync.Atomic.new(false)
+        failure: Mutex.new("")
+        trs: Mutex.new(TrMap.new())
+    }
+}
+
+priv fn Machines.close(move ms: Machines) needs { fdb.Sys } {
+    let Machines { queue, started, live, failed, failure, trs } = ms
+    let _ = (started, std.sync.Atomic.into_inner(move live), std.sync.Atomic.into_inner(move failed), Mutex.into_inner(move failure))
+    std.sync.Channel.release(move queue)
+    Mutex.into_inner(move trs).close()
+}
+
+/// Run the machine of `prefix`, and every machine it starts, until all of them are done. Fails
+/// with what the first machine to fail reported.
+pub fn run_machines(db: fdb.Database, prefix: [u8]) needs { fdb.Sys, std.tasks.Tasks } fails { Fatal } {
+    let ms = Machines.new()
+    defer ms.close()
+    let first = prefix.to_vec()
+    std.tasks.parallel_for(MAX_MACHINES) { i => worker(i, db, ms, first.view_of()) }
+    if ms.failed() {
+        fail Fatal { msg: ms.failure.with { msg => msg.clone() } }
+    }
+}
+
+/// Whether a machine failed: the others stop.
+pub fn Machines.failed(ms: Machines) -> bool {
+    ms.failed.load(std.sync.Ordering.SeqCst)
+}
+
+/// Queue the machine of `prefix` (`START_THREAD`).
+pub fn Machines.start(ms: Machines, prefix: [u8]) fails { Fatal } {
+    let before = ms.live.fetch_add(1, std.sync.Ordering.SeqCst)
+    if before >= MAX_MACHINES {
+        let _ = ms.live.fetch_sub(1, std.sync.Ordering.SeqCst)
+        fail Fatal { msg: "more than $MAX_MACHINES machines at once" }
+    }
+    let _ = ms.queue.send(prefix.to_vec())
+}
+
+/// The transaction under `name`, created if there is none: give it back with [[release_tr]].
+pub fn Machines.tr(ms: Machines, db: fdb.Database, name: [u8]) -> Shared<Mutex<fdb.Transaction>> needs { fdb.Sys } fails { fdb.Error } {
+    ms.trs.with_try { mut m => m.get(db, name)? }
+}
+
+/// A new transaction under `name` (`NEW_TRANSACTION`).
+pub fn Machines.renew_tr(ms: Machines, db: fdb.Database, name: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+    ms.trs.with_try { mut m => m.renew(db, name)? }
+}
+
+/// One worker: wait for all of them to start, then run queued machines until none is left.
+/// Worker 0 queues the first machine.
+priv fn worker(i: u64, db: fdb.Database, ms: Machines, first: [u8]) needs { fdb.Sys } {
+    ms.started.count_down()
+    if i == 0 {
+        ms.started.wait()
+        ms.start(first) ?? ()
+    }
+    loop {
+        let prefix = ms.queue.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let failure = try { run_machine(db, prefix.view_of(), ms)?; "" } catch {
+            fdb.Error { code } => "FoundationDB error $code: ${fdb.Error { code }.message()}",
+            Fatal { msg } => msg,
+        }
+        if failure.len() > 0 && !ms.failed.swap(true, std.sync.Ordering.SeqCst) {
+            ms.failure.with { mut msg => msg = failure.clone() }
+        }
+        if ms.live.fetch_sub(1, std.sync.Ordering.SeqCst) == 1 { ms.queue.close() }
+    }
+}
