@@ -48,6 +48,15 @@ priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Er
     if name is .Some(v) {
         out.push("users/ada = ${std.text.from_utf8_lossy(v.view_of())}\n")
     }
+
+    // Moving a directory changes its path, not its prefix: its keys stay where they are.
+    let drafts = fdb.directory.run(db) { mut tr => try { app.create_or_open(tr, ["drafts"], [])? } }?
+    let published = fdb.directory.run(db) { mut tr => try { drafts.move_to(tr, ["examples", "directories", "published"])? } }?
+    out.push("drafts moved to ${std.text.join(published.path, "/")}, prefix still ${hex(published.key().view_of())}\n")
+
+    // Removing a directory clears its keys and its subdirectories.
+    let removed = dl.remove_if_exists_db(db, ["examples", "directories", "published"])?
+    out.push("removed published: $removed\n")
     out
 }
 
@@ -61,6 +70,7 @@ priv fn describe(e: fdb.directory.Error) -> str needs { fdb.Sys } {
     match e {
         .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
         .IncompatibleLayer => "a directory exists with another layer",
+        .AlreadyExists => "a directory already exists at the destination",
         .VersionTooNew(major, minor, patch) => "the directories were written by version $major.$minor.$patch",
         _ => "the directory layer refused the operation",
     }
