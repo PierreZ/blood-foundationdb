@@ -50,6 +50,7 @@ jobs:
           nix develop -c blood run multimap.main
           nix develop -c blood run table.main
           nix develop -c blood run documents.main
+          nix develop -c blood run vector.main
 
   bindingtester:
     runs-on: ubuntu-latest
