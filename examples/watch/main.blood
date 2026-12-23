@@ -1,0 +1,109 @@
+/// Wait for a key to change with a watch, and get a versionstamp, out of `db.run_with`.
+///
+/// A watch or a versionstamp future is `linear`: it can't be dropped, so `db.run` refuses it as
+/// the body's value. `db.run_with` takes it, along with a function that ends the value of every
+/// attempt that does not commit (`fdb.UnitFuture.cancel` here): only the attempt that committed
+/// hands its watch to the caller. To show it, `fdb.Sys.Faulty` fails the first commit of the
+/// waiter with `not_committed`, as a conflict would.
+///
+/// A worker waits for a job under `inbox`: it reads the key and watches it in one transaction,
+/// and waits for the watch while the key is empty. A producer posts the job once the watch is
+/// set, with a versionstamp that orders it.
+///
+/// Run it in the dev shell, with a cluster up: `blood run watch.main`.
+namespace watch
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster, fdb.Sys.Faulty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = try { demo()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn demo() -> str needs { fdb.Sys, fdb.Faults, std.tasks.Tasks } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let inbox = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("watch")]).pack([])
+    db.write { mut tr => tr.clear(inbox.view_of()) }?
+
+    // Counted down once the worker's watch is committed, so the producer writes after it.
+    let watching = std.sync.Latch.new(1)
+    let (got, posted) = all { worker(inbox.clone(), watching), producer(inbox.clone(), watching) }
+    let job = got?
+    let stamp = posted?
+    "posted at version ${stamp_version(stamp)}\nworker got: $job\n"
+}
+
+/// What the worker saw: the job, or the error that stopped it.
+priv fn worker(inbox: Vec<u8>, watching: std.sync.Latch) -> Result<str, fdb.Error> needs { fdb.Sys, fdb.Faults } {
+    let counted = false
+    let r: Result<str, fdb.Error> = try {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        fdb.Faults.fail_commits([fdb.NOT_COMMITTED])
+        let attempts: u64 = 0
+        loop {
+            // Read and watch in one transaction: the watch fires once the key no longer holds
+            // what this transaction saw, so no change between the read and the watch is lost.
+            let c = db.run_with({ mut tr => try {
+                attempts += 1
+                let seen = tr.get(inbox.view_of())?
+                Look { seen, watch: tr.watch(inbox.view_of()) }
+            } }, Look.abandon)?
+            let fdb.Committed { value, version: _ } = c
+            let Look { seen, watch } = value
+            if !counted {
+                watching.count_down()
+                counted = true
+            }
+            if seen is .Some(job) {
+                watch.cancel()
+                return .Ok("${std.text.from_utf8_lossy(job.view_of())} (after $attempts attempts)")
+            }
+            watch.wait()?
+        }
+    }
+    if !counted { watching.count_down() }
+    r
+}
+
+/// What one attempt of the worker read, and its watch of the same key.
+linear struct Look {
+    seen: Option<Vec<u8>>
+    watch: fdb.UnitFuture
+}
+
+/// End the value of an attempt that did not commit: its watch would never fire.
+fn Look.abandon(move l: Look) needs { fdb.Sys } {
+    let Look { seen: _, watch } = l
+    watch.cancel()
+}
+
+/// Post the job once the worker watches, and return the versionstamp of that commit.
+priv fn producer(inbox: Vec<u8>, watching: std.sync.Latch) -> Result<Vec<u8>, fdb.Error> needs { fdb.Sys } {
+    watching.wait()
+    try {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let c = db.run_with({ mut tr =>
+            tr.set(inbox.view_of(), std.bytes.of_str("resize photo 42").view_of())
+            .Ok(tr.get_versionstamp())
+        }, fdb.KeyFuture.cancel)?
+        let fdb.Committed { value, version: _ } = c
+        value.wait()?
+    }
+}
+
+/// The commit version in a versionstamp: its first 8 bytes, big-endian.
+priv fn stamp_version(stamp: Vec<u8>) -> i64 {
+    let v: i64 = 0
+    for i in 0..8 { v = v * 256 + stamp[i].to_i64() }
+    v
+}

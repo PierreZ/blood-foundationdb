@@ -65,6 +65,11 @@ pub fn Transaction.set_option(tr: Transaction, option: i32, value: [u8]) needs {
     Sys.transaction_set_option(tr.raw, option, value)?
 }
 
+/// Set a transaction option, typed: `tr.apply(fdb.TransactionOption.timeout(1000))?`.
+pub fn Transaction.apply(tr: Transaction, o: TransactionOption) needs { Sys } fails { Error } {
+    Sys.transaction_set_option(tr.raw, o.code, o.value.view_of())?
+}
+
 pub fn Transaction.set_read_version(tr: Transaction, version: i64) needs { Sys } {
     Sys.transaction_set_read_version(tr.raw, version)
 }
