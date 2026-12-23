@@ -12,6 +12,7 @@ Package {
         Dep { name: "fdb.tuple" }
     ]
     // No C code of its own. Without this, once another workspace member depends on this package,
-    // its tests may no longer provide `fdb.Sys` (blood 0.0.20).
+    // its tests may no longer provide `fdb.Cluster`, whose `fdb.Native` is an extern service
+    // (blood 0.0.20).
     ffi: Ffi {}
 }

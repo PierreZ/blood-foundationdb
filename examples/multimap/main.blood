@@ -9,7 +9,7 @@
 namespace multimap
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -34,7 +34,7 @@ priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
 
 priv fn el(s: str) -> fdb.tuple.Element { fdb.tuple.Element.str(s) }
 
-priv fn demo() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 
@@ -74,7 +74,7 @@ priv fn demo() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error 
 }
 
 /// One line per customer: each distinct item with its count, in key order.
-priv fn report(db: fdb.Database, baskets: fdb.recipes.Multimap, who: str) -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn report(db: fdb.Database, baskets: fdb.recipes.Multimap, who: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
     let items = fdb.recipes.run(db) { mut tr => try { baskets.counts(tr, el(who))? } }?
     let line: str = "$who:"
     if items.len() == 0 { line.push(" (empty)") }

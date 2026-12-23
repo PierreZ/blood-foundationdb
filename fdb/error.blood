@@ -28,30 +28,22 @@ pub fn check(code: i32) fails { Error } {
     if code != 0 { fail Error { code } }
 }
 
-/// The message libfdb_c gives for this error.
+/// The message FoundationDB gives for this error.
 pub fn Error.message(e: Error) -> str needs { Sys } {
-    let buf: Vec<u8> = Vec.with_capacity(128)
-    for _ in 0..128 { buf.push(0) }
-    let n = Sys.error_message(e.code, mut buf.items.slice_mut(0, buf.len()))
-    if n > buf.len() {
-        buf.clear()
-        for _ in 0..n { buf.push(0) }
-        let _ = Sys.error_message(e.code, mut buf.items.slice_mut(0, buf.len()))
-    }
-    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "unknown error ${e.code}"
+    Sys.error_message(e.code)
 }
 
 /// Whether the transaction can be retried after this error.
 pub fn Error.is_retryable(e: Error) -> bool needs { Sys } {
-    Sys.error_predicate(PREDICATE_RETRYABLE, e.code) != 0
+    Sys.error_predicate(PREDICATE_RETRYABLE, e.code)
 }
 
 /// Whether the transaction may have been committed despite this error.
 pub fn Error.is_maybe_committed(e: Error) -> bool needs { Sys } {
-    Sys.error_predicate(PREDICATE_MAYBE_COMMITTED, e.code) != 0
+    Sys.error_predicate(PREDICATE_MAYBE_COMMITTED, e.code)
 }
 
 /// Whether the transaction can be retried and was certainly not committed.
 pub fn Error.is_retryable_not_committed(e: Error) -> bool needs { Sys } {
-    Sys.error_predicate(PREDICATE_RETRYABLE_NOT_COMMITTED, e.code) != 0
+    Sys.error_predicate(PREDICATE_RETRYABLE_NOT_COMMITTED, e.code)
 }

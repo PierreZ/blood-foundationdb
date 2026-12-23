@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// A multimap for one test, cleared before it starts.
-priv fn mm_fresh_multimap(db: fdb.Database, name: str) -> Multimap needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn mm_fresh_multimap(db: fdb.Database, name: str) -> Multimap needs { fdb.Sys } fails { fdb.Error } {
     let m = Multimap.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("multimap"), fdb.tuple.Element.str(name)]))
     db.write { mut tr => m.clear(tr) }?
     m
@@ -9,41 +9,41 @@ priv fn mm_fresh_multimap(db: fdb.Database, name: str) -> Multimap needs { fdb.S
 
 priv fn mm_s(text: str) -> fdb.tuple.Element { fdb.tuple.Element.str(text) }
 
-priv fn mm_add_n(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element, n: u64) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn mm_add_n(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element, n: u64) needs { fdb.Sys } fails { fdb.Error } {
     db.write { mut tr =>
         for _ in 0..n { m.add(tr, index, value) }
     }?
 }
 
-priv fn mm_subtract(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn mm_subtract(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { m.subtract(tr, index, value)? } }?
 }
 
-priv fn mm_counts(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<Counted> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn mm_counts(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<Counted> needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { m.counts(tr, index)? } }?
 }
 
-priv fn mm_count(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn mm_count(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> u64 needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { m.count(tr, index, value)? } }?
 }
 
-priv fn mm_contains(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn mm_contains(db: fdb.Database, m: Multimap, index: fdb.tuple.Element, value: fdb.tuple.Element) -> bool needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { m.contains(tr, index, value)? } }?
 }
 
-priv fn mm_values(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn mm_values(db: fdb.Database, m: Multimap, index: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { m.get(tr, index)? } }?
 }
 
 /// How many keys the multimap holds, all indexes together.
-priv fn mm_key_count(db: fdb.Database, m: Multimap) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn mm_key_count(db: fdb.Database, m: Multimap) -> u64 needs { fdb.Sys } fails { fdb.Error } {
     let (b, e) = m.space.range([])
     let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
 test "multimap: an empty multimap has no values" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "empty")?
@@ -56,7 +56,7 @@ test "multimap: an empty multimap has no values" {
 }
 
 test "multimap: add counts each value of an index" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "add")?
@@ -81,7 +81,7 @@ test "multimap: add counts each value of an index" {
 }
 
 test "multimap: subtract decrements and clears the last one" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "subtract")?
@@ -99,7 +99,7 @@ test "multimap: subtract decrements and clears the last one" {
 }
 
 test "multimap: clear_index removes one index only" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "clear")?
@@ -115,7 +115,7 @@ test "multimap: clear_index removes one index only" {
 }
 
 test "multimap: concurrent adds do not conflict, a subtract does" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "conflicts")?
@@ -147,7 +147,7 @@ test "multimap: concurrent adds do not conflict, a subtract does" {
 }
 
 test "multimap: a count that is not 8 bytes is invalid data" {
-    provide { fdb.Sys, std.sys.Poll.Live } {
+    provide { fdb.Cluster } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let m = mm_fresh_multimap(db, "invalid")?

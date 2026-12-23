@@ -4,11 +4,18 @@
 // the C API's pointer and int shapes, runs the network thread (fdb_run_network blocks, so it gets
 // a pthread of its own), and copies future results into buffers that Blood owns: the memory a
 // future hands out stays valid only while the future is alive, and Blood destroys futures itself.
+//
+// libfdb_c is not linked: the first call that needs it loads it with dlopen, like the Python
+// bindings, from FDB_LIBRARY_PATH when it is set, else by its name through the loader's search
+// path (LD_LIBRARY_PATH, DYLD_LIBRARY_PATH, the system directories). So a program that never
+// talks to a cluster, such as a test on `fdb.Sys.Mem`, runs without the library. A library that
+// cannot be loaded, or that lacks a function, fails with api_function_missing (2204).
 
 #define _DEFAULT_SOURCE
 #define FDB_API_VERSION 740
 #include <foundationdb/fdb_c.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -33,6 +40,151 @@
 #define ERR_NETWORK_NOT_SETUP 2008
 // error_code_internal_error: the wake signal of a wait could not be created.
 #define ERR_INTERNAL 4100
+
+// ---------------------------------------------------------------------------------------------
+// Loading libfdb_c
+// ---------------------------------------------------------------------------------------------
+
+// error_code_api_function_missing: libfdb_c, or one of its functions, could not be loaded.
+#define ERR_API_FUNCTION_MISSING 2204
+
+#define FDB_FUNCTIONS \
+    X(fdb_get_error) \
+    X(fdb_error_predicate) \
+    X(fdb_get_max_api_version) \
+    X(fdb_select_api_version_impl) \
+    X(fdb_network_set_option) \
+    X(fdb_setup_network) \
+    X(fdb_run_network) \
+    X(fdb_stop_network) \
+    X(fdb_create_database) \
+    X(fdb_database_destroy) \
+    X(fdb_database_set_option) \
+    X(fdb_database_get_client_status) \
+    X(fdb_database_create_transaction) \
+    X(fdb_transaction_destroy) \
+    X(fdb_transaction_reset) \
+    X(fdb_transaction_cancel) \
+    X(fdb_transaction_set_option) \
+    X(fdb_transaction_set_read_version) \
+    X(fdb_transaction_get_read_version) \
+    X(fdb_transaction_get) \
+    X(fdb_transaction_get_key) \
+    X(fdb_transaction_get_range) \
+    X(fdb_transaction_get_estimated_range_size_bytes) \
+    X(fdb_transaction_get_range_split_points) \
+    X(fdb_transaction_set) \
+    X(fdb_transaction_clear) \
+    X(fdb_transaction_clear_range) \
+    X(fdb_transaction_atomic_op) \
+    X(fdb_transaction_commit) \
+    X(fdb_transaction_get_committed_version) \
+    X(fdb_transaction_get_versionstamp) \
+    X(fdb_transaction_get_approximate_size) \
+    X(fdb_transaction_watch) \
+    X(fdb_transaction_on_error) \
+    X(fdb_transaction_add_conflict_range) \
+    X(fdb_future_cancel) \
+    X(fdb_future_destroy) \
+    X(fdb_future_is_ready) \
+    X(fdb_future_get_error) \
+    X(fdb_future_set_callback) \
+    X(fdb_future_get_int64) \
+    X(fdb_future_get_value) \
+    X(fdb_future_get_key) \
+    X(fdb_future_get_keyvalue_array) \
+    X(fdb_future_get_key_array)
+
+// One pointer per function, named p_<function>, then every call below goes through it.
+#define X(name) static __typeof__(name)* p_##name;
+FDB_FUNCTIONS
+#undef X
+
+static pthread_once_t load_once = PTHREAD_ONCE_INIT;
+static int load_error = ERR_API_FUNCTION_MISSING;
+
+static void* open_library(void) {
+    const char* path = getenv("FDB_LIBRARY_PATH");
+    if (path != NULL && path[0] != 0) {
+        return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+#ifdef __APPLE__
+    void* lib = dlopen("libfdb_c.dylib", RTLD_NOW | RTLD_LOCAL);
+    return lib != NULL ? lib : dlopen("/usr/local/lib/libfdb_c.dylib", RTLD_NOW | RTLD_LOCAL);
+#else
+    return dlopen("libfdb_c.so", RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+static void load_library(void) {
+    void* lib = open_library();
+    if (lib == NULL) {
+        return;
+    }
+#define X(name)                                         \
+    p_##name = (__typeof__(name)*)dlsym(lib, #name);    \
+    if (p_##name == NULL) {                             \
+        return;                                         \
+    }
+    FDB_FUNCTIONS
+#undef X
+    load_error = 0;
+}
+
+// Load libfdb_c once: 0, or api_function_missing. The library stays loaded until the process
+// ends.
+static int load(void) {
+    pthread_once(&load_once, load_library);
+    return load_error;
+}
+
+
+// From here on, a call to fdb_<function> is a call through its pointer.
+#define fdb_get_error (*p_fdb_get_error)
+#define fdb_error_predicate (*p_fdb_error_predicate)
+#define fdb_get_max_api_version (*p_fdb_get_max_api_version)
+#define fdb_select_api_version_impl (*p_fdb_select_api_version_impl)
+#define fdb_network_set_option (*p_fdb_network_set_option)
+#define fdb_setup_network (*p_fdb_setup_network)
+#define fdb_run_network (*p_fdb_run_network)
+#define fdb_stop_network (*p_fdb_stop_network)
+#define fdb_create_database (*p_fdb_create_database)
+#define fdb_database_destroy (*p_fdb_database_destroy)
+#define fdb_database_set_option (*p_fdb_database_set_option)
+#define fdb_database_get_client_status (*p_fdb_database_get_client_status)
+#define fdb_database_create_transaction (*p_fdb_database_create_transaction)
+#define fdb_transaction_destroy (*p_fdb_transaction_destroy)
+#define fdb_transaction_reset (*p_fdb_transaction_reset)
+#define fdb_transaction_cancel (*p_fdb_transaction_cancel)
+#define fdb_transaction_set_option (*p_fdb_transaction_set_option)
+#define fdb_transaction_set_read_version (*p_fdb_transaction_set_read_version)
+#define fdb_transaction_get_read_version (*p_fdb_transaction_get_read_version)
+#define fdb_transaction_get (*p_fdb_transaction_get)
+#define fdb_transaction_get_key (*p_fdb_transaction_get_key)
+#define fdb_transaction_get_range (*p_fdb_transaction_get_range)
+#define fdb_transaction_get_estimated_range_size_bytes (*p_fdb_transaction_get_estimated_range_size_bytes)
+#define fdb_transaction_get_range_split_points (*p_fdb_transaction_get_range_split_points)
+#define fdb_transaction_set (*p_fdb_transaction_set)
+#define fdb_transaction_clear (*p_fdb_transaction_clear)
+#define fdb_transaction_clear_range (*p_fdb_transaction_clear_range)
+#define fdb_transaction_atomic_op (*p_fdb_transaction_atomic_op)
+#define fdb_transaction_commit (*p_fdb_transaction_commit)
+#define fdb_transaction_get_committed_version (*p_fdb_transaction_get_committed_version)
+#define fdb_transaction_get_versionstamp (*p_fdb_transaction_get_versionstamp)
+#define fdb_transaction_get_approximate_size (*p_fdb_transaction_get_approximate_size)
+#define fdb_transaction_watch (*p_fdb_transaction_watch)
+#define fdb_transaction_on_error (*p_fdb_transaction_on_error)
+#define fdb_transaction_add_conflict_range (*p_fdb_transaction_add_conflict_range)
+#define fdb_future_cancel (*p_fdb_future_cancel)
+#define fdb_future_destroy (*p_fdb_future_destroy)
+#define fdb_future_is_ready (*p_fdb_future_is_ready)
+#define fdb_future_get_error (*p_fdb_future_get_error)
+#define fdb_future_set_callback (*p_fdb_future_set_callback)
+#define fdb_future_get_int64 (*p_fdb_future_get_int64)
+#define fdb_future_get_value (*p_fdb_future_get_value)
+#define fdb_future_get_key (*p_fdb_future_get_key)
+#define fdb_future_get_keyvalue_array (*p_fdb_future_get_keyvalue_array)
+#define fdb_future_get_key_array (*p_fdb_future_get_key_array)
 
 static int as_len(size_t n) {
     return n > INT_MAX ? INT_MAX : (int)n;
@@ -65,7 +217,11 @@ static void stop_at_exit(void) {
     }
 }
 
+// 0 when libfdb_c cannot be loaded (`boot` then says why).
 int bfdb_get_max_api_version(void) {
+    if (load() != 0) {
+        return 0;
+    }
     return fdb_get_max_api_version();
 }
 
@@ -79,6 +235,10 @@ int bfdb_boot(int api_version) {
     }
     if (network_state == 2) {
         err = ERR_NETWORK_NOT_SETUP;
+        goto out;
+    }
+    err = load();
+    if (err) {
         goto out;
     }
     err = fdb_select_api_version(api_version);
@@ -117,6 +277,9 @@ int bfdb_stop(void) {
 }
 
 int bfdb_network_set_option(int option, const uint8_t* value, size_t value_len) {
+    if (load() != 0) {
+        return ERR_API_FUNCTION_MISSING;
+    }
     return fdb_network_set_option((FDBNetworkOption)option, value, as_len(value_len));
 }
 
@@ -126,7 +289,7 @@ int bfdb_network_set_option(int option, const uint8_t* value, size_t value_len) 
 
 // Copy the message of `code` into `out` and return its full length.
 size_t bfdb_error_message(int code, uint8_t* out, size_t cap) {
-    const char* msg = fdb_get_error(code);
+    const char* msg = load() == 0 ? fdb_get_error(code) : "libfdb_c could not be loaded";
     size_t n = strlen(msg);
     if (out != NULL && cap > 0) {
         memcpy(out, msg, n < cap ? n : cap);
@@ -135,6 +298,9 @@ size_t bfdb_error_message(int code, uint8_t* out, size_t cap) {
 }
 
 int bfdb_error_predicate(int predicate, int code) {
+    if (load() != 0) {
+        return 0;
+    }
     return fdb_error_predicate(predicate, code);
 }
 

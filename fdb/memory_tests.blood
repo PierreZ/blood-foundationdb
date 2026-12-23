@@ -1,0 +1,147 @@
+namespace fdb
+
+// Tests of what only the memory layer can show: leaks, scripted commit errors, its documented
+// limits. They need no cluster and no libfdb_c.
+
+priv fn mem_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The read-modify-write of `examples/counter`: add one to the counter at `key`, counting the
+/// attempts in `attempts`.
+priv fn increment(db: Database, key: [u8], mut attempts: u64) -> u64 needs { Sys } fails { Error } {
+    db.run { mut tr =>
+        attempts += 1
+        try {
+            let n: u64 = match tr.get(key)? { .Some(v) => v[0].to_u64(), .None => 0 }
+            tr.set(key, [(n + 1).to_u8()])
+            n + 1
+        }
+    }?
+}
+
+/// Work that opens transactions and futures of every kind, and ends them all.
+priv fn leak_work(db: Database) needs { Sys, MemoryControl } fails { Error } {
+    let k = mem_bytes("k")
+    let attempts: u64 = 0
+    let _ = increment(db, k.view_of(), mut attempts)?
+    let rows = db.run { mut tr => try { tr.get_range_keys([], [0xffu8], RangeOptions {})? } }?
+    if rows.len() != 1 { fail Error { code: INTERNAL_ERROR } }
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let f = tr.get_future(k.view_of(), false)
+    let live = MemoryControl.live_futures()
+    f.cancel()
+    if live != 1 { fail Error { code: INTERNAL_ERROR } }
+}
+
+test "nothing leaks: every transaction, future and database is destroyed" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        let r = try leak_work(db)
+        db.close()
+        assert r.is_ok()
+        assert MemoryControl.live_transactions() == 0
+        assert MemoryControl.live_futures() == 0
+        assert MemoryControl.live_databases() == 0
+        assert MemoryControl.commits() == 1
+    }
+}
+
+test "commit_unknown_result commits, so run applies a read-modify-write twice" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        defer db.close()
+        let k = mem_bytes("counter")
+        MemoryControl.fail_commits([COMMIT_UNKNOWN_RESULT])
+        let attempts: u64 = 0
+        // The first commit landed and reported 1021; the retry read 1 and wrote 2. This is
+        // FoundationDB's rule, not a bug of the layer: such a body must be idempotent.
+        assert increment(db, k.view_of(), mut attempts)? == 2
+        assert attempts == 2
+        assert MemoryControl.commits() == 2
+    }
+}
+
+test "run retries not_committed without committing" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        defer db.close()
+        let k = mem_bytes("counter")
+        MemoryControl.fail_commits([NOT_COMMITTED, NOT_COMMITTED])
+        let attempts: u64 = 0
+        assert increment(db, k.view_of(), mut attempts)? == 1
+        assert attempts == 3
+        assert MemoryControl.commits() == 1
+    }
+}
+
+test "run gives up on an error that is not retryable" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        defer db.close()
+        MemoryControl.fail_commits([2101])
+        let attempts: u64 = 0
+        let r = try increment(db, mem_bytes("k").view_of(), mut attempts)
+        assert r.err() == .Some(Error { code: 2101 })
+        assert attempts == 1
+        assert MemoryControl.commits() == 0
+    }
+}
+
+test "on_error honours the retry limit" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        defer db.close()
+        MemoryControl.fail_commits([NOT_COMMITTED, NOT_COMMITTED, NOT_COMMITTED])
+        let attempts: u64 = 0
+        let r = try db.run { mut tr =>
+            attempts += 1
+            try {
+                tr.set_option(TR_OPTION_RETRY_LIMIT, option_int(1).view_of())?
+                tr.set(mem_bytes("k").view_of(), [])
+            }
+        }
+        assert r.err() == .Some(Error { code: NOT_COMMITTED })
+        assert attempts == 2
+    }
+}
+
+test "what the memory layer refuses fails with a clear error" {
+    provide { Sys.Memory } {
+        let db = Database.open_default()?
+        defer db.close()
+        let tr = db.create_transaction()?
+        defer tr.close()
+        // A versionstamp waited before its commit would block forever.
+        let early = try tr.get_versionstamp().wait()
+        assert early.err() == .Some(Error { code: 2015 })
+        let w = try tr.watch(mem_bytes("k").view_of()).wait()
+        assert w.err() == .Some(Error { code: 2108 })
+        db.write { mut t => t.set(mem_bytes("k").view_of(), []) }?
+        // Only the newest version is kept.
+        let old = db.create_transaction()?
+        defer old.close()
+        old.set_read_version(1)
+        let r = try old.get(mem_bytes("k").view_of())
+        assert r.err() == .Some(Error { code: TRANSACTION_TOO_OLD })
+        assert Error { code: 2108 }.message() == "Operation is not supported"
+        assert Error { code: COMMIT_UNKNOWN_RESULT }.is_maybe_committed()
+        assert !Error { code: 2101 }.is_retryable()
+    }
+}
+
+priv fn bump(i: u64, db: Database) needs { Sys } {
+    let attempts: u64 = 0
+    let _ = try increment(db, mem_bytes("shared").view_of(), mut attempts)
+    let _ = i
+}
+
+test "concurrent read-modify-writes stay serializable" {
+    provide { Sys.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Database.open_default()?
+        defer db.close()
+        std.tasks.parallel_for(50) { i => bump(i, db) }
+        let attempts: u64 = 0
+        // 50 increments landed once each, conflicts retried: the next one reads 50.
+        assert increment(db, mem_bytes("shared").view_of(), mut attempts)? == 51
+    }
+}

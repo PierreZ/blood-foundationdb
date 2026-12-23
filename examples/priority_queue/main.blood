@@ -9,7 +9,7 @@
 namespace priority_queue
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.SystemStdio, fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -49,7 +49,7 @@ priv fn show(item: Option<fdb.recipes.Item>) -> str {
 }
 
 /// Worker `w` pushes three jobs, one transaction each: a normal one, an urgent one, a someday one.
-priv fn submit(db: fdb.Database, q: fdb.recipes.PriorityQueue, w: u64) -> u64 needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn submit(db: fdb.Database, q: fdb.recipes.PriorityQueue, w: u64) -> u64 needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
     let jobs: Vec<(i64, str)> = [(1, "report-$w"), (0, "fix-outage-$w"), (2, "refactor-$w")]
     for (priority, name) in jobs {
         fdb.recipes.run(db) { mut tr => try { q.push(tr, priority, std.bytes.of_str(name).view_of())? } }?
@@ -57,7 +57,7 @@ priv fn submit(db: fdb.Database, q: fdb.recipes.PriorityQueue, w: u64) -> u64 ne
     jobs.len()
 }
 
-priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks, std.sys.Poll } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 

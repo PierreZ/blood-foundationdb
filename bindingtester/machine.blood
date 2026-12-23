@@ -73,7 +73,7 @@ pub fn Machine.close(move m: Machine) needs { fdb.Sys } {
 priv const RESULT_NOT_PRESENT: str = "RESULT_NOT_PRESENT"
 
 /// Run the machine of `prefix` to the end of its instructions.
-pub fn run_machine(db: fdb.Database, prefix: [u8], ms: Machines) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+pub fn run_machine(db: fdb.Database, prefix: [u8], ms: Machines) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let (begin, end) = fdb.tuple.range([.Bytes(prefix.to_vec())])
     let instructions = db.run { mut tr => try { tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})? } }?
     let m = Machine { prefix: prefix.to_vec(), stack: Stack.new(), tr_name: prefix.to_vec() }
@@ -116,7 +116,7 @@ priv fn parse_op(t: [fdb.tuple.Element]) -> Op fails { Fatal } {
 }
 
 /// Run one instruction. Returns `.None`; FoundationDB errors fail, and `run_machine` pushes them.
-priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let op = parse_op(t.view_of())?
     let n = op.name
     if data_op(mut m, idx, n, t.view_of())? { return .None }
@@ -175,7 +175,7 @@ priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fd
 }
 
 /// Stack-only instructions. Whether `n` was one.
-priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> bool needs { fdb.Sys } fails { Fatal } {
     if n == "PUSH" {
         if t.len() < 2 { fail Fatal { msg: "PUSH without an item" } }
         m.stack.push(idx, t[1].clone())
@@ -225,7 +225,7 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
 }
 
 /// Tuple instructions. Whether `n` was one.
-priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool needs { fdb.Sys } fails { Fatal } {
     if n == "TUPLE_PACK" {
         let count = m.stack.pop_count()?
         let items = m.stack.pop_n(count)?
@@ -353,7 +353,7 @@ priv enum Read {
 }
 
 /// Pop the arguments of read instruction `n`, or `.None` if `n` is not a read.
-priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> needs { fdb.Sys } fails { Fatal } {
     if n == "GET" { return .Some(.Get(m.stack.pop_bytes()?)) }
     if n == "GET_KEY" {
         let key = m.stack.pop_bytes()?
@@ -390,7 +390,7 @@ priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> needs {
     .None
 }
 
-priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions needs { fdb.Sys } fails { Fatal } {
     let limit = m.stack.pop_int()?
     let reverse = m.stack.pop_bool()?
     let mode = mode_of(m.stack.pop_int()?)?
@@ -398,7 +398,7 @@ priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions needs
 }
 
 /// Run a read in `tr` and push its result.
-priv fn do_read(tr: fdb.Transaction, mut m: Machine, idx: u64, r: Read, snapshot: bool) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn do_read(tr: fdb.Transaction, mut m: Machine, idx: u64, r: Read, snapshot: bool) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     match r {
         .Get(key) => {
             let v = tr.get_future(key.view_of(), snapshot).wait()?
@@ -419,7 +419,7 @@ priv fn do_read(tr: fdb.Transaction, mut m: Machine, idx: u64, r: Read, snapshot
 }
 
 /// Run a write in `tr`. Whether `n` was a write.
-priv fn do_write(tr: fdb.Transaction, mut m: Machine, n: str) -> bool needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn do_write(tr: fdb.Transaction, mut m: Machine, n: str) -> bool needs { fdb.Sys } fails { Fatal } {
     if n == "SET" {
         let k = m.stack.pop_bytes()?
         let v = m.stack.pop_bytes()?
@@ -448,7 +448,7 @@ priv fn do_write(tr: fdb.Transaction, mut m: Machine, n: str) -> bool needs { fd
 }
 
 /// Instructions with the `_DATABASE` suffix: one retried transaction each.
-priv fn database_op(db: fdb.Database, mut m: Machine, idx: u64, n: str) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn database_op(db: fdb.Database, mut m: Machine, idx: u64, n: str) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     if pop_read(mut m, n, false)? is .Some(r) {
         let tr = db.create_transaction()?
         defer tr.close()
@@ -479,7 +479,7 @@ priv fn database_op(db: fdb.Database, mut m: Machine, idx: u64, n: str) needs { 
 }
 
 /// Instructions on the current transaction.
-priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, snapshot: bool) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, snapshot: bool) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     if pop_read(mut m, n, snapshot)? is .Some(r) {
         do_read(tr, mut m, idx, r, snapshot)?
         return
@@ -542,7 +542,7 @@ priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, sn
 }
 
 /// LOG_STACK: write every item under `prefix`, 100 per transaction, and empty the stack.
-priv fn log_stack(db: fdb.Database, prefix: [u8], mut stack: Stack) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn log_stack(db: fdb.Database, prefix: [u8], mut stack: Stack) needs { fdb.Sys } fails { fdb.Error } {
     let total = stack.items.len()
     let start: u64 = 0
     while start < total {

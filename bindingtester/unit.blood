@@ -28,7 +28,7 @@ priv enum Step<T> {
 }
 
 /// Run every unit test, in the order of the Python tester.
-pub fn run_unit_tests(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+pub fn run_unit_tests(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     test_db_options(db)?
     test_options(db)?
     test_watches(db)?
@@ -64,7 +64,7 @@ priv fn Retrier.arm(r: Retrier) needs { fdb.Sys } fails { fdb.Error } {
 }
 
 /// After a failed attempt: back off, or fail when `e` is not retryable or the time is up.
-priv fn Retrier.next(r: Retrier, e: fdb.Error) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn Retrier.next(r: Retrier, e: fdb.Error) needs { fdb.Sys } fails { fdb.Error } {
     r.tr.on_error(e)?
 }
 
@@ -74,7 +74,7 @@ priv fn Retrier.close(move r: Retrier) needs { fdb.Sys } {
 }
 
 /// Run `body` on fresh transactions until it is `.Done`.
-priv fn retry<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Step<T>) -> T needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn retry<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Step<T>) -> T needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let r = Retrier.start(db)?
     defer r.close()
     loop {
@@ -91,7 +91,7 @@ priv fn retry<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Step<T>) -> T 
 }
 
 /// Apply `body` and commit, with retries: the Python `@fdb.transactional` decorator.
-priv fn transact(db: fdb.Database, body: (mut fdb.Transaction) -> ()) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn transact(db: fdb.Database, body: (mut fdb.Transaction) -> ()) needs { fdb.Sys } fails { fdb.Error } {
     let r = Retrier.start(db)?
     defer r.close()
     loop {
@@ -130,11 +130,11 @@ priv fn set_db_int(db: fdb.Database, option: i32, v: i64) needs { fdb.Sys } fail
     db.set_option(option, fdb.option_int(v).view_of())?
 }
 
-priv fn on_error(tr: fdb.Transaction, code: i32) -> Result<(), fdb.Error> needs { fdb.Sys, std.sys.Poll } {
+priv fn on_error(tr: fdb.Transaction, code: i32) -> Result<(), fdb.Error> needs { fdb.Sys } {
     try tr.on_error(fdb.Error { code })
 }
 
-priv fn commit(tr: fdb.Transaction) -> Result<(), fdb.Error> needs { fdb.Sys, std.sys.Poll } {
+priv fn commit(tr: fdb.Transaction) -> Result<(), fdb.Error> needs { fdb.Sys } {
     try tr.commit()
 }
 
@@ -163,7 +163,7 @@ priv fn Delay.is_done(d: Delay) -> bool needs { fdb.Sys } {
 }
 
 /// Block until the time is up.
-priv fn Delay.wait(move d: Delay) needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn Delay.wait(move d: Delay) needs { fdb.Sys } fails { Fatal } {
     let Delay { tr, stamp } = d
     let waited: Result<Vec<u8>, fdb.Error> = try stamp.wait()
     tr.close()
@@ -177,7 +177,7 @@ priv fn Delay.cancel(move d: Delay) needs { fdb.Sys } {
     tr.close()
 }
 
-priv fn sleep(db: fdb.Database, ms: i64) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn sleep(db: fdb.Database, ms: i64) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     delay(db, ms)?.wait()?
 }
 
@@ -224,7 +224,7 @@ priv fn set_all_options(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error
     tr.set_option(fdb.TR_OPTION_INCLUDE_PORT_IN_ADDRESS, [])?
 }
 
-priv fn test_options(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_options(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     retry(db) { tr =>
         try {
             set_all_options(tr)?
@@ -258,7 +258,7 @@ priv enum WatchHow {
     Get
 }
 
-priv fn make_watch(db: fdb.Database, how: WatchHow) -> fdb.UnitFuture needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn make_watch(db: fdb.Database, how: WatchHow) -> fdb.UnitFuture needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let r = Retrier.start(db)?
     defer r.close()
     loop {
@@ -313,7 +313,7 @@ priv fn make_watch(db: fdb.Database, how: WatchHow) -> fdb.UnitFuture needs { fd
 }
 
 /// Back off after a failed watch, on a fresh transaction.
-priv fn on_error_fresh(db: fdb.Database, e: fdb.Error) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn on_error_fresh(db: fdb.Database, e: fdb.Error) needs { fdb.Sys } fails { fdb.Error } {
     let tr = db.create_transaction()?
     let r: Result<(), fdb.Error> = try tr.on_error(e)
     tr.close()
@@ -323,7 +323,7 @@ priv fn on_error_fresh(db: fdb.Database, e: fdb.Error) needs { fdb.Sys, std.sys.
 
 /// Whether no watch is ready. A watch that failed is backed off, and the test must start over
 /// (`.Some(false)` then).
-priv fn watches_quiet(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn watches_quiet(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys } fails { fdb.Error, Fatal } {
     for i in 0..ws.len_linear() {
         if ws.view_linear()[i].is_ready() {
             let w = ws.remove(i) catch { NotFound { .. } => fail Fatal { msg: "watch $i vanished" } }
@@ -337,7 +337,7 @@ priv fn watches_quiet(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool nee
 }
 
 /// Wait for every watch. False, after backing off, when one failed.
-priv fn watches_fire(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn watches_fire(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool needs { fdb.Sys } fails { fdb.Error } {
     while !ws.is_empty_linear() {
         let w = ws.pop_linear() catch { NotFound { .. } => return true }
         let waited: Result<(), fdb.Error> = try w.wait()
@@ -350,7 +350,7 @@ priv fn watches_fire(db: fdb.Database, mut ws: Vec<fdb.UnitFuture>) -> bool need
 }
 
 /// One round of the watch test. False when a watch failed and the round must run again.
-priv fn watch_round(db: fdb.Database) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn watch_round(db: fdb.Database) -> bool needs { fdb.Sys } fails { fdb.Error, Fatal } {
     transact(db) { tr =>
         tr.set(std.bytes.of_str("w0").view_of(), std.bytes.of_str("0").view_of())
         tr.set(std.bytes.of_str("w3").view_of(), std.bytes.of_str("3").view_of())
@@ -378,7 +378,7 @@ priv fn watch_round(db: fdb.Database) -> bool needs { fdb.Sys, std.sys.Poll } fa
     watches_fire(db, mut ws)?
 }
 
-priv fn test_watches(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_watches(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     while !watch_round(db)? {}
 }
 
@@ -386,7 +386,7 @@ priv fn test_watches(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { f
 // Cancellation
 // ---------------------------------------------------------------------------------------------
 
-priv fn test_cancellation(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_cancellation(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     // (1) Basic cancellation
     retry(db) { tr =>
         try {
@@ -453,7 +453,7 @@ priv fn set_foo(tr: fdb.Transaction) needs { fdb.Sys } {
     tr.set(std.bytes.of_str("foo").view_of(), std.bytes.of_str("bar").view_of())
 }
 
-priv fn test_retry_limits(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_retry_limits(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     // (1) Basic retry limits
     retry(db) { tr =>
         try {
@@ -554,7 +554,7 @@ priv fn test_retry_limits(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fail
     }?
 }
 
-priv fn test_db_retry_limits(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_db_retry_limits(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     set_db_int(db, fdb.DB_OPTION_TRANSACTION_RETRY_LIMIT, 1)?
 
     // (1) Basic retry limit
@@ -641,7 +641,7 @@ priv fn test_db_retry_limits(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } f
 // Timeouts
 // ---------------------------------------------------------------------------------------------
 
-priv fn test_timeouts(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_timeouts(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     // (1) Basic timeouts
     retry(db) { tr =>
         try {
@@ -801,7 +801,7 @@ priv fn test_timeouts(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { 
 
 /// Test (7): after a reset, a 500 ms timeout counts from the reset, so it cannot fire before
 /// 490 ms have passed since then.
-priv fn reset_restarts_timeout(db: fdb.Database, tr: fdb.Transaction) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn reset_restarts_timeout(db: fdb.Database, tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error } {
     let min_elapsed = delay(db, 490)?
     tr.reset()
     set_foo(tr)
@@ -820,7 +820,7 @@ priv fn reset_restarts_timeout(db: fdb.Database, tr: fdb.Transaction) needs { fd
 }
 
 /// Test (11): a commit that fails with `future_version` keeps the time the timeout counts from.
-priv fn commit_error_keeps_timeout(tr: fdb.Transaction) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn commit_error_keeps_timeout(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error } {
     for i in 0..2 {
         set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, 1500)?
         tr.set_read_version(0x7FFFFFFFFFFFFFF0)
@@ -843,7 +843,7 @@ priv fn commit_error_keeps_timeout(tr: fdb.Transaction) needs { fdb.Sys, std.sys
     }
 }
 
-priv fn test_db_timeouts(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_db_timeouts(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 500)?
 
     // (1) Basic timeout
@@ -929,7 +929,7 @@ priv fn test_db_timeouts(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails
     set_db_int(db, fdb.DB_OPTION_TRANSACTION_TIMEOUT, 0)?
 }
 
-priv fn test_combinations(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_combinations(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     // (1) Cancellation does survive on_error() even when retry limit is hit
     retry(db) { tr =>
         try {
@@ -955,7 +955,7 @@ priv fn test_predicates() needs { fdb.Sys } fails { Fatal } {
 // ---------------------------------------------------------------------------------------------
 
 /// Set `key` to 1024 bytes, with the transaction size limit `limit` if not 0.
-priv fn set_big_value(db: fdb.Database, key: str, limit: i64) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn set_big_value(db: fdb.Database, key: str, limit: i64) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     retry(db) { tr =>
         try {
             if limit != 0 { set_tr_int(tr, fdb.TR_OPTION_SIZE_LIMIT, limit)? }
@@ -969,7 +969,7 @@ priv fn set_big_value(db: fdb.Database, key: str, limit: i64) needs { fdb.Sys, s
 }
 
 /// `set_big_value`, with its FoundationDB error as a value.
-priv fn big_value_result(db: fdb.Database, key: str, limit: i64) -> Result<(), fdb.Error> needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
+priv fn big_value_result(db: fdb.Database, key: str, limit: i64) -> Result<(), fdb.Error> needs { fdb.Sys } fails { Fatal } {
     try {
         set_big_value(db, key, limit)?
         .Ok(())
@@ -983,7 +983,7 @@ priv fn big_value() -> Vec<u8> {
     Vec.filled(1024, 0x61u8)
 }
 
-priv fn test_size_limit_option(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_size_limit_option(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     set_big_value(db, "t1", 0)?
     let read: Option<Vec<u8>> = retry(db) { tr =>
         try {
@@ -1014,7 +1014,7 @@ priv fn test_size_limit_option(db: fdb.Database) needs { fdb.Sys, std.sys.Poll }
     set_db_int(db, fdb.DB_OPTION_TRANSACTION_SIZE_LIMIT, 10000000)?
 }
 
-priv fn test_get_approximate_size(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_get_approximate_size(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     retry(db) { tr =>
         try {
             approximate_sizes_grow(tr)?
@@ -1027,11 +1027,11 @@ priv fn test_get_approximate_size(db: fdb.Database) needs { fdb.Sys, std.sys.Pol
     }?
 }
 
-priv fn approximate_size(tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn approximate_size(tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { fdb.Error } {
     tr.get_approximate_size_future().wait()?
 }
 
-priv fn approximate_sizes_grow(tr: fdb.Transaction) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn approximate_sizes_grow(tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     tr.set(std.bytes.of_str("key1").view_of(), std.bytes.of_str("value1").view_of())
     let s1 = approximate_size(tr)?
     tr.set(std.bytes.of_str("key2").view_of(), std.bytes.of_str("value2").view_of())
@@ -1048,7 +1048,7 @@ priv fn approximate_sizes_grow(tr: fdb.Transaction) needs { fdb.Sys, std.sys.Pol
     check(s4 < s5, "approximate size after write conflict")?
 }
 
-priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     // A simple transaction first, so the database is initialized.
     retry(db) { tr =>
         try {
@@ -1064,7 +1064,7 @@ priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys, std.sys.Poll }
     check(compact.contains("\"Healthy\":true"), "unit test failed: client status is not healthy: $status")?
 }
 
-priv fn test_range_split_points(db: fdb.Database) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Fatal } {
+priv fn test_range_split_points(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     retry(db) { tr =>
         try {
             let begin = range_split_key(0x61)

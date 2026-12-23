@@ -1,8 +1,8 @@
 /// `fdb`: a FoundationDB client (`namespace fdb`).
 ///
-/// Links `libfdb_c` and a thin C layer (`c/fdb_blood.c`) that runs the network thread and copies
-/// future results into Blood buffers. Trust boundary: `ffi` runs trusted native code with the
-/// privileges of the process.
+/// Compiles a thin C layer (`c/fdb_blood.c`) that loads `libfdb_c` at run time (dlopen), runs
+/// the network thread and copies future results into Blood buffers. Trust boundary: `ffi` runs
+/// trusted native code with the privileges of the process.
 Package {
     name: "fdb"
     version: "0.1.0"
@@ -15,13 +15,13 @@ Package {
             c_sources: ["c/fdb_blood.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["fdb_c", "pthread"]
+            libs: ["dl", "pthread"]
         }
         macos: Link {
             c_sources: ["c/fdb_blood.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["fdb_c"]
+            libs: []
         }
     }
 }

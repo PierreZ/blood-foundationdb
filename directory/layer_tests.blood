@@ -2,7 +2,7 @@ namespace fdb.directory
 
 /// A directory layer for one test, with its nodes under `base + 0xFE` and its contents under
 /// `base`, where `base` is cleared before the test starts.
-priv fn fresh_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
+priv fn fresh_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys } fails { fdb.Error } {
     let base = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("directory"), fdb.tuple.Element.str(name)])
     let (b, e) = base.range([])
     db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
@@ -13,28 +13,28 @@ priv fn fresh_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, Directo
 }
 
 /// The failure of a directory operation run in its own transaction, `.None` if it succeeded.
-priv fn open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random, std.sys.Poll } {
+priv fn open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
     let r = try dl.open_db(db, path, layer)
     r.err()
 }
 
-priv fn create_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random, std.sys.Poll } {
+priv fn create_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
     let r = try dl.create_db(db, path, layer)
     r.err()
 }
 
-priv fn create_or_open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random, std.sys.Poll } {
+priv fn create_or_open_error(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
     let r = try dl.create_or_open_db(db, path, layer)
     r.err()
 }
 
-priv fn list_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys, std.sys.Poll } {
+priv fn list_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys } {
     let r = try dl.list_db(db, path)
     r.err()
 }
 
 test "create, then open the same directory" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "create-open")?
@@ -53,7 +53,7 @@ test "create, then open the same directory" {
 }
 
 test "a missing directory does not open" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "missing")?
@@ -67,7 +67,7 @@ test "a missing directory does not open" {
 }
 
 test "create_or_open makes the missing parents" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "parents")?
@@ -85,7 +85,7 @@ test "create_or_open makes the missing parents" {
 }
 
 test "every directory gets its own prefix" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "prefixes")?
@@ -108,7 +108,7 @@ test "every directory gets its own prefix" {
 }
 
 test "layers are recorded and checked" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "layers")?
@@ -126,7 +126,7 @@ test "layers are recorded and checked" {
 }
 
 test "the root cannot be opened or created" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "root")?
@@ -139,7 +139,7 @@ test "the root cannot be opened or created" {
 }
 
 test "a newer layout version is refused" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "version")?
@@ -164,7 +164,7 @@ test "a newer layout version is refused" {
 }
 
 test "directories are stored with the layout of the other bindings" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "layout")?
@@ -195,7 +195,7 @@ test "directories are stored with the layout of the other bindings" {
 }
 
 test "the default layer keeps its nodes under 0xFE" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let dl = DirectoryLayer.default()
@@ -220,7 +220,7 @@ test "the default layer keeps its nodes under 0xFE" {
 }
 
 test "a subspace's operations are relative to it" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "relative")?
@@ -245,7 +245,7 @@ test "a subspace's operations are relative to it" {
 }
 
 test "concurrent creations of one path agree on its prefix" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { fdb.Cluster, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "concurrent")?
@@ -265,7 +265,7 @@ test "concurrent creations of one path agree on its prefix" {
 }
 
 test "a partition is refused until partitions are supported" {
-    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
+    provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "partition")?

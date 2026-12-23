@@ -1,0 +1,1009 @@
+/// FoundationDB in memory: `Sys.Memory`, for tests that run without a cluster.
+///
+/// `provide { fdb.Sys.Memory } { .. }` gives the code inside a fresh, empty database that lives
+/// as long as the `provide`. It follows the rules of FoundationDB that client code relies on:
+///
+/// - one version counter; a transaction reads a snapshot of the rows at its read version, taken
+///   at its first read (or `get_read_version`), with its own writes applied on top (read your
+///   writes, snapshot reads included);
+/// - reads add read conflict ranges (point reads, `get_key`, range reads; snapshot reads add none,
+///   and neither does a point read of a key the transaction set or cleared itself), writes add
+///   write conflict ranges, and `commit` fails with `not_committed` (1020) when a read range was
+///   written by a commit after the read version;
+/// - `on_error` resets the transaction on a retryable error and fails again on the others, and
+///   honours the `RETRY_LIMIT` option; the error predicates and messages are libfdb_c's;
+/// - every atomic operation, versionstamped keys and values included; `get_versionstamp`,
+///   `get_committed_version` (-1 for a read-only commit), `get_read_version`;
+/// - keys at or after `\xff` need `ACCESS_SYSTEM_KEYS` (`READ_SYSTEM_KEYS` to read), keys and
+///   values over 10,000 and 100,000 bytes and transactions over 10 MB fail their commit.
+///
+/// Where it differs:
+///
+/// - futures are ready at once. A versionstamp waited before its commit would block forever on
+///   one task, so it fails with `future_not_set` (2015) instead;
+/// - it keeps only the newest version: `set_read_version` to an older version fails the first
+///   read with `transaction_too_old` (1007), to a newer one with `future_version` (1009);
+/// - watches, the client status, estimated range sizes and split points fail with
+///   `unsupported_operation` (2108); there is no timeout and no backoff;
+/// - range reads conflict on the whole range between the selectors' keys and the keys they
+///   resolve to, which may be wider than a cluster's ranges, never narrower.
+///
+/// `MemoryControl`, from the same layer, makes the next commits fail and counts what is still
+/// open, so a test can check that nothing leaks.
+namespace fdb
+
+/// Steers the `Sys.Memory` of the enclosing `provide`.
+pub service MemoryControl {
+    /// The errors the next commits answer, one per commit, in order; 0 commits normally.
+    /// `commit_unknown_result` (1021) commits, then fails; any other code fails without
+    /// committing. Replaces the codes not used yet.
+    fn fail_commits(codes: [i32]);
+    /// Transactions created and not destroyed yet.
+    fn live_transactions() -> u64;
+    /// Futures created and not destroyed yet (a wait destroys its future).
+    fn live_futures() -> u64;
+    /// Databases opened and not closed yet.
+    fn live_databases() -> u64;
+    /// Commits that wrote something.
+    fn commits() -> u64;
+}
+
+priv const TRANSACTION_CANCELLED: i32 = 1025
+priv const ACCESSED_UNREADABLE: i32 = 1036
+priv const INVERTED_RANGE: i32 = 2005
+priv const INVALID_OPTION_VALUE: i32 = 2006
+priv const FUTURE_NOT_SET: i32 = 2015
+priv const INVALID_MUTATION_TYPE: i32 = 2018
+priv const NO_COMMIT_VERSION: i32 = 2021
+priv const TRANSACTION_TOO_LARGE: i32 = 2101
+priv const KEY_TOO_LARGE: i32 = 2102
+priv const VALUE_TOO_LARGE: i32 = 2103
+priv const UNSUPPORTED_OPERATION: i32 = 2108
+priv const API_VERSION_NOT_SUPPORTED: i32 = 2203
+priv const EXACT_MODE_WITHOUT_LIMITS: i32 = 2210
+
+priv const KEY_SIZE_LIMIT: u64 = 10000
+priv const VALUE_SIZE_LIMIT: u64 = 100000
+priv const TRANSACTION_SIZE_LIMIT: u64 = 10000000
+
+/// A range of keys, `begin` included, `end` excluded.
+priv struct MemRange {
+    begin: Vec<u8>
+    end: Vec<u8>
+}
+
+/// The write ranges of one commit.
+priv struct MemWritten {
+    range: MemRange
+    version: i64
+}
+
+/// One write of a transaction, replayed on the rows at commit.
+priv enum MemMutation {
+    Set(Vec<u8>, Vec<u8>)
+    Clear(MemRange)
+    /// Key, parameter and the C code of the operation.
+    Atomic(Vec<u8>, Vec<u8>, i32)
+}
+
+priv struct MemTx {
+    live: bool
+    cancelled: bool
+    /// -1 until the first read takes the snapshot (or `set_read_version` names one).
+    read_version: i64
+    has_view: bool
+    /// The rows at the read version, with this transaction's writes applied.
+    view: std.BTreeMap<Vec<u8>, Vec<u8>>
+    reads: Vec<MemRange>
+    writes: Vec<MemRange>
+    mutations: Vec<MemMutation>
+    /// An error that fails the commit: a write the C API would refuse.
+    error: i32
+    committed_version: i64
+    /// Versionstamp futures that wait for the commit.
+    stamps: Vec<u64>
+    retries: i64
+    /// -1: no limit.
+    retry_limit: i64
+    system: bool
+    read_system: bool
+    no_write_conflict: bool
+}
+
+priv enum MemResult {
+    Unit
+    Value(Option<Vec<u8>>)
+    Key(Vec<u8>)
+    Int(i64)
+    Range(RangePage)
+    Keys(Vec<Vec<u8>>)
+    Failed(i32)
+    /// A versionstamp, until its transaction commits.
+    Stamp
+}
+
+priv struct MemFuture {
+    live: bool
+    result: MemResult
+}
+
+priv struct Mem {
+    rows: std.BTreeMap<Vec<u8>, Vec<u8>>
+    version: i64
+    written: Vec<MemWritten>
+    txs: Vec<MemTx>
+    futures: Vec<MemFuture>
+    databases: Vec<bool>
+    faults: Vec<i32>
+    commits: u64
+}
+
+priv fn mem_new() -> Mem {
+    Mem { rows: std.BTreeMap.new(), version: 1, written: [], txs: [], futures: [], databases: [], faults: [], commits: 0 }
+}
+
+priv fn tx_new() -> MemTx {
+    MemTx {
+        live: true,
+        cancelled: false,
+        read_version: -1,
+        has_view: false,
+        view: std.BTreeMap.new(),
+        reads: [],
+        writes: [],
+        mutations: [],
+        error: 0,
+        committed_version: -1,
+        stamps: [],
+        retries: 0,
+        retry_limit: -1,
+        system: false,
+        read_system: false,
+        no_write_conflict: false,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys and values
+// ---------------------------------------------------------------------------------------------
+
+priv fn lt(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) == .Less }
+
+priv fn key_after(k: [u8]) -> Vec<u8> {
+    let out = k.to_vec()
+    out.push(0)
+    out
+}
+
+priv fn point(k: [u8]) -> MemRange { MemRange { begin: k.to_vec(), end: key_after(k) } }
+
+priv fn overlaps(a: MemRange, b: MemRange) -> bool {
+    lt(a.begin.view_of(), b.end.view_of()) && lt(b.begin.view_of(), a.end.view_of())
+}
+
+priv fn min_key(a: [u8], b: [u8]) -> Vec<u8> { if lt(a, b) { a.to_vec() } else { b.to_vec() } }
+
+priv fn max_key(a: [u8], b: [u8]) -> Vec<u8> { if lt(a, b) { b.to_vec() } else { a.to_vec() } }
+
+/// The first key past the keys a transaction may read (`read`) or write.
+priv fn key_limit(t: MemTx, read: bool) -> Vec<u8> {
+    if t.system || (read && t.read_system) { [0xffu8, 0xff] } else { [0xffu8] }
+}
+
+/// `n` as the unsigned little-endian integer of `param.len()` bytes (zero-padded, truncated).
+priv fn le_resize(v: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..std.num.min(n, v.len()) { out[i] = v[i] }
+    out
+}
+
+/// Compare two little-endian unsigned integers of the same length.
+priv fn le_less(a: [u8], b: [u8]) -> bool {
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// The value an atomic operation leaves, `.None` when it clears the key. The bitwise AND and MIN
+/// take the parameter on an absent key (`AND_V2`/`MIN_V2`, API version 510 and later).
+priv fn atomic_value(existing: Option<Vec<u8>>, param: [u8], op: i32) -> Option<Vec<u8>> {
+    let n = param.len()
+    match existing {
+        .None => {
+            match op {
+                20 => .None,
+                _ => .Some(param.to_vec()),
+            }
+        }
+        .Some(old) => {
+            let cur = le_resize(old.view_of(), n)
+            match op {
+                // ADD
+                2 => {
+                    let carry: u64 = 0
+                    for i in 0..n {
+                        let s = cur[i].to_u64() + param[i].to_u64() + carry
+                        cur[i] = (s % 256).to_u8()
+                        carry = s / 256
+                    }
+                    .Some(cur)
+                }
+                // BIT_AND, BIT_OR, BIT_XOR
+                6 => { for i in 0..n { cur[i] = cur[i] & param[i] }; .Some(cur) }
+                7 => { for i in 0..n { cur[i] = cur[i] | param[i] }; .Some(cur) }
+                8 => { for i in 0..n { cur[i] = cur[i] ^ param[i] }; .Some(cur) }
+                // APPEND_IF_FITS
+                9 => {
+                    if old.len() + n > VALUE_SIZE_LIMIT { return .Some(old.clone()) }
+                    let out = old.clone()
+                    for b in param { out.push(b) }
+                    .Some(out)
+                }
+                // MAX, MIN
+                12 => if le_less(cur.view_of(), param) { .Some(param.to_vec()) } else { .Some(cur) },
+                13 => if le_less(param, cur.view_of()) { .Some(param.to_vec()) } else { .Some(cur) },
+                // BYTE_MIN, BYTE_MAX
+                16 => if lt(param, old.view_of()) { .Some(param.to_vec()) } else { .Some(old.clone()) },
+                17 => if lt(old.view_of(), param) { .Some(param.to_vec()) } else { .Some(old.clone()) },
+                // COMPARE_AND_CLEAR
+                20 => if old.view_of() == param { .None } else { .Some(old.clone()) },
+                _ => .Some(old.clone()),
+            }
+        }
+    }
+}
+
+priv fn is_atomic_code(op: i32) -> bool {
+    op == 2 || (op >= 6 && op <= 9) || (op >= 12 && op <= 17) || op == 20
+}
+
+priv fn is_stamp_op(op: i32) -> bool { op == 14 || op == 15 }
+
+/// `b` with its 4-byte little-endian offset suffix removed and the 10-byte versionstamp written
+/// at that offset, or `.None` when the offset does not fit.
+priv fn fill_stamp(b: [u8], stamp: [u8]) -> Option<Vec<u8>> {
+    if b.len() < 4 { return .None }
+    let body = b.len() - 4
+    let at = std.bytes.load_u32_le(b, body).to_u64()
+    if at + 10 > body { return .None }
+    let out = b[0..body].to_vec()
+    for i in 0..10 { out[at + i] = stamp[i] }
+    .Some(out)
+}
+
+/// The versionstamp of a commit at `version`: the version big-endian, then batch 0.
+priv fn stamp_of(version: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(version.to_u64())
+    out.push_u16_be(0)
+    out
+}
+
+priv fn clear_rows(mut rows: std.BTreeMap<Vec<u8>, Vec<u8>>, r: MemRange) {
+    if !lt(r.begin.view_of(), r.end.view_of()) { return }
+    let doomed = rows.range_cloned(.Included { value: r.begin.clone() }, .Excluded { value: r.end.clone() })
+    for kv in doomed { let _ = rows.remove(kv.0) }
+}
+
+priv fn put_row(mut rows: std.BTreeMap<Vec<u8>, Vec<u8>>, key: [u8], value: Option<Vec<u8>>) {
+    match value {
+        .Some(v) => { let _ = rows.replace(key.to_vec(), v.clone()) }
+        .None => { let _ = rows.remove(key.to_vec()) }
+    }
+}
+
+/// Apply `m` to `rows`. A versionstamped operation needs the commit's `stamp`: without one (the
+/// transaction's own view) it is skipped.
+priv fn apply(mut rows: std.BTreeMap<Vec<u8>, Vec<u8>>, m: MemMutation, stamp: Option<Vec<u8>>) {
+    match m {
+        .Set(k, v) => { let _ = rows.replace(k.clone(), v.clone()) }
+        .Clear(r) => clear_rows(mut rows, r),
+        .Atomic(k, p, op) => {
+            if is_stamp_op(op) {
+                let .Some(s) = stamp else { return }
+                if op == 14 {
+                    if fill_stamp(k.view_of(), s.view_of()) is .Some(key) { let _ = rows.replace(key, p.clone()) }
+                } else {
+                    if fill_stamp(p.view_of(), s.view_of()) is .Some(value) { let _ = rows.replace(k.clone(), value) }
+                }
+                return
+            }
+            put_row(mut rows, k.view_of(), atomic_value(rows.get_cloned(k.clone()), p.view_of(), op))
+        }
+    }
+}
+
+/// The key that the selector `(key, or_equal, offset)` names in `rows`: `""` before the first
+/// row, `limit` past the last one.
+priv fn resolve(rows: std.BTreeMap<Vec<u8>, Vec<u8>>, key: [u8], or_equal: bool, offset: i32, limit: [u8]) -> Vec<u8> {
+    if offset >= 1 {
+        let lo: std.Bound<Vec<u8>> = if or_equal { .Excluded { value: key.to_vec() } } else { .Included { value: key.to_vec() } }
+        let after = rows.range_cloned(lo, .Excluded { value: limit.to_vec() })
+        let i = (offset - 1).to_u64()
+        if i < after.len() { after[i].0.clone() } else { limit.to_vec() }
+    } else {
+        let hi: std.Bound<Vec<u8>> = if or_equal { .Included { value: key.to_vec() } } else { .Excluded { value: key.to_vec() } }
+        let before = rows.range_cloned(.Unbounded, hi)
+        let back = (0 - offset).to_u64()
+        if back < before.len() { before[before.len() - 1 - back].0.clone() } else { [] }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+priv fn maybe_committed(code: i32) -> bool { code == COMMIT_UNKNOWN_RESULT || code == 1039 }
+
+priv fn retryable_not_committed(code: i32) -> bool {
+    code == NOT_COMMITTED || code == TRANSACTION_TOO_OLD || code == FUTURE_VERSION || code == 1037 || code == 1038
+        || code == 1042 || code == 1051 || code == 1078 || code == 1213 || code == 1235 || code == 1242
+}
+
+priv fn mem_predicate(predicate: i32, code: i32) -> bool {
+    if predicate == PREDICATE_RETRYABLE { return maybe_committed(code) || retryable_not_committed(code) }
+    if predicate == PREDICATE_MAYBE_COMMITTED { return maybe_committed(code) }
+    if predicate == PREDICATE_RETRYABLE_NOT_COMMITTED { return retryable_not_committed(code) }
+    false
+}
+
+/// libfdb_c's messages (`flow/include/flow/error_definitions.h`) for the codes this layer and
+/// the client name.
+priv fn mem_message(code: i32) -> str {
+    match code {
+        0 => "Success",
+        1004 => "Operation timed out",
+        1007 => "Transaction is too old to perform reads or be committed",
+        1009 => "Request for future version",
+        1020 => "Transaction not committed due to conflict with another transaction",
+        1021 => "Transaction may or may not have committed",
+        1025 => "Operation aborted because the transaction was cancelled",
+        1031 => "Operation aborted because the transaction timed out",
+        1036 => "Read or wrote an unreadable key",
+        1037 => "Storage process does not have recent mutations",
+        1038 => "Database is locked",
+        1039 => "The protocol version of the cluster has changed",
+        1101 => "Asynchronous operation cancelled",
+        2000 => "Invalid API call",
+        2004 => "Key outside legal range",
+        2005 => "Range begin key larger than end key",
+        2006 => "Option set with an invalid value",
+        2015 => "Future not ready",
+        2017 => "Operation issued while a commit was outstanding",
+        2018 => "Unrecognized atomic mutation type",
+        2021 => "Transaction is read-only and therefore does not have a commit version",
+        2101 => "Transaction exceeds byte limit",
+        2102 => "Key length exceeds limit",
+        2103 => "Value length exceeds limit",
+        2108 => "Operation is not supported",
+        2203 => "API version not supported",
+        2210 => "EXACT streaming mode requires limits, but none were given",
+        4100 => "An internal error occurred",
+        _ => "Unknown error",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Futures
+// ---------------------------------------------------------------------------------------------
+
+priv fn future(mut m: Mem, r: MemResult) -> u64 {
+    m.futures.push(MemFuture { live: true, result: r.clone() })
+    m.futures.len()
+}
+
+/// Set every pending versionstamp of transaction `t` to `r`.
+priv fn settle_stamps(mut m: Mem, t: u64, r: MemResult) {
+    for f in m.txs[t].stamps.clone() {
+        if m.futures[f - 1].live && m.futures[f - 1].result is .Stamp { m.futures[f - 1].result = r.clone() }
+    }
+    m.txs[t].stamps.clear()
+}
+
+/// The result of `f`, which the wait destroys.
+priv fn take(mut m: Mem, f: u64) -> MemResult {
+    let i = f - 1
+    if !m.futures[i].live { return .Failed(CLIENT_INVALID_OPERATION) }
+    let r = std.mem.replace(mut m.futures[i].result, .Unit)
+    m.futures[i].live = false
+    if r is .Stamp { .Failed(FUTURE_NOT_SET) } else { r }
+}
+
+priv fn failed(r: MemResult) -> i32 {
+    match r {
+        .Failed(code) => code,
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------------------------
+
+/// Forget what transaction `t` did. `full` (`reset`) also forgets its retries and retry limit,
+/// which `on_error` keeps.
+priv fn reset_tx(mut m: Mem, t: u64, full: bool) {
+    settle_stamps(mut m, t, .Failed(TRANSACTION_CANCELLED))
+    let retries = m.txs[t].retries
+    let retry_limit = m.txs[t].retry_limit
+    m.txs[t] = tx_new()
+    if !full {
+        m.txs[t].retries = retries
+        m.txs[t].retry_limit = retry_limit
+    }
+}
+
+/// Take transaction `t`'s snapshot if it has none: 0, or the error of its read version.
+priv fn ensure_view(mut m: Mem, t: u64) -> i32 {
+    if m.txs[t].has_view { return 0 }
+    let rv = m.txs[t].read_version
+    if rv > m.version { return FUTURE_VERSION }
+    if rv >= 0 && rv < m.version { return TRANSACTION_TOO_OLD }
+    m.txs[t].read_version = m.version
+    let view: std.BTreeMap<Vec<u8>, Vec<u8>> = std.BTreeMap.new()
+    for kv in m.rows.entries_cloned() { view.insert(kv.0.clone(), kv.1.clone()) }
+    for mu in m.txs[t].mutations.clone() { apply(mut view, mu, .None) }
+    m.txs[t].view = view
+    m.txs[t].has_view = true
+    0
+}
+
+/// 0 when transaction `t` may read now, else the error its read fails with.
+priv fn read_check(mut m: Mem, t: u64) -> i32 {
+    if m.txs[t].cancelled { return TRANSACTION_CANCELLED }
+    ensure_view(mut m, t)
+}
+
+/// Whether the newest write of `t` to `key` sets or clears it, so a read needs no conflict range;
+/// `accessed_unreadable` when it is a versionstamped value.
+priv fn own_write(t: MemTx, key: [u8]) -> i32 {
+    let i = t.mutations.len()
+    while i > 0 {
+        i -= 1
+        match t.mutations[i] {
+            .Set(k, _) => if k.view_of() == key { return 1 },
+            .Clear(r) => if !lt(key, r.begin.view_of()) && lt(key, r.end.view_of()) { return 1 },
+            .Atomic(k, _, op) => if op != 14 && k.view_of() == key {
+                return if op == 15 { -1 } else { 0 }
+            },
+        }
+    }
+    0
+}
+
+priv fn mem_get(mut m: Mem, t: u64, key: [u8], snapshot: bool) -> MemResult {
+    let code = read_check(mut m, t)
+    if code != 0 { return .Failed(code) }
+    if !lt(key, key_limit(m.txs[t], true).view_of()) { return .Failed(KEY_OUTSIDE_LEGAL_RANGE) }
+    let own = own_write(m.txs[t], key)
+    if own < 0 { return .Failed(ACCESSED_UNREADABLE) }
+    if !snapshot && own == 0 { m.txs[t].reads.push(point(key)) }
+    .Value(m.txs[t].view.get_cloned(key.to_vec()))
+}
+
+priv fn mem_get_key(mut m: Mem, t: u64, key: [u8], or_equal: bool, offset: i32, snapshot: bool) -> MemResult {
+    let code = read_check(mut m, t)
+    if code != 0 { return .Failed(code) }
+    let limit = key_limit(m.txs[t], true)
+    if lt(limit.view_of(), key) { return .Failed(KEY_OUTSIDE_LEGAL_RANGE) }
+    let found = resolve(m.txs[t].view, key, or_equal, offset, limit.view_of())
+    if !snapshot {
+        let lo = min_key(key, found.view_of())
+        let hi = max_key(key, found.view_of())
+        m.txs[t].reads.push(MemRange { begin: lo, end: key_after(hi.view_of()) })
+    }
+    .Key(found)
+}
+
+/// How many rows one page of a range read holds: everything in `WantAll` and `Exact`, else a
+/// page that grows with the iteration, like the cluster's.
+priv fn page_rows(mode: i32, iteration: i32) -> u64 {
+    if mode == -2 || mode == 0 { return std.u64.MAX }
+    let it: u64 = if iteration < 1 { 1 } else { iteration.to_u64() }
+    100 * std.num.min(it, 1000)
+}
+
+priv fn mem_range(
+    mut m: Mem,
+    t: u64,
+    begin: [u8],
+    begin_or_equal: bool,
+    begin_offset: i32,
+    end: [u8],
+    end_or_equal: bool,
+    end_offset: i32,
+    limit: i32,
+    mode: i32,
+    iteration: i32,
+    snapshot: bool,
+    reverse: bool,
+) -> MemResult {
+    let code = read_check(mut m, t)
+    if code != 0 { return .Failed(code) }
+    if mode == 0 && limit <= 0 { return .Failed(EXACT_MODE_WITHOUT_LIMITS) }
+    let kl = key_limit(m.txs[t], true)
+    if lt(kl.view_of(), begin) || lt(kl.view_of(), end) { return .Failed(KEY_OUTSIDE_LEGAL_RANGE) }
+    let b = resolve(m.txs[t].view, begin, begin_or_equal, begin_offset, kl.view_of())
+    let e = resolve(m.txs[t].view, end, end_or_equal, end_offset, kl.view_of())
+    let items: Vec<KeyValue> = []
+    let more = false
+    let lo = min_key(begin, b.view_of())
+    let hi = max_key(end, e.view_of())
+    if lt(b.view_of(), e.view_of()) {
+        let rows = m.txs[t].view.range_cloned(.Included { value: b.clone() }, .Excluded { value: e.clone() })
+        if reverse { rows.reverse() }
+        let want: u64 = if limit > 0 { limit.to_u64() } else { std.u64.MAX }
+        let n = std.num.min(std.num.min(want, page_rows(mode, iteration)), rows.len())
+        for i in 0..n { items.push(KeyValue { key: rows[i].0.clone(), value: rows[i].1.clone() }) }
+        more = n < rows.len()
+        if more {
+            // Only the rows returned were read: the conflict range stops at the last of them.
+            let last = items[n - 1].key.clone()
+            if reverse { lo = last } else { hi = key_after(last.view_of()) }
+        }
+    }
+    if !snapshot && lt(lo.view_of(), hi.view_of()) { m.txs[t].reads.push(MemRange { begin: lo, end: hi }) }
+    .Range(RangePage { items, more })
+}
+
+/// Record a write of `t` (a mutation and its write conflict range), applying it to the snapshot.
+priv fn write(mut m: Mem, t: u64, mu: MemMutation, conflict: Option<MemRange>) {
+    if m.txs[t].has_view { apply(mut m.txs[t].view, mu, .None) }
+    m.txs[t].mutations.push(mu.clone())
+    if m.txs[t].no_write_conflict {
+        m.txs[t].no_write_conflict = false
+    } else if conflict is .Some(r) {
+        m.txs[t].writes.push(r.clone())
+    }
+}
+
+/// Make the commit of `t` fail with `code` (the first such error wins).
+priv fn defer_error(mut m: Mem, t: u64, code: i32) {
+    if m.txs[t].error == 0 { m.txs[t].error = code }
+}
+
+/// 0 when `t` may write `key`, else the error its commit fails with.
+priv fn write_key_error(t: MemTx, key: [u8]) -> i32 {
+    if key.len() > KEY_SIZE_LIMIT { return KEY_TOO_LARGE }
+    if !lt(key, key_limit(t, false).view_of()) { return KEY_OUTSIDE_LEGAL_RANGE }
+    0
+}
+
+priv fn mem_set(mut m: Mem, t: u64, key: [u8], value: [u8]) {
+    if m.txs[t].cancelled { return }
+    let code = write_key_error(m.txs[t], key)
+    if code != 0 { return defer_error(mut m, t, code) }
+    if value.len() > VALUE_SIZE_LIMIT { return defer_error(mut m, t, VALUE_TOO_LARGE) }
+    write(mut m, t, .Set(key.to_vec(), value.to_vec()), .Some(point(key)))
+}
+
+priv fn mem_clear_range(mut m: Mem, t: u64, begin: [u8], end: [u8]) {
+    if m.txs[t].cancelled { return }
+    if lt(end, begin) { return defer_error(mut m, t, INVERTED_RANGE) }
+    if lt(key_limit(m.txs[t], false).view_of(), end) { return defer_error(mut m, t, KEY_OUTSIDE_LEGAL_RANGE) }
+    if begin == end { return }
+    let r = MemRange { begin: begin.to_vec(), end: end.to_vec() }
+    write(mut m, t, .Clear(r.clone()), .Some(r))
+}
+
+priv fn mem_atomic(mut m: Mem, t: u64, key: [u8], param: [u8], op: i32) {
+    if m.txs[t].cancelled { return }
+    if !is_atomic_code(op) { return defer_error(mut m, t, INVALID_MUTATION_TYPE) }
+    let probe: Vec<u8> = Vec.filled(10, 0u8)
+    if op == 14 {
+        let .Some(k) = fill_stamp(key, probe.view_of()) else { return defer_error(mut m, t, CLIENT_INVALID_OPERATION) }
+        let code = write_key_error(m.txs[t], k.view_of())
+        if code != 0 { return defer_error(mut m, t, code) }
+        // Its write conflict range is only known at commit.
+        return write(mut m, t, .Atomic(key.to_vec(), param.to_vec(), op), .None)
+    }
+    let code = write_key_error(m.txs[t], key)
+    if code != 0 { return defer_error(mut m, t, code) }
+    if op == 15 && fill_stamp(param, probe.view_of()).is_none() { return defer_error(mut m, t, CLIENT_INVALID_OPERATION) }
+    if param.len() > VALUE_SIZE_LIMIT { return defer_error(mut m, t, VALUE_TOO_LARGE) }
+    write(mut m, t, .Atomic(key.to_vec(), param.to_vec(), op), .Some(point(key)))
+}
+
+priv fn approximate_size(t: MemTx) -> u64 {
+    let n: u64 = 0
+    for mu in t.mutations {
+        n += match mu {
+            .Set(k, v) => k.len() + v.len(),
+            .Clear(r) => r.begin.len() + r.end.len(),
+            .Atomic(k, p, _) => k.len() + p.len(),
+        }
+    }
+    for r in t.reads { n += r.begin.len() + r.end.len() }
+    for r in t.writes { n += r.begin.len() + r.end.len() }
+    n
+}
+
+priv fn conflicts(m: Mem, t: u64) -> bool {
+    let rv = m.txs[t].read_version
+    // No read version yet: the commit takes the newest one, which no commit can be after.
+    if rv < 0 { return false }
+    for r in m.txs[t].reads {
+        for w in m.written {
+            if w.version > rv && overlaps(r, w.range) { return true }
+        }
+    }
+    false
+}
+
+/// Drop the write ranges no live transaction can conflict with any more.
+priv fn prune_written(mut m: Mem) {
+    let oldest = m.version
+    for t in m.txs {
+        if t.live && t.read_version >= 0 && t.read_version < oldest { oldest = t.read_version }
+    }
+    let keep: Vec<MemWritten> = []
+    for w in m.written {
+        if w.version > oldest { keep.push(w.clone()) }
+    }
+    m.written = keep
+}
+
+priv fn next_fault(mut m: Mem) -> i32 {
+    if m.faults.is_empty() { return 0 }
+    let code = m.faults[0]
+    m.faults.drop_front(1)
+    code
+}
+
+priv fn mem_commit(mut m: Mem, t: u64) -> MemResult {
+    if m.txs[t].cancelled { return .Failed(TRANSACTION_CANCELLED) }
+    let code = m.txs[t].error
+    if code == 0 && approximate_size(m.txs[t]) > TRANSACTION_SIZE_LIMIT { code = TRANSACTION_TOO_LARGE }
+    let fault = next_fault(mut m)
+    if code == 0 && fault != 0 && fault != COMMIT_UNKNOWN_RESULT { code = fault }
+    if code == 0 && m.txs[t].mutations.is_empty() && m.txs[t].writes.is_empty() {
+        // Read-only: nothing to check or write.
+        m.txs[t].committed_version = -1
+        settle_stamps(mut m, t, .Failed(NO_COMMIT_VERSION))
+        return if fault != 0 { .Failed(fault) } else { .Unit }
+    }
+    if code == 0 && conflicts(m, t) { code = NOT_COMMITTED }
+    if code != 0 {
+        settle_stamps(mut m, t, .Failed(code))
+        return .Failed(code)
+    }
+    m.version += 1
+    let v = m.version
+    let stamp = stamp_of(v)
+    for mu in m.txs[t].mutations.clone() {
+        apply(mut m.rows, mu, .Some(stamp.clone()))
+        if mu is .Atomic(k, _, 14) {
+            if fill_stamp(k.view_of(), stamp.view_of()) is .Some(key) {
+                m.written.push(MemWritten { range: point(key.view_of()), version: v })
+            }
+        }
+    }
+    for r in m.txs[t].writes.clone() { m.written.push(MemWritten { range: r.clone(), version: v }) }
+    m.txs[t].committed_version = v
+    m.commits += 1
+    settle_stamps(mut m, t, .Key(stamp))
+    prune_written(mut m)
+    if fault != 0 { .Failed(fault) } else { .Unit }
+}
+
+priv fn mem_on_error(mut m: Mem, t: u64, code: i32) -> MemResult {
+    if !mem_predicate(PREDICATE_RETRYABLE, code) { return .Failed(code) }
+    let limit = m.txs[t].retry_limit
+    if limit >= 0 && m.txs[t].retries >= limit { return .Failed(code) }
+    m.txs[t].retries += 1
+    reset_tx(mut m, t, false)
+    .Unit
+}
+
+priv fn option_value_int(value: [u8]) -> Option<i64> {
+    if value.len() != 8 { return .None }
+    .Some(std.bytes.load_u64_le(value, 0).to_i64())
+}
+
+priv fn mem_set_option(mut m: Mem, t: u64, option: i32, value: [u8]) -> i32 {
+    if option == TR_OPTION_ACCESS_SYSTEM_KEYS {
+        m.txs[t].system = true
+    } else if option == TR_OPTION_READ_SYSTEM_KEYS {
+        m.txs[t].read_system = true
+    } else if option == TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE {
+        m.txs[t].no_write_conflict = true
+    } else if option == TR_OPTION_RETRY_LIMIT {
+        let .Some(n) = option_value_int(value) else { return INVALID_OPTION_VALUE }
+        m.txs[t].retry_limit = n
+    }
+    0
+}
+
+priv fn mem_destroy_tx(mut m: Mem, t: u64) {
+    settle_stamps(mut m, t, .Failed(TRANSACTION_CANCELLED))
+    m.txs[t] = tx_new()
+    m.txs[t].live = false
+}
+
+priv fn count_live_txs(m: Mem) -> u64 {
+    let n: u64 = 0
+    for t in m.txs { if t.live { n += 1 } }
+    n
+}
+
+priv fn count_live_futures(m: Mem) -> u64 {
+    let n: u64 = 0
+    for f in m.futures { if f.live { n += 1 } }
+    n
+}
+
+priv fn count_live_databases(m: Mem) -> u64 {
+    let n: u64 = 0
+    for d in m.databases { if d { n += 1 } }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// The layer
+// ---------------------------------------------------------------------------------------------
+
+/// FoundationDB in memory, for the length of the enclosing `provide`.
+pub layer Sys.Memory: Sys, MemoryControl {
+    let state: std.sync.Shared<std.sync.Mutex<Mem>> = std.sync.Shared.new_mutex<Mem>(mem_new())
+
+    fn max_api_version() -> i32 { API_VERSION }
+    fn boot(api_version: i32) fails { Error } {
+        if api_version > API_VERSION || api_version < 510 { fail Error { code: API_VERSION_NOT_SUPPORTED } }
+    }
+    fn stop() fails { Error } {}
+    fn network_set_option(option: i32, value: [u8]) fails { Error } {}
+
+    fn error_message(code: i32) -> str { mem_message(code) }
+    fn error_predicate(predicate: i32, code: i32) -> bool { mem_predicate(predicate, code) }
+
+    fn create_database(path: [u8]) -> u64 fails { Error } {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(true); out = m.databases.len() } })
+        out
+    }
+    fn database_destroy(db: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.databases[db - 1] = false })
+    }
+    fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {}
+    fn database_get_client_status(db: u64) -> u64 { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
+    fn database_create_transaction(db: u64) -> u64 fails { Error } {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.txs.push(tx_new()); out = m.txs.len() } })
+        out
+    }
+
+    fn transaction_destroy(tr: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_destroy_tx(mut m, tr - 1) })
+    }
+    fn transaction_reset(tr: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => reset_tx(mut m, tr - 1, true) })
+    }
+    fn transaction_cancel(tr: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            settle_stamps(mut m, tr - 1, .Failed(TRANSACTION_CANCELLED))
+            m.txs[tr - 1].cancelled = true
+        } })
+    }
+    fn transaction_set_option(tr: u64, option: i32, value: [u8]) fails { Error } {
+        let code: i32 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => code = mem_set_option(mut m, tr - 1, option, value) })
+        check(code)?
+    }
+    fn transaction_set_read_version(tr: u64, version: i64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            m.txs[tr - 1].read_version = version
+            m.txs[tr - 1].has_view = false
+        } })
+    }
+    fn transaction_get_read_version(tr: u64) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let code = read_check(mut m, tr - 1)
+            let r: MemResult = if code != 0 { .Failed(code) } else { .Int(m.txs[tr - 1].read_version) }
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_get(tr: u64, key: [u8], snapshot: bool) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r = mem_get(mut m, tr - 1, key, snapshot)
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_get_key(tr: u64, key: [u8], or_equal: bool, offset: i32, snapshot: bool) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r = mem_get_key(mut m, tr - 1, key, or_equal, offset, snapshot)
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_get_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        limit: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r = mem_range(mut m, tr - 1, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, mode, iteration, snapshot, reverse)
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 {
+        self_future(state, .Failed(UNSUPPORTED_OPERATION))
+    }
+    fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 {
+        self_future(state, .Failed(UNSUPPORTED_OPERATION))
+    }
+    fn transaction_set(tr: u64, key: [u8], value: [u8]) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_set(mut m, tr - 1, key, value) })
+    }
+    fn transaction_clear(tr: u64, key: [u8]) {
+        let end = key_after(key)
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_clear_range(mut m, tr - 1, key, end.view_of()) })
+    }
+    fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_clear_range(mut m, tr - 1, begin, end) })
+    }
+    fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_atomic(mut m, tr - 1, key, param, op) })
+    }
+    fn transaction_commit(tr: u64) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r = mem_commit(mut m, tr - 1)
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_get_committed_version(tr: u64) -> i64 fails { Error } {
+        let out: i64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = m.txs[tr - 1].committed_version })
+        out
+    }
+    fn transaction_get_versionstamp(tr: u64) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r: MemResult = if m.txs[tr - 1].cancelled { .Failed(TRANSACTION_CANCELLED) } else { .Stamp }
+            out = future(mut m, r)
+            if r is .Stamp { m.txs[tr - 1].stamps.push(out) }
+        } })
+        out
+    }
+    fn transaction_get_approximate_size(tr: u64) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let n = approximate_size(m.txs[tr - 1])
+            out = future(mut m, .Int(n.to_i64()))
+        } })
+        out
+    }
+    fn transaction_watch(tr: u64, key: [u8]) -> u64 { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
+    fn transaction_on_error(tr: u64, code: i32) -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            let r = mem_on_error(mut m, tr - 1, code)
+            out = future(mut m, r)
+        } })
+        out
+    }
+    fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error } {
+        if kind != 0 && kind != 1 { fail Error { code: INVALID_OPTION_VALUE } }
+        if lt(end, begin) { fail Error { code: INVERTED_RANGE } }
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            if begin != end {
+                let r = MemRange { begin: begin.to_vec(), end: end.to_vec() }
+                if kind == 0 { m.txs[tr - 1].reads.push(r) } else { m.txs[tr - 1].writes.push(r) }
+            }
+        } })
+    }
+
+    fn future_cancel(f: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            if m.futures[f - 1].result is .Stamp { m.futures[f - 1].result = .Failed(OPERATION_CANCELLED) }
+        } })
+    }
+    fn future_destroy(f: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
+            m.futures[f - 1].live = false
+            m.futures[f - 1].result = .Unit
+        } })
+    }
+    fn future_is_ready(f: u64) -> bool {
+        let out = true
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = !(m.futures[f - 1].result is .Stamp) })
+        out
+    }
+    fn wait_unit(f: u64) fails { Error } {
+        check(failed(take_shared(state, f)))?
+    }
+    fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error } {
+        match take_shared(state, f) {
+            .Value(v) => v,
+            r => fail Error { code: wrong_kind(r) },
+        }
+    }
+    fn wait_key(f: u64) -> Vec<u8> fails { Error } {
+        match take_shared(state, f) {
+            .Key(k) => k,
+            r => fail Error { code: wrong_kind(r) },
+        }
+    }
+    fn wait_int64(f: u64) -> i64 fails { Error } {
+        match take_shared(state, f) {
+            .Int(n) => n,
+            r => fail Error { code: wrong_kind(r) },
+        }
+    }
+    fn wait_range(f: u64) -> RangePage fails { Error } {
+        match take_shared(state, f) {
+            .Range(p) => p,
+            r => fail Error { code: wrong_kind(r) },
+        }
+    }
+    fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error } {
+        match take_shared(state, f) {
+            .Keys(ks) => ks,
+            r => fail Error { code: wrong_kind(r) },
+        }
+    }
+
+    fn fail_commits(codes: [i32]) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.faults = codes.to_vec() })
+    }
+    fn live_transactions() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = count_live_txs(m) })
+        out
+    }
+    fn live_futures() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = count_live_futures(m) })
+        out
+    }
+    fn live_databases() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = count_live_databases(m) })
+        out
+    }
+    fn commits() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = m.commits })
+        out
+    }
+}
+
+/// A new future of `state` that holds `r`.
+priv fn self_future(state: std.sync.Shared<std.sync.Mutex<Mem>>, r: MemResult) -> u64 {
+    let out: u64 = 0
+    std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = future(mut m, r.clone()) })
+    out
+}
+
+priv fn take_shared(state: std.sync.Shared<std.sync.Mutex<Mem>>, f: u64) -> MemResult {
+    let out: MemResult = .Unit
+    std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = take(mut m, f) })
+    out
+}
+
+/// The error of a wait that found `r`: its own error, or `internal_error` for a result of
+/// another kind.
+priv fn wrong_kind(r: MemResult) -> i32 {
+    let code = failed(r)
+    if code != 0 { code } else { INTERNAL_ERROR }
+}

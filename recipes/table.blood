@@ -38,7 +38,7 @@ pub fn Table.set_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col
 }
 
 /// The value of one cell, or `None` when it is empty. One read, in row order.
-pub fn Table.get_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Table.get_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
     let key = t.rows.pack([row.clone(), col.clone()])
     let got = tr.get(key.view_of()) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     match got {
@@ -54,12 +54,12 @@ pub fn Table.clear_cell(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, c
 }
 
 /// Every non-empty cell of `row`, by column in tuple order.
-pub fn Table.get_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Table.get_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
     cells(t.rows, tr, row)?
 }
 
 /// Every non-empty cell of `col`, by row in tuple order.
-pub fn Table.get_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Table.get_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
     cells(t.cols, tr, col)?
 }
 
@@ -70,7 +70,7 @@ pub fn Table.get_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element) -> V
 /// and makes `get_col` return values `get_row` no longer has. This one reads the row first and
 /// clears each old cell in column order too, so it reads the row and can conflict with writers of
 /// that row.
-pub fn Table.set_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Table.set_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys } fails { Error } {
     for old in t.get_row(tr, row)? {
         t.clear_cell(tr, row, old.key)
     }
@@ -81,7 +81,7 @@ pub fn Table.set_row(t: Table, tr: fdb.Transaction, row: fdb.tuple.Element, cell
 
 /// Replace `col` with `cells` (`key` is the row), as `set_row` does for a row. The Java recipe
 /// has it; the Python one does not.
-pub fn Table.set_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
+pub fn Table.set_col(t: Table, tr: fdb.Transaction, col: fdb.tuple.Element, cells: [Cell]) needs { fdb.Sys } fails { Error } {
     for old in t.get_col(tr, col)? {
         t.clear_cell(tr, old.key, col)
     }
@@ -97,7 +97,7 @@ pub fn Table.delete(t: Table, tr: fdb.Transaction) needs { fdb.Sys } {
 }
 
 /// The cells under `(index, first)`: `(index, first, key) = value`.
-priv fn cells(index: fdb.tuple.Subspace, tr: fdb.Transaction, first: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys, std.sys.Poll } fails { Error } {
+priv fn cells(index: fdb.tuple.Subspace, tr: fdb.Transaction, first: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
     let (begin, end) = index.range([first.clone()])
     let out: Vec<Cell> = []
     for kv in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {

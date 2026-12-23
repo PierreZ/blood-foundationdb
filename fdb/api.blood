@@ -6,23 +6,23 @@ pub const API_VERSION: i32 = 740
 
 /// The newest API version the loaded libfdb_c supports.
 pub fn max_api_version() -> i32 needs { Sys } {
-    Sys.get_max_api_version()
+    Sys.max_api_version()
 }
 
 /// Select `API_VERSION` (or the library's maximum, if lower), set up the network and run it on
 /// its own thread. Safe to call more than once; `Database.open` calls it.
 pub fn boot() needs { Sys } fails { Error } {
-    let v = std.num.min(API_VERSION, Sys.get_max_api_version())
-    check(Sys.boot(v))?
+    let v = std.num.min(API_VERSION, Sys.max_api_version())
+    Sys.boot(v)?
 }
 
 /// Select `api_version` instead of the default, then boot. Only the first boot of the process
 /// chooses the version.
 pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {
-    check(Sys.boot(api_version))?
+    Sys.boot(api_version)?
 }
 
 /// Stop the network and wait for its thread. The network cannot start again in this process.
 pub fn stop() needs { Sys } fails { Error } {
-    check(Sys.stop())?
+    Sys.stop()?
 }

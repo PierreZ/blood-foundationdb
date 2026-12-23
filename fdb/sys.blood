@@ -1,75 +1,351 @@
-/// Raw bindings to `libfdb_c`, through `c/fdb_blood.c`.
+/// What the client needs from FoundationDB: the `Sys` service, and its layers.
 ///
-/// Handles are `u64`, byte slices travel as `(pointer, size_t)`. Every op is `priv`: the rest of
-/// the package wraps them in `Database`, `Transaction` and the future helpers.
+/// Every function of the client declares `needs { Sys }`. `Sys` is a plain Blood service, so a
+/// program or a test chooses what is underneath with one `provide`:
+///
+/// - `provide { fdb.Cluster }`: a real cluster, through `libfdb_c` (`Sys.Live` over the C API);
+/// - `provide { fdb.Sys.Memory }`: FoundationDB in memory, in one process, with no cluster and no
+///   `libfdb_c` (`memory.blood`);
+/// - add `fdb.Sys.Faulty` to either one to make the next commits fail (`faulty.blood`).
+///
+/// Handles are `u64`. Every op is `priv`: the rest of the package wraps them in `Database`,
+/// `Transaction` and the futures. A future handle ends in exactly one `wait_*` op, which waits
+/// for it, reads its result and destroys it, or in `future_destroy`.
 namespace fdb
 
-/// The C API. Wire `provide { fdb.Sys, std.sys.Poll.Live }` at a program's root or in a test.
-pub shareable extern service Sys {
-    priv fn get_max_api_version() -> i32 = "bfdb_get_max_api_version";
-    priv fn boot(api_version: i32) -> i32 = "bfdb_boot";
-    priv fn stop() -> i32 = "bfdb_stop";
-    priv fn network_set_option(option: i32, value: [u8]) -> i32 = "bfdb_network_set_option";
+/// FoundationDB, as the client uses it.
+pub shareable service Sys {
+    priv fn max_api_version() -> i32;
+    priv fn boot(api_version: i32) fails { Error };
+    priv fn stop() fails { Error };
+    priv fn network_set_option(option: i32, value: [u8]) fails { Error };
 
-    priv fn error_message(code: i32, mut out: [u8]) -> u64 = "bfdb_error_message";
-    priv fn error_predicate(predicate: i32, code: i32) -> i32 = "bfdb_error_predicate";
+    priv fn error_message(code: i32) -> str;
+    priv fn error_predicate(predicate: i32, code: i32) -> bool;
 
-    priv fn create_database(path: [u8], mut out_db: u64) -> i32 = "bfdb_create_database";
-    priv fn database_destroy(db: u64) = "bfdb_database_destroy";
-    priv fn database_set_option(db: u64, option: i32, value: [u8]) -> i32 = "bfdb_database_set_option";
-    priv fn database_get_client_status(db: u64) -> u64 = "bfdb_database_get_client_status";
-    priv fn database_create_transaction(db: u64, mut out_tr: u64) -> i32 = "bfdb_database_create_transaction";
+    priv fn create_database(path: [u8]) -> u64 fails { Error };
+    priv fn database_destroy(db: u64);
+    priv fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error };
+    priv fn database_get_client_status(db: u64) -> u64;
+    priv fn database_create_transaction(db: u64) -> u64 fails { Error };
 
-    priv fn transaction_destroy(tr: u64) = "bfdb_transaction_destroy";
-    priv fn transaction_reset(tr: u64) = "bfdb_transaction_reset";
-    priv fn transaction_cancel(tr: u64) = "bfdb_transaction_cancel";
-    priv fn transaction_set_option(tr: u64, option: i32, value: [u8]) -> i32 = "bfdb_transaction_set_option";
-    priv fn transaction_set_read_version(tr: u64, version: i64) = "bfdb_transaction_set_read_version";
-    priv fn transaction_get_read_version(tr: u64) -> u64 = "bfdb_transaction_get_read_version";
-    priv fn transaction_get(tr: u64, key: [u8], snapshot: i32) -> u64 = "bfdb_transaction_get";
-    priv fn transaction_get_key(tr: u64, key: [u8], or_equal: i32, offset: i32, snapshot: i32) -> u64 = "bfdb_transaction_get_key";
+    priv fn transaction_destroy(tr: u64);
+    priv fn transaction_reset(tr: u64);
+    priv fn transaction_cancel(tr: u64);
+    priv fn transaction_set_option(tr: u64, option: i32, value: [u8]) fails { Error };
+    priv fn transaction_set_read_version(tr: u64, version: i64);
+    priv fn transaction_get_read_version(tr: u64) -> u64;
+    priv fn transaction_get(tr: u64, key: [u8], snapshot: bool) -> u64;
+    priv fn transaction_get_key(tr: u64, key: [u8], or_equal: bool, offset: i32, snapshot: bool) -> u64;
     priv fn transaction_get_range(
         tr: u64,
         begin: [u8],
-        begin_or_equal: i32,
+        begin_or_equal: bool,
         begin_offset: i32,
         end: [u8],
-        end_or_equal: i32,
+        end_or_equal: bool,
         end_offset: i32,
         limit: i32,
-        target_bytes: i32,
         mode: i32,
         iteration: i32,
-        snapshot: i32,
-        reverse: i32,
-    ) -> u64 = "bfdb_transaction_get_range";
-    priv fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 = "bfdb_transaction_get_estimated_range_size_bytes";
-    priv fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 = "bfdb_transaction_get_range_split_points";
-    priv fn transaction_set(tr: u64, key: [u8], value: [u8]) = "bfdb_transaction_set";
-    priv fn transaction_clear(tr: u64, key: [u8]) = "bfdb_transaction_clear";
-    priv fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) = "bfdb_transaction_clear_range";
-    priv fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32) = "bfdb_transaction_atomic_op";
-    priv fn transaction_commit(tr: u64) -> u64 = "bfdb_transaction_commit";
-    priv fn transaction_get_committed_version(tr: u64, mut out_version: i64) -> i32 = "bfdb_transaction_get_committed_version";
-    priv fn transaction_get_versionstamp(tr: u64) -> u64 = "bfdb_transaction_get_versionstamp";
-    priv fn transaction_get_approximate_size(tr: u64) -> u64 = "bfdb_transaction_get_approximate_size";
-    priv fn transaction_watch(tr: u64, key: [u8]) -> u64 = "bfdb_transaction_watch";
-    priv fn transaction_on_error(tr: u64, code: i32) -> u64 = "bfdb_transaction_on_error";
-    priv fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) -> i32 = "bfdb_transaction_add_conflict_range";
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64;
+    priv fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64;
+    priv fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64;
+    priv fn transaction_set(tr: u64, key: [u8], value: [u8]);
+    priv fn transaction_clear(tr: u64, key: [u8]);
+    priv fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]);
+    priv fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32);
+    priv fn transaction_commit(tr: u64) -> u64;
+    priv fn transaction_get_committed_version(tr: u64) -> i64 fails { Error };
+    priv fn transaction_get_versionstamp(tr: u64) -> u64;
+    priv fn transaction_get_approximate_size(tr: u64) -> u64;
+    priv fn transaction_watch(tr: u64, key: [u8]) -> u64;
+    priv fn transaction_on_error(tr: u64, code: i32) -> u64;
+    priv fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error };
 
-    priv fn future_destroy(f: u64) = "bfdb_future_destroy";
-    priv fn future_cancel(f: u64) = "bfdb_future_cancel";
-    priv fn future_is_ready(f: u64) -> i32 = "bfdb_future_is_ready";
-    priv fn future_error(f: u64) -> i32 = "bfdb_future_error";
-    priv fn future_wait_start(f: u64, mut out_handoff: u64, mut out_fd: i32) -> i32 = "bfdb_future_wait_start";
-    priv fn future_wait_release(handoff: u64) = "bfdb_future_wait_release";
-    priv fn future_get_int64(f: u64, mut out: i64) -> i32 = "bfdb_future_get_int64";
-    priv fn future_value_len(f: u64, mut out_present: i32, mut out_len: u64) -> i32 = "bfdb_future_value_len";
-    priv fn future_value_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_value_copy";
-    priv fn future_key_len(f: u64, mut out_len: u64) -> i32 = "bfdb_future_key_len";
-    priv fn future_key_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_key_copy";
-    priv fn future_kv_size(f: u64, mut out_count: i32, mut out_more: i32, mut out_bytes: u64) -> i32 = "bfdb_future_kv_size";
-    priv fn future_kv_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_kv_copy";
-    priv fn future_key_array_size(f: u64, mut out_count: i32, mut out_bytes: u64) -> i32 = "bfdb_future_key_array_size";
-    priv fn future_key_array_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_key_array_copy";
+    priv fn future_cancel(f: u64);
+    priv fn future_destroy(f: u64);
+    priv fn future_is_ready(f: u64) -> bool;
+    /// Wait for `f`, then destroy it: nothing, or its error.
+    priv fn wait_unit(f: u64) fails { Error };
+    priv fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error };
+    priv fn wait_key(f: u64) -> Vec<u8> fails { Error };
+    priv fn wait_int64(f: u64) -> i64 fails { Error };
+    priv fn wait_range(f: u64) -> RangePage fails { Error };
+    priv fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error };
+}
+
+/// A real cluster: `Sys.Live` with what it needs. `provide { fdb.Cluster }` at a program's root
+/// or in a test that talks to a cluster.
+pub bundle Cluster = { Sys.Live, Native, std.sys.Poll.Live }
+
+priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// `Sys` over the C API. A wait parks the task on the future's callback (`future.blood`), which
+/// is why this layer needs `std.sys.Poll` and its callers do not.
+pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
+    fn max_api_version() -> i32 { Native.get_max_api_version() }
+    fn boot(api_version: i32) fails { Error } { check(Native.boot(api_version))? }
+    fn stop() fails { Error } { check(Native.stop())? }
+    fn network_set_option(option: i32, value: [u8]) fails { Error } {
+        check(Native.network_set_option(option, value))?
+    }
+
+    fn error_message(code: i32) -> str { native_error_message(code) }
+    fn error_predicate(predicate: i32, code: i32) -> bool { Native.error_predicate(predicate, code) != 0 }
+
+    fn create_database(path: [u8]) -> u64 fails { Error } {
+        let raw: u64 = 0
+        check(Native.create_database(path, mut raw))?
+        raw
+    }
+    fn database_destroy(db: u64) { Native.database_destroy(db) }
+    fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {
+        check(Native.database_set_option(db, option, value))?
+    }
+    fn database_get_client_status(db: u64) -> u64 { Native.database_get_client_status(db) }
+    fn database_create_transaction(db: u64) -> u64 fails { Error } {
+        let raw: u64 = 0
+        check(Native.database_create_transaction(db, mut raw))?
+        raw
+    }
+
+    fn transaction_destroy(tr: u64) { Native.transaction_destroy(tr) }
+    fn transaction_reset(tr: u64) { Native.transaction_reset(tr) }
+    fn transaction_cancel(tr: u64) { Native.transaction_cancel(tr) }
+    fn transaction_set_option(tr: u64, option: i32, value: [u8]) fails { Error } {
+        check(Native.transaction_set_option(tr, option, value))?
+    }
+    fn transaction_set_read_version(tr: u64, version: i64) { Native.transaction_set_read_version(tr, version) }
+    fn transaction_get_read_version(tr: u64) -> u64 { Native.transaction_get_read_version(tr) }
+    fn transaction_get(tr: u64, key: [u8], snapshot: bool) -> u64 {
+        Native.transaction_get(tr, key, flag(snapshot))
+    }
+    fn transaction_get_key(tr: u64, key: [u8], or_equal: bool, offset: i32, snapshot: bool) -> u64 {
+        Native.transaction_get_key(tr, key, flag(or_equal), offset, flag(snapshot))
+    }
+    fn transaction_get_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        limit: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64 {
+        Native.transaction_get_range(
+            tr,
+            begin,
+            flag(begin_or_equal),
+            begin_offset,
+            end,
+            flag(end_or_equal),
+            end_offset,
+            limit,
+            0,
+            mode,
+            iteration,
+            flag(snapshot),
+            flag(reverse),
+        )
+    }
+    fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 {
+        Native.transaction_get_estimated_range_size_bytes(tr, begin, end)
+    }
+    fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 {
+        Native.transaction_get_range_split_points(tr, begin, end, chunk_size)
+    }
+    fn transaction_set(tr: u64, key: [u8], value: [u8]) { Native.transaction_set(tr, key, value) }
+    fn transaction_clear(tr: u64, key: [u8]) { Native.transaction_clear(tr, key) }
+    fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) { Native.transaction_clear_range(tr, begin, end) }
+    fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32) {
+        Native.transaction_atomic_op(tr, key, param, op)
+    }
+    fn transaction_commit(tr: u64) -> u64 { Native.transaction_commit(tr) }
+    fn transaction_get_committed_version(tr: u64) -> i64 fails { Error } {
+        let v: i64 = 0
+        check(Native.transaction_get_committed_version(tr, mut v))?
+        v
+    }
+    fn transaction_get_versionstamp(tr: u64) -> u64 { Native.transaction_get_versionstamp(tr) }
+    fn transaction_get_approximate_size(tr: u64) -> u64 { Native.transaction_get_approximate_size(tr) }
+    fn transaction_watch(tr: u64, key: [u8]) -> u64 { Native.transaction_watch(tr, key) }
+    fn transaction_on_error(tr: u64, code: i32) -> u64 { Native.transaction_on_error(tr, code) }
+    fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error } {
+        check(Native.transaction_add_conflict_range(tr, begin, end, kind))?
+    }
+
+    fn future_cancel(f: u64) { Native.future_cancel(f) }
+    fn future_destroy(f: u64) { Native.future_destroy(f) }
+    fn future_is_ready(f: u64) -> bool { Native.future_is_ready(f) != 0 }
+    fn wait_unit(f: u64) fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+    }
+    fn wait_value(f: u64) -> Option<Vec<u8>> fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_value(f)?
+    }
+    fn wait_key(f: u64) -> Vec<u8> fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_key(f)?
+    }
+    fn wait_int64(f: u64) -> i64 fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        let out: i64 = 0
+        check(Native.future_get_int64(f, mut out))?
+        out
+    }
+    fn wait_range(f: u64) -> RangePage fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_range(f)?
+    }
+    fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_key_array(f)?
+    }
+}
+
+priv fn native_error_message(code: i32) -> str needs { Native } {
+    let buf: Vec<u8> = Vec.filled(128, 0u8)
+    let n = Native.error_message(code, mut buf.items.slice_mut(0, buf.len()))
+    if n > buf.len() {
+        buf = Vec.filled(n, 0u8)
+        let _ = Native.error_message(code, mut buf.items.slice_mut(0, buf.len()))
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "unknown error ${code}"
+}
+
+priv fn read_value(f: u64) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    let present: i32 = 0
+    let len: u64 = 0
+    check(Native.future_value_len(f, mut present, mut len))?
+    if present == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    check(Native.future_value_copy(f, mut out.items.slice_mut(0, len)))?
+    .Some(out)
+}
+
+priv fn read_key(f: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let len: u64 = 0
+    check(Native.future_key_len(f, mut len))?
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    check(Native.future_key_copy(f, mut out.items.slice_mut(0, len)))?
+    out
+}
+
+priv fn read_range(f: u64) -> RangePage needs { Native } fails { Error } {
+    let count: i32 = 0
+    let more: i32 = 0
+    let bytes: u64 = 0
+    check(Native.future_kv_size(f, mut count, mut more, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Native.future_kv_copy(f, mut buf.items.slice_mut(0, bytes)))?
+    RangePage { items: decode_rows(buf.view_of(), count.to_u64()), more: more != 0 }
+}
+
+priv fn read_key_array(f: u64) -> Vec<Vec<u8>> needs { Native } fails { Error } {
+    let count: i32 = 0
+    let bytes: u64 = 0
+    check(Native.future_key_array_size(f, mut count, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Native.future_key_array_copy(f, mut buf.items.slice_mut(0, bytes)))?
+    let b = buf.view_of()
+    let keys: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for _ in 0..count.to_u64() {
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        keys.push(b[at + 4..at + 4 + len].to_vec())
+        at += 4 + len
+    }
+    keys
+}
+
+/// Decode the rows `bfdb_future_kv_copy` encodes: u32 LE key length, key, u32 LE value length,
+/// value.
+priv fn decode_rows(b: [u8], count: u64) -> Vec<KeyValue> {
+    let items: Vec<KeyValue> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for _ in 0..count {
+        let klen = std.bytes.load_u32_le(b, at).to_u64()
+        let key = b[at + 4..at + 4 + klen].to_vec()
+        at += 4 + klen
+        let vlen = std.bytes.load_u32_le(b, at).to_u64()
+        let value = b[at + 4..at + 4 + vlen].to_vec()
+        at += 4 + vlen
+        items.push(KeyValue { key, value })
+    }
+    items
+}
+
+/// How a wait left the park (steps 1 to 3 in `future.blood`): the handoff the waiter still
+/// holds (0 when there is none), and 0 when the future is ready or the error that ended the wait.
+@derive(Copy)
+priv struct Parked {
+    priv handoff: u64
+    priv code: i32
+}
+
+/// Steps 1 to 3: return once `raw` is ready, or once the task is cancelled (`code` is then
+/// `operation_cancelled` and the future may still be pending).
+priv fn park(raw: u64) -> Parked needs { Native, std.sys.Poll } {
+    if Native.future_is_ready(raw) != 0 { return Parked { handoff: 0, code: 0 } }
+    let handoff: u64 = 0
+    let fd: i32 = -1
+    let code = Native.future_wait_start(raw, mut handoff, mut fd)
+    if code != 0 { return Parked { handoff, code } }
+    Parked { handoff, code: wait_readable(fd) }
+}
+
+/// Wait for the handoff's signal: 0 once it is set, `operation_cancelled` when the task is
+/// cancelled first, `internal_error` when the poller fails. The fd stays owned by the handoff.
+priv fn wait_readable(fd: i32) -> i32 needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let signal = std.os.from_raw(fd)
+    let code = poll_signal(mut slot, signal.borrow())
+    let _ = std.os.into_raw(signal)
+    let closed = try { slot.close()?; 0 } catch { std.sys.IoError { .. } => INTERNAL_ERROR }
+    if code != 0 { code } else { closed }
+}
+
+priv fn poll_signal(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd) -> i32 needs { std.sys.Poll } {
+    try {
+        let src = slot.io(fd, std.sys.Interest.of(.Readable))?
+        let _ = std.sync.wait_any(mut slot, [src], .None)?
+        0
+    } catch {
+        std.tasks.Cancelled { .. } => OPERATION_CANCELLED,
+        std.sys.IoError { .. } => INTERNAL_ERROR,
+    }
+}
+
+/// Step 4's precondition: fail with the error that ended the park, else with the future's own.
+priv fn ready(raw: u64, p: Parked) needs { Native } fails { Error } {
+    check(p.code)?
+    check(Native.future_error(raw))?
+}
+
+/// Steps 5 and 6: destroy the future (which posts its cancellation when it is not ready), then
+/// drop the waiter's reference to the handoff.
+priv fn finish(raw: u64, p: Parked) needs { Native } {
+    Native.future_destroy(raw)
+    Native.future_wait_release(p.handoff)
 }
