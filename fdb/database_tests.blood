@@ -3,7 +3,7 @@ namespace fdb
 priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
 /// A subspace for one test, cleared before it starts.
-priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys } fails { Error } {
+priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys, std.sys.Poll } fails { Error } {
     let s = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str(name)])
     let (b, e) = s.range([])
     db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
@@ -11,7 +11,7 @@ priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys } fails
 }
 
 test "set then get in one transaction" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "set-get")?
@@ -29,7 +29,7 @@ test "set then get in one transaction" {
 }
 
 test "range reads page through every row in order" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "range")?
@@ -51,7 +51,7 @@ test "range reads page through every row in order" {
 }
 
 test "atomic add and clear" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "atomic")?
@@ -68,7 +68,7 @@ test "atomic add and clear" {
 }
 
 test "a conflicting commit fails with not_committed and run retries it" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "conflict")?
@@ -106,7 +106,7 @@ test "a conflicting commit fails with not_committed and run retries it" {
 }
 
 test "get_key and versionstamps" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "keys")?
@@ -137,7 +137,7 @@ test "get_key and versionstamps" {
 }
 
 test "versionstamped keys read back as complete versionstamps" {
-    provide { Sys } {
+    provide { Sys, std.sys.Poll.Live } {
         let db = Database.open_default()?
         defer db.close()
         let s = fresh(db, "versionstamps")?
@@ -173,5 +173,70 @@ test "versionstamped keys read back as complete versionstamps" {
             }
             assert got == [.Versionstamp(want), .Int(uv.to_i64())]
         }
+    }
+}
+
+/// Watch `key` in its own transaction and database, count `armed` down once the watch is
+/// committed, then wait for it: 0 once it fires, else the error code that ended the wait.
+priv fn wait_for_change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, std.sys.Poll } {
+    try {
+        let db = Database.open_default()?
+        defer db.close()
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let w = tr.watch(key.view_of())
+        let committed = try { tr.commit()?; 0 } catch { Error { code } => code }
+        armed.count_down()
+        if committed != 0 {
+            w.cancel()
+            return committed
+        }
+        w.wait()?
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+/// Once `armed` is down, write `key`.
+priv fn change(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, std.sys.Poll } {
+    armed.wait()
+    try {
+        let db = Database.open_default()?
+        defer db.close()
+        db.write { mut tr => tr.set(key.view_of(), bytes("changed").view_of()) }?
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+test "a watch wakes its waiter when the key changes" {
+    provide { Sys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "watch-fires")?
+        let k = s.pack([fdb.tuple.Element.str("w")])
+        let armed = std.sync.Latch.new(1)
+        let (fired, changed) = all { wait_for_change(k.clone(), armed), change(k.clone(), armed) }
+        assert changed == 0
+        assert fired == 0
+    }
+}
+
+test "a lost race cancels a pending wait" {
+    provide { Sys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "watch-cancel")?
+        let k = s.pack([fdb.tuple.Element.str("w")])
+        let armed = std.sync.Latch.new(1)
+        // Nothing writes the key: the watch never fires, so only the cancellation of the losing
+        // arm can end its wait and let `race` return.
+        let winner: i32 = race {
+            { let _ = wait_for_change(k.clone(), armed); -1 },
+            { armed.wait(); 1 },
+        }
+        assert winner == 1
     }
 }

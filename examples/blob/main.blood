@@ -8,7 +8,7 @@
 namespace blob
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -39,7 +39,7 @@ priv fn poem(lines: u64) -> str {
     out
 }
 
-priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 
@@ -83,6 +83,6 @@ priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
 }
 
 /// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
-priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
     tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }

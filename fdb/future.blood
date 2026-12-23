@@ -1,14 +1,19 @@
 /// Futures of the C API.
 ///
-/// Each future type is `linear`: it must end in one of its `wait*` functions, which block the
-/// calling thread until the future is ready, read its result and destroy it, or in `cancel`.
+/// Each future type is `linear`: it must end in one of its `wait*` functions, which park the
+/// calling task until the future is ready, read its result and destroy it, or in `cancel`.
 ///
-/// # Waiting through a callback (design of #4, step 2)
+/// A wait needs `std.sys.Poll` next to `Sys` (`provide { fdb.Sys, std.sys.Poll.Live }`). When the
+/// task is cancelled while it waits (a lost `race`, a cancelled scope), the wait destroys the
+/// future, which cancels the operation, and fails with `operation_cancelled` (1101). An error of
+/// the poller itself fails with `internal_error` (4100).
 ///
-/// Blocking in `fdb_future_block_until_ready` holds a thread and cannot be cancelled. Step 2
-/// waits through `fdb_future_set_callback` instead, so a timeout or a lost `race` ends the wait.
-/// The model in `future_model_tests.blood` explores every interleaving of these steps with one
-/// or two waiters, and the C shim implements them as written here.
+/// # Waiting through a callback
+///
+/// Blocking in `fdb_future_block_until_ready` holds a thread and cannot be cancelled, so the
+/// wait goes through `fdb_future_set_callback` instead. The model in `future_model_tests.blood`
+/// explores every interleaving of these steps with one or two waiters, and the C shim and the
+/// helpers below (`park`, `ready`, `finish`) implement them as written here.
 ///
 /// What libfdb_c guarantees (`flow/include/flow/ThreadHelper.h`, `bindings/c/fdb_c.cpp`): a
 /// callback runs at most once, when the future becomes ready; `set_callback` on a ready future
@@ -24,9 +29,10 @@
 /// drops its reference, and never calls back into FDB.
 ///
 /// The wake signal must remember a wake that comes before the wait, and the task's cancellation
-/// must interrupt the wait. The plan: the handoff owns an eventfd (a pipe on macOS) that the
-/// callback writes, and the waiter waits for it to be readable with `std.sync.wait_any`, which
-/// fails with `std.tasks.Cancelled` when the task is cancelled. A `@c_fn` that notifies a
+/// must interrupt the wait. The handoff owns an eventfd (a pipe on macOS) that the callback
+/// writes once and nobody reads, and the waiter waits for it to be readable (level-triggered)
+/// with `std.sync.wait_any`, which fails with `std.tasks.Cancelled` when the task is cancelled
+/// (both checked on Blood 0.0.20, by the watch tests in `database_tests.blood`). A `@c_fn` that notifies a
 /// `WaitFlag` (`wait_cancel`) would satisfy the model too, but would run Blood code on the
 /// network thread, which is not a Blood thread.
 ///
@@ -73,11 +79,12 @@ pub struct RangePage {
     pub more: bool
 }
 
-/// Block until `f` is ready and destroy it, failing with its error.
-pub fn UnitFuture.wait(move f: UnitFuture) needs { Sys } fails { Error } {
+/// Wait until `f` is ready and destroy it, failing with its error.
+pub fn UnitFuture.wait(move f: UnitFuture) needs { Sys, std.sys.Poll } fails { Error } {
     let UnitFuture { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
 }
 
 /// Whether `f` is ready, without blocking.
@@ -91,11 +98,12 @@ pub fn UnitFuture.cancel(move f: UnitFuture) needs { Sys } {
     cancel_raw(raw)
 }
 
-/// Block until `f` is ready: the value, or `.None` when the key is absent.
-pub fn ValueFuture.wait(move f: ValueFuture) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+/// Wait until `f` is ready: the value, or `.None` when the key is absent.
+pub fn ValueFuture.wait(move f: ValueFuture) -> Option<Vec<u8>> needs { Sys, std.sys.Poll } fails { Error } {
     let ValueFuture { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
     let present: i32 = 0
     let len: u64 = 0
     check(Sys.future_value_len(raw, mut present, mut len))?
@@ -110,11 +118,12 @@ pub fn KeyFuture.is_ready(f: KeyFuture) -> bool needs { Sys } {
     Sys.future_is_ready(f.raw) != 0
 }
 
-/// Block until `f` is ready: the key.
-pub fn KeyFuture.wait(move f: KeyFuture) -> Vec<u8> needs { Sys } fails { Error } {
+/// Wait until `f` is ready: the key.
+pub fn KeyFuture.wait(move f: KeyFuture) -> Vec<u8> needs { Sys, std.sys.Poll } fails { Error } {
     let KeyFuture { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
     let len: u64 = 0
     check(Sys.future_key_len(raw, mut len))?
     let out: Vec<u8> = Vec.filled(len, 0u8)
@@ -122,21 +131,23 @@ pub fn KeyFuture.wait(move f: KeyFuture) -> Vec<u8> needs { Sys } fails { Error 
     out
 }
 
-/// Block until `f` is ready: the integer.
-pub fn I64Future.wait(move f: I64Future) -> i64 needs { Sys } fails { Error } {
+/// Wait until `f` is ready: the integer.
+pub fn I64Future.wait(move f: I64Future) -> i64 needs { Sys, std.sys.Poll } fails { Error } {
     let I64Future { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
     let out: i64 = 0
     check(Sys.future_get_int64(raw, mut out))?
     out
 }
 
-/// Block until `f` is ready: the page of rows.
-pub fn RangeFuture.wait(move f: RangeFuture) -> RangePage needs { Sys } fails { Error } {
+/// Wait until `f` is ready: the page of rows.
+pub fn RangeFuture.wait(move f: RangeFuture) -> RangePage needs { Sys, std.sys.Poll } fails { Error } {
     let RangeFuture { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
     let count: i32 = 0
     let more: i32 = 0
     let bytes: u64 = 0
@@ -144,6 +155,60 @@ pub fn RangeFuture.wait(move f: RangeFuture) -> RangePage needs { Sys } fails { 
     let buf: Vec<u8> = Vec.filled(bytes, 0u8)
     check(Sys.future_kv_copy(raw, mut buf.items.slice_mut(0, bytes)))?
     RangePage { items: decode_rows(buf.view_of(), count.to_u64()), more: more != 0 }
+}
+
+/// How a wait left the park (steps 1 to 3): the handoff the waiter still holds (0 when there is
+/// none), and 0 when the future is ready or the error that ended the wait.
+@derive(Copy)
+priv struct Parked {
+    priv handoff: u64
+    priv code: i32
+}
+
+/// Steps 1 to 3: return once `raw` is ready, or once the task is cancelled (`code` is then
+/// `operation_cancelled` and the future may still be pending).
+priv fn park(raw: u64) -> Parked needs { Sys, std.sys.Poll } {
+    if Sys.future_is_ready(raw) != 0 { return Parked { handoff: 0, code: 0 } }
+    let handoff: u64 = 0
+    let fd: i32 = -1
+    let code = Sys.future_wait_start(raw, mut handoff, mut fd)
+    if code != 0 { return Parked { handoff, code } }
+    Parked { handoff, code: wait_readable(fd) }
+}
+
+/// Wait for the handoff's signal: 0 once it is set, `operation_cancelled` when the task is
+/// cancelled first, `internal_error` when the poller fails. The fd stays owned by the handoff.
+priv fn wait_readable(fd: i32) -> i32 needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let signal = std.os.from_raw(fd)
+    let code = poll_signal(mut slot, signal.borrow())
+    let _ = std.os.into_raw(signal)
+    let closed = try { slot.close()?; 0 } catch { std.sys.IoError { .. } => INTERNAL_ERROR }
+    if code != 0 { code } else { closed }
+}
+
+priv fn poll_signal(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd) -> i32 needs { std.sys.Poll } {
+    try {
+        let src = slot.io(fd, std.sys.Interest.of(.Readable))?
+        let _ = std.sync.wait_any(mut slot, [src], .None)?
+        0
+    } catch {
+        std.tasks.Cancelled { .. } => OPERATION_CANCELLED,
+        std.sys.IoError { .. } => INTERNAL_ERROR,
+    }
+}
+
+/// Step 4's precondition: fail with the error that ended the park, else with the future's own.
+priv fn ready(raw: u64, p: Parked) needs { Sys } fails { Error } {
+    check(p.code)?
+    check(Sys.future_error(raw))?
+}
+
+/// Steps 5 and 6: destroy the future (which posts its cancellation when it is not ready), then
+/// drop the waiter's reference to the handoff.
+priv fn finish(raw: u64, p: Parked) needs { Sys } {
+    Sys.future_destroy(raw)
+    Sys.future_wait_release(p.handoff)
 }
 
 /// Decode the rows `bfdb_future_kv_copy` encodes: u32 LE key length, key, u32 LE value length,
@@ -192,11 +257,12 @@ pub fn RangeFuture.cancel(move f: RangeFuture) needs { Sys } {
     cancel_raw(raw)
 }
 
-/// Block until `f` is ready: the keys.
-pub fn KeyArrayFuture.wait(move f: KeyArrayFuture) -> Vec<Vec<u8>> needs { Sys } fails { Error } {
+/// Wait until `f` is ready: the keys.
+pub fn KeyArrayFuture.wait(move f: KeyArrayFuture) -> Vec<Vec<u8>> needs { Sys, std.sys.Poll } fails { Error } {
     let KeyArrayFuture { raw } = f
-    defer Sys.future_destroy(raw)
-    check(Sys.future_wait(raw))?
+    let p = park(raw)
+    defer finish(raw, p)
+    ready(raw, p)?
     let count: i32 = 0
     let bytes: u64 = 0
     check(Sys.future_key_array_size(raw, mut count, mut bytes))?

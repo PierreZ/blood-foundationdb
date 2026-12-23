@@ -4,7 +4,7 @@
 /// the package wraps them in `Database`, `Transaction` and the future helpers.
 namespace fdb
 
-/// The C API. Wire `provide { fdb.Sys }` at a program's root or in a test.
+/// The C API. Wire `provide { fdb.Sys, std.sys.Poll.Live }` at a program's root or in a test.
 pub shareable extern service Sys {
     priv fn get_max_api_version() -> i32 = "bfdb_get_max_api_version";
     priv fn boot(api_version: i32) -> i32 = "bfdb_boot";
@@ -60,7 +60,9 @@ pub shareable extern service Sys {
     priv fn future_destroy(f: u64) = "bfdb_future_destroy";
     priv fn future_cancel(f: u64) = "bfdb_future_cancel";
     priv fn future_is_ready(f: u64) -> i32 = "bfdb_future_is_ready";
-    priv fn future_wait(f: u64) -> i32 = "bfdb_future_wait";
+    priv fn future_error(f: u64) -> i32 = "bfdb_future_error";
+    priv fn future_wait_start(f: u64, mut out_handoff: u64, mut out_fd: i32) -> i32 = "bfdb_future_wait_start";
+    priv fn future_wait_release(handoff: u64) = "bfdb_future_wait_release";
     priv fn future_get_int64(f: u64, mut out: i64) -> i32 = "bfdb_future_get_int64";
     priv fn future_value_len(f: u64, mut out_present: i32, mut out_len: u64) -> i32 = "bfdb_future_value_len";
     priv fn future_value_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_value_copy";

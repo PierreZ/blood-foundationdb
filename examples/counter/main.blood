@@ -11,7 +11,7 @@ priv const TASKS: u64 = 8
 priv const INCREMENTS: u64 = 25
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let report = try { count()? } catch {
             fdb.Error { code } => {
                 std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     0
 }
 
-priv fn count() -> str needs { fdb.Sys, std.tasks.Tasks } fails { fdb.Error } {
+priv fn count() -> str needs { fdb.Sys, std.tasks.Tasks, std.sys.Poll } fails { fdb.Error } {
     let db = fdb.Database.open_default()?
     defer db.close()
 
@@ -51,7 +51,7 @@ priv fn count() -> str needs { fdb.Sys, std.tasks.Tasks } fails { fdb.Error } {
 }
 
 /// Read the counter and write it back plus one. Concurrent increments conflict; `run` retries.
-priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     db.run { mut tr =>
         try {
             let n = decode(tr.get(key)?)
@@ -61,11 +61,11 @@ priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Err
 }
 
 /// Add one with an atomic mutation: no read, so no conflict.
-priv fn add_one(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+priv fn add_one(db: fdb.Database, key: [u8]) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     db.write { mut tr => tr.atomic_op(key, encode(1).view_of(), .Add) }?
 }
 
-priv fn read_counter(db: fdb.Database, key: [u8]) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn read_counter(db: fdb.Database, key: [u8]) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let v = db.run { mut tr => try { tr.get(key)? } }?
     decode(v)
 }

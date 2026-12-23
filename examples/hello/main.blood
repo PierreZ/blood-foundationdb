@@ -4,7 +4,7 @@
 namespace hello
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
         let outcome = try { greet()? } catch {
             fdb.Error { code } => {
                 let msg = fdb.Error { code }.message()
@@ -20,7 +20,7 @@ pub fn main() -> u8 {
 }
 
 /// Write `hello` = `world` and read it back, in one transaction.
-priv fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
+priv fn greet() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let db = fdb.Database.open_default()?
     defer db.close()
 

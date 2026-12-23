@@ -52,28 +52,28 @@ priv fn DirectorySubspace.absolute(d: DirectorySubspace, path: [str]) -> Vec<str
 }
 
 /// `DirectoryLayer.create_or_open` of `path` under this directory.
-pub fn DirectorySubspace.create_or_open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectorySubspace.create_or_open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     d.directory_layer.create_or_open(tr, d.absolute(path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.open` of `path` under this directory.
-pub fn DirectorySubspace.open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectorySubspace.open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     d.directory_layer.open(tr, d.absolute(path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.create` of `path` under this directory.
-pub fn DirectorySubspace.create(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectorySubspace.create(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     d.directory_layer.create(tr, d.absolute(path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.exists` of `path` under this directory: the empty path is the directory
 /// itself.
-pub fn DirectorySubspace.exists(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+pub fn DirectorySubspace.exists(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
     d.directory_layer.exists(tr, d.absolute(path).view_of())?
 }
 
 /// `DirectoryLayer.list` of `path` under this directory: the empty path lists the directory
 /// itself.
-pub fn DirectorySubspace.list(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+pub fn DirectorySubspace.list(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     d.directory_layer.list(tr, d.absolute(path).view_of())?
 }

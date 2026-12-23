@@ -21,6 +21,7 @@ pub const COMMIT_UNKNOWN_RESULT: i32 = 1021
 pub const OPERATION_CANCELLED: i32 = 1101
 pub const CLIENT_INVALID_OPERATION: i32 = 2000
 pub const KEY_OUTSIDE_LEGAL_RANGE: i32 = 2004
+pub const INTERNAL_ERROR: i32 = 4100
 
 /// Fail with `Error { code }` when `code` is not zero.
 pub fn check(code: i32) fails { Error } {

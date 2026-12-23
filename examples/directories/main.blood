@@ -8,7 +8,7 @@
 namespace directories
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let r: Result<str, fdb.directory.Error> = try show()
         let report = match r {
             .Ok(text) => text,
@@ -23,7 +23,7 @@ pub fn main() -> u8 {
     0
 }
 
-priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Error } {
+priv fn show() -> str needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.directory.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
     let dl = fdb.directory.DirectoryLayer.default()
@@ -52,7 +52,7 @@ priv fn show() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Er
 }
 
 /// `tr.get`, failing as the directory operations do, so that one retry loop runs both.
-priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { fdb.directory.Error } {
+priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { fdb.directory.Error } {
     tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 

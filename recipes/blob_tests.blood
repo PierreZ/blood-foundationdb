@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// A blob for one test, deleted before it starts.
-priv fn fresh_blob(db: fdb.Database, name: str) -> Blob needs { fdb.Sys } fails { fdb.Error } {
+priv fn fresh_blob(db: fdb.Database, name: str) -> Blob needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let blob = Blob.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("blob"), fdb.tuple.Element.str(name)]))
     db.write { mut tr => blob.delete(tr) }?
     blob
@@ -14,26 +14,26 @@ priv fn pattern(n: u64) -> Vec<u8> {
     out
 }
 
-priv fn read_all(db: fdb.Database, blob: Blob) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+priv fn read_all(db: fdb.Database, blob: Blob) -> Vec<u8> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { blob.read(tr)? } }?
 }
 
-priv fn size_of(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys } fails { Error } {
+priv fn size_of(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { blob.size(tr)? } }?
 }
 
-priv fn read_at(db: fdb.Database, blob: Blob, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+priv fn read_at(db: fdb.Database, blob: Blob, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { blob.read_at(tr, offset, len)? } }?
 }
 
-priv fn chunk_count(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn chunk_count(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let (b, e) = blob.space.range([])
     let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
 test "an empty blob reads as nothing" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "empty")?
@@ -46,7 +46,7 @@ test "an empty blob reads as nothing" {
 }
 
 test "a blob of several chunks reads back whole" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "several")?
@@ -59,7 +59,7 @@ test "a blob of several chunks reads back whole" {
 }
 
 test "write replaces the previous blob" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "replace")?
@@ -71,7 +71,7 @@ test "write replaces the previous blob" {
 }
 
 test "append continues where the blob ends" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "append")?
@@ -84,7 +84,7 @@ test "append continues where the blob ends" {
 }
 
 test "read_at returns the bytes of any window" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "read-at")?
@@ -102,7 +102,7 @@ test "read_at returns the bytes of any window" {
 }
 
 test "a key the blob did not write is invalid data" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let blob = fresh_blob(db, "invalid")?

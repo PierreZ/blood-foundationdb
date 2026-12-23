@@ -5,14 +5,22 @@
 // a pthread of its own), and copies future results into buffers that Blood owns: the memory a
 // future hands out stays valid only while the future is alive, and Blood destroys futures itself.
 
+#define _DEFAULT_SOURCE
 #define FDB_API_VERSION 740
 #include <foundationdb/fdb_c.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 
 #define AS_DB(h) ((FDBDatabase*)(uintptr_t)(h))
 #define AS_TR(h) ((FDBTransaction*)(uintptr_t)(h))
@@ -23,6 +31,8 @@
 #define ERR_CLIENT_INVALID_OPERATION 2000
 // error_code_api_version_unset and error_code_network_not_setup.
 #define ERR_NETWORK_NOT_SETUP 2008
+// error_code_internal_error: the wake signal of a wait could not be created.
+#define ERR_INTERNAL 4100
 
 static int as_len(size_t n) {
     return n > INT_MAX ? INT_MAX : (int)n;
@@ -324,13 +334,100 @@ int bfdb_future_is_ready(uint64_t f) {
     return fdb_future_is_ready(AS_F(f));
 }
 
-// Block the calling thread until the future is ready, then return its error (0 on success).
-int bfdb_future_wait(uint64_t f) {
-    int err = fdb_future_block_until_ready(AS_F(f));
-    if (err) {
-        return err;
-    }
+// The error of a ready future (0 on success).
+int bfdb_future_error(uint64_t f) {
     return fdb_future_get_error(AS_F(f));
+}
+
+// The handoff of one wait through a callback (steps in `fdb/future.blood`, model in
+// `fdb/future_model_tests.blood`). The waiter and the callback each hold a reference; whoever
+// drops the last one closes the signal and frees it. The signal is an eventfd (a pipe elsewhere)
+// that the callback writes once and nobody reads, so it stays readable: a wake that comes before
+// the waiter parks is not lost.
+typedef struct {
+    atomic_int refs;
+    int read_fd;
+    int write_fd;
+} bfdb_handoff;
+
+static void handoff_release(bfdb_handoff* h) {
+    if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
+    close(h->read_fd);
+    if (h->write_fd != h->read_fd) {
+        close(h->write_fd);
+    }
+    free(h);
+}
+
+// Runs on the network thread (or inline in fdb_future_set_callback when the future is already
+// ready): signal, drop the callback's reference, never call back into FDB.
+static void handoff_fire(FDBFuture* f, void* param) {
+    (void)f;
+    bfdb_handoff* h = param;
+    uint64_t one = 1;
+    ssize_t n;
+    do {
+        n = write(h->write_fd, &one, sizeof one);
+    } while (n < 0 && errno == EINTR);
+    handoff_release(h);
+}
+
+static int handoff_signal(bfdb_handoff* h) {
+#ifdef __linux__
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) {
+        return -1;
+    }
+    h->read_fd = fd;
+    h->write_fd = fd;
+#else
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+    }
+    h->read_fd = fds[0];
+    h->write_fd = fds[1];
+#endif
+    return 0;
+}
+
+// Register (step 2): allocate the handoff with two references and set the callback with it as
+// the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops its
+// reference with bfdb_future_wait_release(*out_handoff). The callback may already have run.
+int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
+    bfdb_handoff* h = malloc(sizeof *h);
+    if (h == NULL) {
+        return ERR_INTERNAL;
+    }
+    if (handoff_signal(h) != 0) {
+        free(h);
+        return ERR_INTERNAL;
+    }
+    atomic_init(&h->refs, 2);
+    *out_handoff = HANDLE(h);
+    *out_fd = h->read_fd;
+    int err = fdb_future_set_callback(AS_F(f), handoff_fire, h);
+    if (err) {
+        // The callback will never run: drop its reference and the waiter's.
+        handoff_release(h);
+        handoff_release(h);
+        *out_handoff = 0;
+        *out_fd = -1;
+    }
+    return err;
+}
+
+// Release (step 6): drop the waiter's reference. 0 is no handoff.
+void bfdb_future_wait_release(uint64_t handoff) {
+    if (handoff != 0) {
+        handoff_release((bfdb_handoff*)(uintptr_t)handoff);
+    }
 }
 
 int bfdb_future_get_int64(uint64_t f, int64_t* out) {

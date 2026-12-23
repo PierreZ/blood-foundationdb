@@ -52,7 +52,7 @@ priv const PARTITION: [u8; 9] = [0x70, 0x61, 0x72, 0x74, 0x69, 0x74, 0x69, 0x6f,
 
 /// The directory at `path`, created with its missing parents if it does not exist. A non-empty
 /// `layer` must match the layer of an existing directory, and is recorded on a new one.
-pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     try { create_or_open_in(dl, tr, path, layer, true, true)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
@@ -60,7 +60,7 @@ pub fn DirectoryLayer.create_or_open(dl: DirectoryLayer, tr: fdb.Transaction, pa
 }
 
 /// The directory at `path`, which must exist. A non-empty `layer` must match its layer.
-pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     try { create_or_open_in(dl, tr, path, layer, false, true)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
@@ -69,7 +69,7 @@ pub fn DirectoryLayer.open(dl: DirectoryLayer, tr: fdb.Transaction, path: [str],
 
 /// A new directory at `path`, with its missing parents. Fails with `AlreadyExists` if there is
 /// one. A non-empty `layer` is recorded on it.
-pub fn DirectoryLayer.create(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.create(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     try { create_or_open_in(dl, tr, path, layer, true, false)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
@@ -77,7 +77,7 @@ pub fn DirectoryLayer.create(dl: DirectoryLayer, tr: fdb.Transaction, path: [str
 }
 
 /// Whether a directory exists at `path`. The empty path is the root, which always exists.
-pub fn DirectoryLayer.exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+pub fn DirectoryLayer.exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
     try { exists_in(dl, tr, path)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
@@ -86,7 +86,7 @@ pub fn DirectoryLayer.exists(dl: DirectoryLayer, tr: fdb.Transaction, path: [str
 
 /// The names of the subdirectories of the directory at `path`, in key order. The empty path
 /// lists the root.
-pub fn DirectoryLayer.list(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+pub fn DirectoryLayer.list(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     try { list_in(dl, tr, path)? } catch {
         fdb.Error { code } => fail .Fdb(fdb.Error { code }),
         _ => ?
@@ -94,27 +94,27 @@ pub fn DirectoryLayer.list(dl: DirectoryLayer, tr: fdb.Transaction, path: [str])
 }
 
 /// `create_or_open` in its own transaction, retried and committed by `run`.
-pub fn DirectoryLayer.create_or_open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.create_or_open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.create_or_open(tr, path, layer)? } }?
 }
 
 /// `open` in its own transaction, retried and committed by `run`.
-pub fn DirectoryLayer.open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.open_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.open(tr, path, layer)? } }?
 }
 
 /// `create` in its own transaction, retried and committed by `run`.
-pub fn DirectoryLayer.create_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn DirectoryLayer.create_db(dl: DirectoryLayer, db: fdb.Database, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.create(tr, path, layer)? } }?
 }
 
 /// `exists` in its own transaction, retried by `run`.
-pub fn DirectoryLayer.exists_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+pub fn DirectoryLayer.exists_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.exists(tr, path)? } }?
 }
 
 /// `list` in its own transaction, retried by `run`.
-pub fn DirectoryLayer.list_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+pub fn DirectoryLayer.list_db(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { dl.list(tr, path)? } }?
 }
 
@@ -136,7 +136,7 @@ priv fn node_with_prefix(dl: DirectoryLayer, prefix: [u8]) -> fdb.tuple.Subspace
 }
 
 /// Follow `path` from the root, stopping at the first missing directory or partition.
-priv fn find(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Node needs { fdb.Sys } fails { fdb.Error } {
+priv fn find(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Node needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let current = dl.node_subspace.prefix.clone()
     let layer: Vec<u8> = []
     for i in 0..path.len() {
@@ -155,7 +155,7 @@ priv fn find(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Node needs
 
 /// Refuse a layout written by a newer version: entirely if its major version is newer, for
 /// writes if its minor version is. On the first write, record the version.
-priv fn check_version(dl: DirectoryLayer, tr: fdb.Transaction, write: bool) needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn check_version(dl: DirectoryLayer, tr: fdb.Transaction, write: bool) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     let key = dl.root_node.pack([fdb.tuple.Element.bytes(b"version")])
     let .Some(v) = tr.get(key.view_of())? else {
         if write { tr.set(key.view_of(), version_bytes().view_of()) }
@@ -178,7 +178,7 @@ priv fn version_bytes() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], allow_create: bool, allow_open: bool) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Error } {
+priv fn create_or_open_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str], layer: [u8], allow_create: bool, allow_open: bool) -> DirectorySubspace needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.Error, Error } {
     check_version(dl, tr, false)?
     if path.is_empty() { fail .CannotOpenRoot }
     let found = find(dl, tr, path)?
@@ -220,7 +220,7 @@ priv fn contents_of_node(dl: DirectoryLayer, prefix: [u8], path: [str], layer: [
     }
 }
 
-priv fn exists_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn exists_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     check_version(dl, tr, false)?
     let found = find(dl, tr, path)?
     if found.prefix.is_none() { return false }
@@ -228,7 +228,7 @@ priv fn exists_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> bool 
     true
 }
 
-priv fn list_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn list_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     check_version(dl, tr, false)?
     let found = find(dl, tr, path)?
     let .Some(prefix) = found.prefix else { fail .DoesNotExist }
@@ -247,7 +247,7 @@ priv fn list_in(dl: DirectoryLayer, tr: fdb.Transaction, path: [str]) -> Vec<str
 }
 
 /// Whether no key starts with `prefix`.
-priv fn is_prefix_empty(tr: fdb.Transaction, prefix: [u8]) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn is_prefix_empty(tr: fdb.Transaction, prefix: [u8]) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
     let rows = tr.get_range_keys(prefix, end.view_of(), fdb.RangeOptions { limit: 1 })?
     rows.is_empty()
@@ -255,7 +255,7 @@ priv fn is_prefix_empty(tr: fdb.Transaction, prefix: [u8]) -> bool needs { fdb.S
 
 /// Whether `prefix` neither contains nor is contained in the prefix of a directory (or of the
 /// node subspace).
-priv fn is_prefix_free(dl: DirectoryLayer, tr: fdb.Transaction, prefix: [u8], snapshot: bool) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn is_prefix_free(dl: DirectoryLayer, tr: fdb.Transaction, prefix: [u8], snapshot: bool) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     if prefix.is_empty() { return false }
     if node_containing_key(dl, tr, prefix, snapshot)? { return false }
     let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
@@ -266,7 +266,7 @@ priv fn is_prefix_free(dl: DirectoryLayer, tr: fdb.Transaction, prefix: [u8], sn
 }
 
 /// Whether `key` starts with the node subspace or with the prefix of a directory.
-priv fn node_containing_key(dl: DirectoryLayer, tr: fdb.Transaction, key: [u8], snapshot: bool) -> bool needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn node_containing_key(dl: DirectoryLayer, tr: fdb.Transaction, key: [u8], snapshot: bool) -> bool needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     if dl.node_subspace.contains(key) { return true }
     let (b, _) = dl.node_subspace.range([])
     let e = dl.node_subspace.pack([.Bytes(key.to_vec())])
