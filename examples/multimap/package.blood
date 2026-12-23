@@ -1,0 +1,12 @@
+/// Keep shopping baskets as a multimap of multisets, with the multimap design recipe.
+Package {
+    name: "multimap"
+    version: "0.1.0"
+    src: "."
+    entry: "multimap.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}
