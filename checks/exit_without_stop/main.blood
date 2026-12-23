@@ -1,0 +1,57 @@
+/// Open the database, write one key and return from `main` without calling `fdb.stop()`: the
+/// client stops the network at exit. `scripts/exit_check.sh` runs it with client tracing on,
+/// which used to crash the process at exit (#68).
+///
+/// With `EXIT_CHECK_BOOT=pool`, the network is started from a task of the pool instead of the
+/// main thread.
+namespace exit_without_stop
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, fdb.Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if std.sys.Env.var_non_empty("EXIT_CHECK_BOOT") == .Some("pool") {
+            let code = boot_in_pool()
+            if code != 0 {
+                std.sys.Stdio.eprintln("boot from the pool failed: fdb error $code")
+                return 1
+            }
+        }
+        try { write_once()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("fdb error $code")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+/// Boot from a pool worker. The workers first wait for each other, so they run on threads of
+/// their own at the same time, and the last one boots (the first one may be the calling thread).
+/// 0 or the error code.
+priv fn boot_in_pool() -> i32 needs { fdb.Sys, std.tasks.Tasks } {
+    let started = std.sync.Latch.new(WORKERS)
+    let code = std.sync.Atomic.new(0i32)
+    std.tasks.parallel_for(WORKERS) { i => worker(i, started, code) }
+    code.load(.SeqCst)
+}
+
+priv const WORKERS: u64 = 4
+
+priv fn worker(i: u64, started: std.sync.Latch, result: std.sync.Atomic<i32>) needs { fdb.Sys } {
+    started.arrive_and_wait()
+    if i == WORKERS - 1 {
+        let c = try {
+            fdb.boot()?
+            0i32
+        } catch {
+            fdb.Error { code } => code,
+        }
+        result.store(c, .SeqCst)
+    }
+}
+
+priv fn write_once() needs { fdb.Sys } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    db.write { mut tr => tr.set(std.bytes.of_str("exit_without_stop").view_of(), std.bytes.of_str("1").view_of()) }?
+}

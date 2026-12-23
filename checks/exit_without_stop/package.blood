@@ -1,0 +1,8 @@
+/// A program that exits without calling `fdb.stop()`: run by `scripts/exit_check.sh`.
+Package {
+    name: "exit_without_stop"
+    version: "0.1.0"
+    src: "."
+    entry: "exit_without_stop.main"
+    deps: [Dep { name: "fdb", allow_ffi: true }]
+}

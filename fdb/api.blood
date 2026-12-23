@@ -23,6 +23,11 @@ pub fn boot_with_version(api_version: i32) needs { Sys } fails { Error } {
 }
 
 /// Stop the network and wait for its thread. The network cannot start again in this process.
+///
+/// A program that returns from `main` without calling `stop` is fine: the client stops the
+/// network when the main thread exits. Call `stop` first when the process ends with an exit from
+/// another thread, and in a program that wants a clean shutdown: finish or cancel the work, close
+/// the databases, then stop.
 pub fn stop() needs { Sys } fails { Error } {
     Sys.stop()?
 }

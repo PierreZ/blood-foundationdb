@@ -31,6 +31,12 @@ jobs:
         run: nix develop -c blood lint
       - name: Test
         run: nix develop -c blood test
+      - name: Test with client tracing
+        run: |
+          mkdir -p .fdb/traces
+          BLOOD_NO_VERDICT_CACHE=1 FDB_NETWORK_OPTION_TRACE_ENABLE=$PWD/.fdb/traces nix develop -c blood test fdb
+      - name: Exit without stop
+        run: nix develop -c scripts/exit_check.sh 20
       - name: Examples
         run: |
           nix develop -c blood run hello.main
