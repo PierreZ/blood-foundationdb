@@ -51,8 +51,8 @@ test "tasks sharing a transaction never get the same integer (cluster)" {
 /// Task `i` creates directory `name-i` in the shared `tr` and pushes its prefix to `out`; an
 /// empty prefix if it failed.
 priv fn create_into(dl: DirectoryLayer, tr: fdb.Transaction, name: str, i: u64, out: std.sync.Mutex<Vec<Vec<u8>>>) needs { fdb.Sys, std.sys.Random } {
-    let r: Result<DirectorySubspace, Error> = try dl.create_or_open(tr, ["$name-$i"], [])
-    let key: Vec<u8> = match r { .Ok(d) => d.key(), .Err(_) => [] }
+    let r: Result<Vec<u8>, Error> = try { dl.create_or_open(tr, ["$name-$i"], [])?.key()? }
+    let key: Vec<u8> = match r { .Ok(k) => k, .Err(_) => [] }
     out.with { mut v => v.push(key.clone()) }
 }
 
@@ -79,7 +79,7 @@ priv fn shared_creations(rounds: u64) needs { fdb.Sys, std.sys.Random, std.tasks
         }
         for i in 0..8 {
             let d = dl.open_db(db, ["$name-$i"], [])?
-            check(seen.contains(d.key()), "a directory opens with its prefix")?
+            check(seen.contains(d.key()?), "a directory opens with its prefix")?
         }
     }
 }
