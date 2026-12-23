@@ -2,7 +2,7 @@
 # Run FoundationDB's bindingtester against the Blood tester.
 #
 # Usage: scripts/run_bindingtester.sh [ITERATIONS]
-# Runs the regression seeds, then ITERATIONS (default 1) rounds of random tests. A failure does
+# Runs the scripted test, then ITERATIONS (default 1) rounds of random tests. A failure does
 # not stop the run: its repro command is printed, and again in the summary. Exits non-zero if
 # any run failed. Needs scripts/setup_bindingtester.sh first and a cluster created with
 # tenant_mode=optional_experimental (scripts/start-fdb.sh does it).
@@ -42,12 +42,19 @@ run_test() {
   fi
 }
 
+# The scripted test is fixed (its seed only picks random keys) and has no Python comparison: it
+# checks the results it expects, and UNIT_TESTS runs the client unit tests. Its threads wait on
+# each other, so they only pass when the machines really run at the same time.
+run_test --api-version $api --test-name scripted blood
+
 START=1
 END=${1-1}
 for i in $(seq "$START" "$END"); do
   echo "Running iteration $i"
   run_test --num-ops 1000 --api-version $api --test-name tuple --compare python blood
   run_test --num-ops 1000 --api-version $api --test-name api --compare python blood
+  # Five machines at once on one database: no comparison, the harness checks they all finish.
+  run_test --num-ops 1000 --api-version $api --test-name api --concurrency 5 blood
 done
 
 echo

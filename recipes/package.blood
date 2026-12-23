@@ -1,0 +1,17 @@
+/// `fdb.recipes`: the FoundationDB design recipes, in Blood (`namespace fdb.recipes`).
+///
+/// Ports of https://apple.github.io/foundationdb/design-recipes.html, one file per recipe. Each
+/// one is a small data structure stored under a `fdb.tuple.Subspace`, with operations that take
+/// a transaction so callers can compose them in one `run`.
+Package {
+    name: "fdb.recipes"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+    // No C code of its own. Without this, once another workspace member depends on this package,
+    // its tests may no longer provide `fdb.Sys` (blood 0.0.20).
+    ffi: Ffi {}
+}

@@ -1,0 +1,12 @@
+/// Store a large value as a blob of chunks, with the blob design recipe.
+Package {
+    name: "blob"
+    version: "0.1.0"
+    src: "."
+    entry: "blob.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}

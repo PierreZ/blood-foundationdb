@@ -2,9 +2,13 @@
 namespace bindingtester
 
 /// A tuple element on the stack, with the number of the instruction that pushed it.
+///
+/// `pending` is not 0 for a value that is not known yet (`GET_VERSIONSTAMP`): the stack holds
+/// its future under that id, and popping the item waits for it, as the Python tester does.
 pub struct Item {
     pub value: fdb.tuple.Element
     pub num: u64
+    pub pending: u64 = 0
 }
 
 /// A failure of the tester itself (a malformed instruction, a bad stack), as opposed to a
@@ -13,9 +17,29 @@ pub struct Fatal {
     pub msg: str
 }
 
-/// The stack. Index 0 of `items` is the bottom.
-pub struct Stack {
+/// The stack. Index 0 of `items` is the bottom. `linear`: end it with `close`, which cancels the
+/// futures that were never popped.
+pub linear struct Stack {
     pub items: Vec<Item> = []
+    /// Futures of pending items, with their ids in `future_ids`.
+    priv futures: Vec<fdb.KeyFuture>
+    priv future_ids: Vec<u64> = []
+    /// Values of pending items already waited for, with their ids in `done_ids`. Copies of an
+    /// item (`DUP`, a retried `_DATABASE` write) can be popped after the first one.
+    priv done_ids: Vec<u64> = []
+    priv done: Vec<fdb.tuple.Element> = []
+    priv next_id: u64 = 1
+}
+
+pub fn Stack.new() -> Stack {
+    Stack { futures: Vec.new_linear() }
+}
+
+/// Cancel the futures that were never popped.
+pub fn Stack.close(move s: Stack) needs { fdb.Sys } {
+    let Stack { items, futures, future_ids, done_ids, done, next_id } = s
+    let _ = (items, future_ids, done_ids, done, next_id)
+    futures.drain_with { move f => f.cancel() }
 }
 
 pub fn Stack.push(mut s: Stack, num: u64, move value: fdb.tuple.Element) {
@@ -30,11 +54,62 @@ pub fn Stack.push_str_bytes(mut s: Stack, num: u64, text: str) {
     s.items.push(Item { value: .Bytes(std.bytes.of_str(text)), num })
 }
 
-pub fn Stack.pop(mut s: Stack) -> Item fails { Fatal } {
-    s.items.pop() catch { NotFound { .. } => fail Fatal { msg: "pop from an empty stack" } }
+/// Push a key that `f` gives later. It is waited for when popped.
+pub fn Stack.push_pending(mut s: Stack, num: u64, move f: fdb.KeyFuture) {
+    let id = s.next_id
+    s.next_id += 1
+    s.futures.push_linear(move f)
+    s.future_ids.push(id)
+    s.items.push(Item { value: .Bytes([]), num, pending: id })
 }
 
-pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> fails { Fatal } {
+/// The value of pending item `id`: the key, or the packed `("ERROR", code)` if its future failed.
+priv fn Stack.resolve(mut s: Stack, id: u64) -> fdb.tuple.Element needs { fdb.Sys } {
+    for i in 0..s.done_ids.len() {
+        if s.done_ids[i] == id { return s.done[i].clone() }
+    }
+    let at: u64 = std.u64.MAX
+    for i in 0..s.future_ids.len() {
+        if s.future_ids[i] == id { at = i }
+    }
+    let value: fdb.tuple.Element = .Bytes(error_bytes(fdb.CLIENT_INVALID_OPERATION))
+    if at != std.u64.MAX {
+        let _ = s.future_ids.remove(at) ?? 0
+        let f = s.futures.remove(at) catch { NotFound { .. } => return value }
+        let waited: Result<Vec<u8>, fdb.Error> = try f.wait()
+        value = match waited {
+            .Ok(key) => .Bytes(key),
+            .Err(e) => .Bytes(error_bytes(e.code)),
+        }
+    }
+    s.done_ids.push(id)
+    s.done.push(value.clone())
+    value
+}
+
+/// Wait for every pending item, so that each holds its value.
+pub fn Stack.resolve_all(mut s: Stack) needs { fdb.Sys } {
+    for i in 0..s.items.len() {
+        let id = s.items[i].pending
+        if id != 0 {
+            s.items[i].value = s.resolve(id)
+            s.items[i].pending = 0
+        }
+    }
+}
+
+/// An error as the spec puts it on the stack: the packed tuple `("ERROR", "<code>")`.
+pub fn error_bytes(code: i32) -> Vec<u8> {
+    fdb.tuple.pack([.Bytes(std.bytes.of_str("ERROR")), .Bytes(std.bytes.of_str("$code"))])
+}
+
+pub fn Stack.pop(mut s: Stack) -> Item needs { fdb.Sys } fails { Fatal } {
+    let it = s.items.pop() catch { NotFound { .. } => fail Fatal { msg: "pop from an empty stack" } }
+    if it.pending == 0 { return it }
+    Item { value: s.resolve(it.pending), num: it.num }
+}
+
+pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> needs { fdb.Sys } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .Bytes(b) => b.clone(),
@@ -43,7 +118,7 @@ pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> fails { Fatal } {
     }
 }
 
-pub fn Stack.pop_str(mut s: Stack) -> str fails { Fatal } {
+pub fn Stack.pop_str(mut s: Stack) -> str needs { fdb.Sys } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .String(t) => t.clone(),
@@ -53,7 +128,7 @@ pub fn Stack.pop_str(mut s: Stack) -> str fails { Fatal } {
 }
 
 /// An integer that fits in `i64` (counts, offsets, limits, error codes).
-pub fn Stack.pop_int(mut s: Stack) -> i64 fails { Fatal } {
+pub fn Stack.pop_int(mut s: Stack) -> i64 needs { fdb.Sys } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .Int(n) => n,
@@ -61,18 +136,18 @@ pub fn Stack.pop_int(mut s: Stack) -> i64 fails { Fatal } {
     }
 }
 
-pub fn Stack.pop_count(mut s: Stack) -> u64 fails { Fatal } {
+pub fn Stack.pop_count(mut s: Stack) -> u64 needs { fdb.Sys } fails { Fatal } {
     let n = s.pop_int()?
     if n < 0 { fail Fatal { msg: "negative count" } }
     n.to_u64()
 }
 
-pub fn Stack.pop_bool(mut s: Stack) -> bool fails { Fatal } {
+pub fn Stack.pop_bool(mut s: Stack) -> bool needs { fdb.Sys } fails { Fatal } {
     s.pop_int()? != 0
 }
 
 /// Pop `n` items: the first one popped (the top) comes first.
-pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> fails { Fatal } {
+pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Fatal } {
     let out: Vec<fdb.tuple.Element> = []
     for _ in 0..n {
         let it = s.pop()?
@@ -83,25 +158,10 @@ pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> fails { Fatal
 
 /// A tuple integer as a big integer.
 pub fn to_big(e: fdb.tuple.Element) -> std.bigint.BigInt fails { Fatal } {
-    match e {
-        .Int(n) => std.bigint.BigInt.from_i64(n),
-        .UInt(n) => std.bigint.BigInt.from_u64(n),
-        // -1 - m
-        .NegInt(m) => std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg(),
-        _ => fail Fatal { msg: "expected an integer on the stack" },
-    }
+    e.to_bigint() catch { fdb.tuple.Error { msg } => fail Fatal { msg: "expected an integer on the stack: $msg" } }
 }
 
-/// A big integer as a tuple integer, if it fits the tuple layer's range.
+/// A big integer as a tuple integer, if its magnitude fits in 255 bytes.
 pub fn from_big(x: std.bigint.BigInt) -> fdb.tuple.Element fails { Fatal } {
-    if (try x.to_i64_checked()) is .Ok(n) { return .Int(n) }
-    if !x.is_neg() {
-        let n = x.to_u64_checked() catch { std.Overflow { .. } => fail Fatal { msg: "integer above 2^64 - 1" } }
-        return .UInt(n)
-    }
-    // x = -1 - m, so m = -x - 1.
-    let m = x.neg().sub(std.bigint.BigInt.one()).to_u64_checked() catch {
-        std.Overflow { .. } => fail Fatal { msg: "integer below -2^64" }
-    }
-    .NegInt(m)
+    fdb.tuple.Element.from_bigint(x) catch { fdb.tuple.Error { msg } => fail Fatal { msg } }
 }

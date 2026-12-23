@@ -2,7 +2,7 @@ namespace fdb.tuple
 
 /// An element of any type, small enough values that draws often collide.
 priv fn gen_element(mut tape: std.Tape, depth: u64) -> Element {
-    let kinds: u64 = if depth == 0 { 13 } else { 12 }
+    let kinds: u64 = if depth == 0 { 14 } else { 13 }
     match tape.pick(kinds) {
         0 => .Nil,
         1 => .Bytes(gen_bytes(mut tape)),
@@ -16,12 +16,24 @@ priv fn gen_element(mut tape: std.Tape, depth: u64) -> Element {
         9 => .Bool(tape.pick(2) == 0),
         10 => .Uuid(Vec.filled(16, tape.draw<u8>())),
         11 => .Versionstamp(Versionstamp { bytes: Vec.filled(12, tape.draw<u8>()) }),
+        12 => gen_int(mut tape),
         _ => {
             let inner: Vec<Element> = []
             for _ in 0..tape.pick(3) { inner.push(gen_element(mut tape, depth + 1)) }
             .Nested(inner)
         }
     }
+}
+
+/// An integer of 8 to 10 random bytes, either sign: the range where the 64-bit forms meet
+/// `BigInt`.
+priv fn gen_int(mut tape: std.Tape) -> Element {
+    let x = std.bigint.BigInt.zero()
+    for _ in 0..(tape.pick(3) + 8) {
+        x = x.shl(8).bit_or(std.bigint.BigInt.from_u64(tape.draw<u8>().to_u64()))
+    }
+    if tape.pick(2) == 0 { x = x.neg() }
+    Element.from_bigint(x) catch { Error { .. } => .Nil }
 }
 
 /// Zero to three bytes among 0x00, 0x01 and 0xff, the bytes the encoding treats specially.
@@ -101,6 +113,30 @@ test "integers order by value across representations" {
         assert ordered[i - 1] < ordered[i]
     }
     assert Element.Int(-5).cmp(.Int(-5)) == .Equal
+}
+
+test "big integers order by value around the 64-bit forms" {
+    let one = std.bigint.BigInt.one()
+    let p64 = one.shl(64)
+    let p72 = one.shl(72)
+    let values: Vec<std.bigint.BigInt> = [
+        p72.neg(),
+        p72.sub(one).neg(),
+        p64.add(one).neg(),
+        p64.neg(),
+        std.bigint.BigInt.zero(),
+        p64.sub(one),
+        p64.clone(),
+        p72.sub(one),
+        p72.clone(),
+    ]
+    let ordered: Vec<Element> = []
+    for v in values { ordered.push(Element.from_bigint(v)?) }
+    for i in 1..ordered.len() {
+        assert ordered[i - 1] < ordered[i]
+        assert same_order([ordered[i - 1].clone()], [ordered[i].clone()])
+    }
+    assert ordered[6].cmp(ordered[6]) == .Equal
 }
 
 test "floats order by their encoding" {

@@ -92,13 +92,9 @@ pub enum ConflictRangeType {
     Write
 }
 
-/// A few transaction option codes (`FDBTransactionOption`).
-pub const TR_OPTION_CAUSAL_READ_RISKY: i32 = 20
-pub const TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE: i32 = 30
-pub const TR_OPTION_READ_YOUR_WRITES_DISABLE: i32 = 51
-pub const TR_OPTION_ACCESS_SYSTEM_KEYS: i32 = 301
-pub const TR_OPTION_READ_SYSTEM_KEYS: i32 = 302
-pub const TR_OPTION_TIMEOUT: i32 = 500
-pub const TR_OPTION_RETRY_LIMIT: i32 = 501
-pub const TR_OPTION_MAX_RETRY_DELAY: i32 = 502
-pub const TR_OPTION_SIZE_LIMIT: i32 = 503
+/// The value of an integer option: 8 bytes, little-endian.
+pub fn option_int(v: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(v.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}

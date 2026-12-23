@@ -2,7 +2,7 @@
 namespace bindingtester
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemEnv, fdb.Sys } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, fdb.Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 2 {
             std.sys.Stdio.eprintln("usage: bindingtester PREFIX API_VERSION [CLUSTER_FILE]")
@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { fdb.Sys } fails { fdb.Error, Fatal } {
+priv fn run(args: Vec<str>) -> u8 needs { fdb.Sys, std.tasks.Tasks } fails { fdb.Error, Fatal } {
     let version = std.num.parse_i64(args[1]) catch {
         std.Malformed { .. } => fail Fatal { msg: "API version is not a number" },
         std.Overflow { .. } => fail Fatal { msg: "API version is not a number" },
@@ -33,8 +33,6 @@ priv fn run(args: Vec<str>) -> u8 needs { fdb.Sys } fails { fdb.Error, Fatal } {
     let cluster: str = if args.len() > 2 { args[2].clone() } else { "" }
     let db = fdb.Database.open(cluster)?
     defer db.close()
-    let trs = TrMap.new()
-    defer trs.close()
-    run_machine(db, std.bytes.of_str(args[0]).view_of(), mut trs)?
+    run_machines(db, std.bytes.of_str(args[0]).view_of())?
     0
 }

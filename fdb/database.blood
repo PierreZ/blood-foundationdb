@@ -28,6 +28,11 @@ pub fn Database.set_option(db: Database, option: i32, value: [u8]) needs { Sys }
     check(Sys.database_set_option(db.raw, option, value))?
 }
 
+/// The client's status report, a JSON document (API version 730 and later).
+pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } {
+    KeyFuture { raw: Sys.database_get_client_status(db.raw) }
+}
+
 /// A new transaction, for callers that drive it themselves. Most code wants `run`.
 pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fails { Error } {
     let raw: u64 = 0

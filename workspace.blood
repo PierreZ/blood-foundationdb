@@ -1,1 +1,1 @@
-Workspace { members: ["tuple", "fdb", "directory", "bindingtester", "examples/*"] }
+Workspace { members: ["tuple", "fdb", "directory", "recipes", "bindingtester", "examples/*"] }
