@@ -16,7 +16,10 @@ namespace fdb
 /// FoundationDB, as the client uses it.
 pub shareable service Sys {
     priv fn max_api_version() -> i32;
+    /// Select `api_version` (0: the one selected already, else the default), set up the network
+    /// and run it. The rules for a second boot are the C shim's ("Booting and stopping").
     priv fn boot(api_version: i32) fails { Error };
+    /// Stop the network. Final: a wait on a pending future then fails with `shutdown_in_progress`.
     priv fn stop() fails { Error };
     priv fn network_set_option(option: i32, value: [u8]) fails { Error };
 
@@ -304,15 +307,19 @@ priv struct Parked {
     priv code: i32
 }
 
-/// Steps 1 to 3: return once `raw` is ready, or once the task is cancelled (`code` is then
-/// `operation_cancelled` and the future may still be pending).
+/// Steps 1 to 3: return once `raw` is ready, once the task is cancelled (`code` is then
+/// `operation_cancelled` and the future may still be pending), or once the network is stopped
+/// (`shutdown_in_progress`, and the future stays pending).
 priv fn park(raw: u64) -> Parked needs { Native, std.sys.Poll } {
     if Native.future_is_ready(raw) != 0 { return Parked { handoff: 0, code: 0 } }
     let handoff: u64 = 0
     let fd: i32 = -1
     let code = Native.future_wait_start(raw, mut handoff, mut fd)
     if code != 0 { return Parked { handoff, code } }
-    Parked { handoff, code: wait_readable(fd) }
+    let woke = wait_readable(fd)
+    // Woken while the future is not ready: the network stopped, so it never will be.
+    if woke == 0 && Native.future_is_ready(raw) == 0 { return Parked { handoff, code: SHUTDOWN_IN_PROGRESS } }
+    Parked { handoff, code: woke }
 }
 
 /// Wait for the handoff's signal: 0 once it is set, `operation_cancelled` when the task is

@@ -136,10 +136,14 @@ priv struct Mem {
     databases: Vec<bool>
     faults: Vec<i32>
     commits: u64
+    /// The API version the first boot selected (0 before), and whether `stop` was called: the
+    /// same rules as the C shim's (`c/fdb_blood.c`, "Booting and stopping").
+    api_version: i32
+    stopped: bool
 }
 
 priv fn mem_new() -> Mem {
-    Mem { rows: std.BTreeMap.new(), version: 1, written: [], txs: [], futures: [], databases: [], faults: [], commits: 0 }
+    Mem { rows: std.BTreeMap.new(), version: 1, written: [], txs: [], futures: [], databases: [], faults: [], commits: 0, api_version: 0, stopped: false }
 }
 
 priv fn tx_new() -> MemTx {
@@ -371,6 +375,7 @@ priv fn mem_message(code: i32) -> str {
         2004 => "Key outside legal range",
         2005 => "Range begin key larger than end key",
         2006 => "Option set with an invalid value",
+        1043 => "Operation no longer supported due to shutdown",
         2015 => "Future not ready",
         2017 => "Operation issued while a commit was outstanding",
         2018 => "Unrecognized atomic mutation type",
@@ -378,7 +383,9 @@ priv fn mem_message(code: i32) -> str {
         2101 => "Transaction exceeds byte limit",
         2102 => "Key length exceeds limit",
         2103 => "Value length exceeds limit",
+        2025 => "Network can only be started once",
         2108 => "Operation is not supported",
+        2201 => "API version may be set only once",
         2203 => "API version not supported",
         2210 => "EXACT streaming mode requires limits, but none were given",
         4100 => "An internal error occurred",
@@ -409,7 +416,17 @@ priv fn take(mut m: Mem, f: u64) -> MemResult {
     if !m.futures[i].live { return .Failed(CLIENT_INVALID_OPERATION) }
     let r = std.mem.replace(mut m.futures[i].result, .Unit)
     m.futures[i].live = false
-    if r is .Stamp { .Failed(FUTURE_NOT_SET) } else { r }
+    if r is .Stamp { .Failed(if m.stopped { SHUTDOWN_IN_PROGRESS } else { FUTURE_NOT_SET }) } else { r }
+}
+
+/// A boot: 0, or the error the C shim gives for it.
+priv fn mem_boot(mut m: Mem, api_version: i32) -> i32 {
+    if m.stopped { return NETWORK_CANNOT_BE_RESTARTED }
+    let v = if api_version == 0 && m.api_version != 0 { m.api_version } else if api_version == 0 { API_VERSION } else { api_version }
+    if m.api_version != 0 { return if v == m.api_version { 0 } else { API_VERSION_ALREADY_SET } }
+    if v > API_VERSION || v < 510 { return API_VERSION_NOT_SUPPORTED }
+    m.api_version = v
+    0
 }
 
 priv fn failed(r: MemResult) -> i32 {
@@ -751,9 +768,13 @@ pub layer Sys.Memory: Sys, MemoryControl {
 
     fn max_api_version() -> i32 { API_VERSION }
     fn boot(api_version: i32) fails { Error } {
-        if api_version > API_VERSION || api_version < 510 { fail Error { code: API_VERSION_NOT_SUPPORTED } }
+        let code: i32 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => code = mem_boot(mut m, api_version) })
+        check(code)?
     }
-    fn stop() fails { Error } {}
+    fn stop() fails { Error } {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.stopped = true })
+    }
     fn network_set_option(option: i32, value: [u8]) fails { Error } {}
 
     fn error_message(code: i32) -> str { mem_message(code) }
