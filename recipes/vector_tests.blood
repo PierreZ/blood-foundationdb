@@ -1,0 +1,349 @@
+namespace fdb.recipes
+
+// Each body runs twice: on `fdb.Sys.Memory` (no cluster) and on a cluster (`fdb.Cluster`).
+// Vectors hold strings and default to "-", so a vector reads as text: "a,-,c".
+
+/// `assert` for the shared bodies: an `assert` outside a test would leave the open database
+/// unconsumed, so fail instead (the `defer` then closes it) and say what failed.
+priv fn vec_expect(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidData
+    }
+}
+
+priv fn vec_open() -> fdb.Database needs { fdb.Sys } fails { Error } {
+    fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+priv fn vec_space(name: str) -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("vector"), fdb.tuple.Element.str(name)])
+}
+
+/// A vector of strings defaulting to "-" for one test, cleared before it starts.
+priv fn vec_fresh(db: fdb.Database, name: str) -> Vector needs { fdb.Sys } fails { Error } {
+    let v = Vector.new(vec_space(name), fdb.tuple.Element.str("-"))
+    run(db) { mut tr =>
+        v.clear(tr)
+        .Ok(())
+    }?
+    v
+}
+
+priv fn vec_s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+/// Elements as text, joined by commas: strings bare, integers in decimal.
+priv fn vec_show(items: [fdb.tuple.Element]) -> str {
+    let out: str = ""
+    for e in items {
+        if out.len() > 0 { out.push(",") }
+        match e {
+            .String(s) => out.push(s),
+            .Int(n) => out.push("$n"),
+            _ => out.push("?"),
+        }
+    }
+    out
+}
+
+priv fn vec_show_opt(e: Option<fdb.tuple.Element>) -> str {
+    match e {
+        .Some(x) => vec_show([x.clone()]),
+        .None => "(none)",
+    }
+}
+
+/// The whole vector as text.
+priv fn vec_all(db: fdb.Database, v: Vector) -> str needs { fdb.Sys } fails { Error } {
+    let items = run(db) { mut tr => try { v.get_range(tr, 0, std.u64.MAX)? } }?
+    vec_show(items.view_of())
+}
+
+priv fn vec_size(db: fdb.Database, v: Vector) -> u64 needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { v.size(tr)? } }?
+}
+
+priv fn vec_push(db: fdb.Database, v: Vector, x: str) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { v.push(tr, vec_s(x))? } }?
+}
+
+priv fn vec_set(db: fdb.Database, v: Vector, i: u64, x: str) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { v.set(tr, i, vec_s(x))? } }?
+}
+
+priv fn vec_get(db: fdb.Database, v: Vector, i: u64) -> Result<fdb.tuple.Element, Error> needs { fdb.Sys } {
+    try run(db) { mut tr => try { v.get(tr, i)? } }
+}
+
+priv fn vec_pop(db: fdb.Database, v: Vector) -> str needs { fdb.Sys } fails { Error } {
+    vec_show_opt(run(db) { mut tr => try { v.pop(tr)? } }?)
+}
+
+priv fn vec_resize(db: fdb.Database, v: Vector, len: u64) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { v.resize(tr, len)? } }?
+}
+
+/// How many keys the vector holds: fewer than its size when it is sparse.
+priv fn vec_keys(db: fdb.Database, v: Vector) -> u64 needs { fdb.Sys } fails { Error } {
+    let (b, e) = v.space.range([])
+    let rows = run(db) { mut tr => try { range(tr, fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), fdb.RangeOptions { mode: .WantAll })? } }?
+    rows.len()
+}
+
+priv fn vec_empty() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "empty")?
+    vec_expect(vec_size(db, v)? == 0, "size 0")?
+    vec_expect(run(db) { mut tr => try { v.is_empty(tr)? } }?, "is_empty")?
+    vec_expect(run(db) { mut tr => try { v.front(tr)? } }?.is_none(), "no front")?
+    vec_expect(run(db) { mut tr => try { v.back(tr)? } }?.is_none(), "no back")?
+    vec_expect(vec_pop(db, v)? == "(none)", "pop of an empty vector")?
+    vec_expect(vec_get(db, v, 0) is .Err(.OutOfRange), "get(0) is out of range")?
+    vec_expect(vec_all(db, v)? == "", "no elements")?
+    // Shrinking or resizing an empty vector to 0 writes nothing.
+    vec_resize(db, v, 0)?
+    vec_expect(vec_keys(db, v)? == 0, "no keys")?
+}
+
+test "vector: an empty vector has no elements (memory)" { provide { fdb.Sys.Memory } { vec_empty()? } }
+test "vector: an empty vector has no elements (cluster)" { provide { fdb.Cluster } { vec_empty()? } }
+
+priv fn vec_push_get_set() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "push-get-set")?
+    vec_push(db, v, "a")?
+    vec_push(db, v, "b")?
+    vec_push(db, v, "c")?
+    vec_expect(vec_all(db, v)? == "a,b,c", "a,b,c")?
+    vec_set(db, v, 1, "B")?
+    let got = vec_get(db, v, 1)
+    vec_expect(got is .Ok(_), "get(1) succeeds")?
+    if got is .Ok(e) { vec_expect(e == vec_s("B"), "get(1) is B")? }
+    vec_expect(vec_get(db, v, 3) is .Err(.OutOfRange), "get(3) is out of range")?
+    vec_expect(vec_show_opt(run(db) { mut tr => try { v.front(tr)? } }?) == "a", "front a")?
+    vec_expect(vec_show_opt(run(db) { mut tr => try { v.back(tr)? } }?) == "c", "back c")?
+    vec_expect(!run(db) { mut tr => try { v.is_empty(tr)? } }?, "not empty")?
+}
+
+test "vector: push, get and set (memory)" { provide { fdb.Sys.Memory } { vec_push_get_set()? } }
+test "vector: push, get and set (cluster)" { provide { fdb.Cluster } { vec_push_get_set()? } }
+
+priv fn vec_sparse() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "sparse")?
+    // Setting past the end grows the vector; the slots in between have no key.
+    vec_set(db, v, 5, "f")?
+    vec_expect(vec_size(db, v)? == 6, "size 6")?
+    vec_expect(vec_keys(db, v)? == 1, "one key")?
+    vec_expect(vec_all(db, v)? == "-,-,-,-,-,f", "defaults then f")?
+    vec_expect(vec_show_opt(run(db) { mut tr => try { v.front(tr)? } }?) == "-", "front is the default")?
+    let got = vec_get(db, v, 2)
+    vec_expect(got is .Ok(_), "get(2) succeeds")?
+    if got is .Ok(e) { vec_expect(e == vec_s("-"), "get(2) is the default")? }
+    vec_set(db, v, 2, "c")?
+    let windows: Vec<(u64, u64, str)> = [(0, 3, "-,-,c"), (2, 4, "c,-"), (4, 100, "-,f"), (6, 10, ""), (3, 3, ""), (4, 2, ""), (0, std.u64.MAX, "-,-,c,-,-,f")]
+    for (b, e, want) in windows {
+        let items = run(db) { mut tr => try { v.get_range(tr, b, e)? } }?
+        vec_expect(vec_show(items.view_of()) == want, "get_range($b, $e) == $want")?
+    }
+}
+
+test "vector: missing elements read as the default (memory)" { provide { fdb.Sys.Memory } { vec_sparse()? } }
+test "vector: missing elements read as the default (cluster)" { provide { fdb.Cluster } { vec_sparse()? } }
+
+priv fn vec_pop_body() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "pop")?
+    vec_set(db, v, 0, "a")?
+    vec_set(db, v, 3, "d")?
+    // The slot before the last has no key: pop gives it one, holding the default.
+    vec_expect(vec_pop(db, v)? == "d", "pop d")?
+    vec_expect(vec_size(db, v)? == 3, "size 3 after pop")?
+    vec_expect(vec_all(db, v)? == "a,-,-", "a,-,-")?
+    vec_expect(vec_keys(db, v)? == 2, "two keys")?
+    vec_expect(vec_pop(db, v)? == "-", "pop the default")?
+    vec_expect(vec_pop(db, v)? == "-", "pop the default again")?
+    vec_expect(vec_pop(db, v)? == "a", "pop a")?
+    vec_expect(vec_pop(db, v)? == "(none)", "pop of the emptied vector")?
+    vec_expect(vec_keys(db, v)? == 0, "no keys left")?
+    // When the slot before the last has a key, pop leaves it alone.
+    vec_push(db, v, "x")?
+    vec_push(db, v, "y")?
+    vec_expect(vec_pop(db, v)? == "y", "pop y")?
+    vec_expect(vec_all(db, v)? == "x", "x")?
+}
+
+test "vector: pop shrinks by one element (memory)" { provide { fdb.Sys.Memory } { vec_pop_body()? } }
+test "vector: pop shrinks by one element (cluster)" { provide { fdb.Cluster } { vec_pop_body()? } }
+
+priv fn vec_swap_body() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "swap")?
+    vec_push(db, v, "a")?
+    vec_push(db, v, "b")?
+    vec_push(db, v, "c")?
+    run(db) { mut tr => try { v.swap(tr, 0, 2)? } }?
+    vec_expect(vec_all(db, v)? == "c,b,a", "c,b,a")?
+    // A sparse slot swapped with the last element: the end keeps a key holding the default.
+    vec_set(db, v, 5, "f")?
+    run(db) { mut tr => try { v.swap(tr, 3, 5)? } }?
+    vec_expect(vec_all(db, v)? == "c,b,a,f,-,-", "c,b,a,f,-,-")?
+    vec_expect(vec_size(db, v)? == 6, "size unchanged")?
+    // A sparse slot swapped with a set one: the set one becomes sparse.
+    run(db) { mut tr => try { v.swap(tr, 4, 1)? } }?
+    vec_expect(vec_all(db, v)? == "c,-,a,f,b,-", "c,-,a,f,b,-")?
+    vec_expect(vec_keys(db, v)? == 5, "slot 1 has no key")?
+    run(db) { mut tr => try { v.swap(tr, 2, 2)? } }?
+    vec_expect(vec_all(db, v)? == "c,-,a,f,b,-", "swap with itself changes nothing")?
+    let past: Result<(), Error> = try run(db) { mut tr => try { v.swap(tr, 0, 6)? } }
+    vec_expect(past is .Err(.OutOfRange), "swap past the end is out of range")?
+}
+
+test "vector: swap exchanges two elements (memory)" { provide { fdb.Sys.Memory } { vec_swap_body()? } }
+test "vector: swap exchanges two elements (cluster)" { provide { fdb.Cluster } { vec_swap_body()? } }
+
+priv fn vec_resize_body() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "resize")?
+    vec_resize(db, v, 4)?
+    vec_expect(vec_all(db, v)? == "-,-,-,-", "grown to 4 defaults")?
+    vec_expect(vec_keys(db, v)? == 1, "growing writes one key")?
+    vec_set(db, v, 0, "a")?
+    vec_set(db, v, 1, "b")?
+    vec_resize(db, v, 4)?
+    vec_expect(vec_all(db, v)? == "a,b,-,-", "same size changes nothing")?
+    // Shrinking to a sparse slot gives it a key, so the size is what was asked.
+    vec_resize(db, v, 3)?
+    vec_expect(vec_size(db, v)? == 3, "size 3")?
+    vec_expect(vec_all(db, v)? == "a,b,-", "a,b,-")?
+    // Shrinking to a set slot keeps its value.
+    vec_resize(db, v, 2)?
+    vec_expect(vec_all(db, v)? == "a,b", "a,b")?
+    vec_resize(db, v, 0)?
+    vec_expect(vec_keys(db, v)? == 0, "resize to 0 clears")?
+}
+
+test "vector: resize grows and shrinks (memory)" { provide { fdb.Sys.Memory } { vec_resize_body()? } }
+test "vector: resize grows and shrinks (cluster)" { provide { fdb.Cluster } { vec_resize_body()? } }
+
+priv fn vec_huge() needs { fdb.Sys } fails { Error } {
+    let db = vec_open()?
+    defer db.close()
+    let v = vec_fresh(db, "huge")?
+    vec_set(db, v, VECTOR_MAX_INDEX, "z")?
+    vec_expect(vec_size(db, v)? == VECTOR_MAX_INDEX + 1, "size MAX + 1")?
+    let got = vec_get(db, v, VECTOR_MAX_INDEX)
+    vec_expect(got is .Ok(_), "get(MAX) succeeds")?
+    let tail = run(db) { mut tr => try { v.get_range(tr, VECTOR_MAX_INDEX - 1, std.u64.MAX)? } }?
+    vec_expect(vec_show(tail.view_of()) == "-,z", "the last two")?
+    vec_expect(vec_get(db, v, VECTOR_MAX_INDEX + 1) is .Err(.OutOfRange), "get(MAX + 1) is out of range")?
+    vec_expect(vec_get(db, v, std.u64.MAX) is .Err(.OutOfRange), "get(u64 MAX) is out of range")?
+    let pushed: Result<(), Error> = try vec_push(db, v, "too far")
+    vec_expect(pushed is .Err(.OutOfRange), "push past the largest index is out of range")?
+    let set: Result<(), Error> = try vec_set(db, v, std.u64.MAX, "too far")
+    vec_expect(set is .Err(.OutOfRange), "set(u64 MAX) is out of range")?
+    let grown: Result<(), Error> = try vec_resize(db, v, VECTOR_MAX_INDEX + 2)
+    vec_expect(grown is .Err(.OutOfRange), "resize to MAX + 2 is out of range")?
+    // Nothing above went outside the subspace or wrapped around to index 0.
+    vec_expect(vec_keys(db, v)? == 1, "still one key")?
+    vec_resize(db, v, 2)?
+    vec_expect(vec_all(db, v)? == "-,-", "shrunk from the largest size")?
+}
+
+test "vector: indices stop at the largest tuple integer (memory)" { provide { fdb.Sys.Memory } { vec_huge()? } }
+test "vector: indices stop at the largest tuple integer (cluster)" { provide { fdb.Cluster } { vec_huge()? } }
+
+test "vector: size reads only keys of the vector" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let v = vec_fresh(db, "neighbour")?
+        // The subspace's own prefix sorts just before every element key, and the vector's range
+        // end just after. A read of either would conflict with these writes.
+        let before = v.space.pack([])
+        let (_, after) = v.space.range([])
+        let elsewhere = vec_space("neighbour-elsewhere").pack([])
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let size: Result<u64, Error> = try v.size(tr)
+        assert size == .Ok(0)
+        let ranged: Result<Vec<fdb.tuple.Element>, Error> = try v.get_range(tr, 0, 10)
+        assert ranged is .Ok(_)
+        db.write { mut w =>
+            w.set(before.view_of(), std.bytes.of_str("x").view_of())
+            w.set(after.view_of(), std.bytes.of_str("x").view_of())
+        }?
+        tr.set(elsewhere.view_of(), std.bytes.of_str("y").view_of())
+        let committed: Result<(), fdb.Error> = try tr.commit()
+        db.write { mut w =>
+            w.clear(before.view_of())
+            w.clear(after.view_of())
+            w.clear(elsewhere.view_of())
+        }?
+        assert committed is .Ok(())
+    }
+}
+
+test "vector: the stored layout matches the other bindings" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let v = vec_fresh(db, "layout")?
+        run(db) { mut tr => try { v.set(tr, 2, .Int(7))? } }?
+        // Python: tr[space.pack((2,))] = fdb.tuple.pack((7,))
+        let got = db.run { mut tr => try { tr.get(v.space.pack([.Int(2)]).view_of())? } }?
+        assert got == .Some(fdb.tuple.pack([.Int(7)]))
+        assert vec_keys(db, v)? == 1
+    }
+}
+
+test "vector: a key the vector did not write is invalid data" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let v = vec_fresh(db, "invalid")?
+        let stray = v.space.pack([vec_s("not an index")])
+        db.write { mut tr => tr.set(stray.view_of(), std.bytes.of_str("x").view_of()) }?
+        let size: Result<u64, Error> = try vec_size(db, v)
+        assert size is .Err(.InvalidData)
+        // A value that is not a packed tuple.
+        db.write { mut tr =>
+            tr.clear(stray.view_of())
+            tr.set(v.space.pack([.Int(0)]).view_of(), b"\xff")
+        }?
+        let got = vec_get(db, v, 0)
+        assert got is .Err(.InvalidData)
+    }
+}
+
+test "vector: concurrent pushes all land" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let v = vec_fresh(db, "concurrent")?
+        // Two transactions read the same size; the second commit conflicts and must retry.
+        let t1 = db.create_transaction()?
+        defer t1.close()
+        let t2 = db.create_transaction()?
+        defer t2.close()
+        let p1: Result<(), Error> = try v.push(t1, vec_s("one"))
+        let p2: Result<(), Error> = try v.push(t2, vec_s("two"))
+        assert p1 is .Ok(()) && p2 is .Ok(())
+        let c1: Result<(), fdb.Error> = try t1.commit()
+        let c2: Result<(), fdb.Error> = try t2.commit()
+        assert c1 is .Ok(())
+        let code = match c2 {
+            .Err(e) => e.code,
+            .Ok(_) => 0,
+        }
+        assert code == 1020
+        vec_push(db, v, "two")?
+        assert vec_all(db, v)? == "one,two"
+    }
+}

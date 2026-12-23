@@ -29,6 +29,8 @@ priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
         .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
         .InvalidData => "a key under examples/priority_queue is not a job",
         .Random(code) => "no randomness: errno $code",
+        // The variants of recipes this example does not use.
+        _ => "the recipe failed",
     }
 }
 

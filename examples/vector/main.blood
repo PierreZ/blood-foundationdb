@@ -1,0 +1,105 @@
+/// Book the seats of one theatre row with `fdb.recipes.Vector`, a sparse array in FoundationDB.
+///
+/// Seat `i` is the key `("examples", "vector", i)`. A free seat usually has no key at all: the
+/// vector reads it as its default value, "free". The row's size is the index of its last key plus
+/// one, so the whole row is one range read and only booked seats take space.
+///
+/// Run it in the dev shell, with a cluster up: `blood run vector.main`.
+namespace vector
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/vector is not a seat",
+        .OutOfRange => "no such seat",
+        // The variants of recipes this example does not use.
+        _ => "the recipe failed",
+    }
+}
+
+priv fn s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+/// The row as text: one word per seat, numbered from 0.
+priv fn show(seats: [fdb.tuple.Element]) -> str {
+    let out: str = ""
+    for i in 0..seats.len() {
+        if out.len() > 0 { out.push(" ") }
+        let who = match seats[i] {
+            .String(name) => name.clone(),
+            _ => "?",
+        }
+        out.push("$i:$who")
+    }
+    out
+}
+
+/// The whole row, after `what`, as one line of the report.
+priv fn line(db: fdb.Database, row: fdb.recipes.Vector, what: str) -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    // `std.u64.MAX` as the end reads to the last seat: `get_range` stops at the size.
+    let seats = fdb.recipes.run(db) { mut tr => try { row.get_range(tr, 0, std.u64.MAX)? } }?
+    let size = fdb.recipes.run(db) { mut tr => try { row.size(tr)? } }?
+    "$what (size $size): ${show(seats.view_of())}\n"
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let row = fdb.recipes.Vector.new(fdb.tuple.Subspace.from_tuple([s("examples"), s("vector")]), s("free"))
+    let out: str = ""
+
+    // Every operation takes the transaction, so several compose into one atomic booking. `clear`
+    // only writes and cannot fail; `push` reads the size, so it can, and `try` turns its failure
+    // into the `Result` that `run` retries.
+    fdb.recipes.run(db) { mut tr => try {
+        row.clear(tr)
+        row.push(tr, s("ada"))?
+        row.push(tr, s("bob"))?
+    } }?
+    out.push(line(db, row, "two pushes")?)
+
+    // Booking seat 6 grows the row to 7 seats, but writes one key: seats 2 to 5 stay free.
+    fdb.recipes.run(db) { mut tr => try { row.set(tr, 6, s("cyd"))? } }?
+    out.push(line(db, row, "seat 6 booked")?)
+
+    // Ada and Cyd trade seats.
+    fdb.recipes.run(db) { mut tr => try { row.swap(tr, 0, 6)? } }?
+    out.push(line(db, row, "seats 0 and 6 swapped")?)
+
+    // Ada leaves from the end: `pop` hands back her booking, and gives seat 5 a key holding
+    // "free" so the row shrinks by exactly one seat.
+    let popped = fdb.recipes.run(db) { mut tr => try { row.pop(tr)? } }?
+    let who = match popped {
+        .Some(.String(name)) => name.clone(),
+        .Some(_) => "?",
+        .None => "nobody (the row was empty)",
+    }
+    out.push("pop: $who\n")
+    out.push(line(db, row, "after pop")?)
+
+    // The row is cut to 3 seats: one range clear, and seat 2 gets a key so the size is right.
+    fdb.recipes.run(db) { mut tr => try { row.resize(tr, 3)? } }?
+    out.push(line(db, row, "cut to 3 seats")?)
+
+    // Seats past the end do not exist: `get` fails with `OutOfRange` rather than inventing one.
+    let past: Result<fdb.tuple.Element, fdb.recipes.Error> = try fdb.recipes.run(db) { mut tr => try { row.get(tr, 10)? } }
+    let verdict = if past is .Err(.OutOfRange) { "out of range" } else { "unexpected" }
+    out.push("seat 10: $verdict\n")
+    out
+}
