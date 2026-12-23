@@ -1,0 +1,98 @@
+/// A job board on `fdb.recipes.PriorityQueue`: urgent jobs first, and in push order within a
+/// priority.
+///
+/// Each job is one key, `("examples", "priority_queue", priority, count, random)`. Four workers
+/// push jobs at the same time (pushes never conflict: the count comes from a snapshot read), then
+/// the example peeks both ends and pops the jobs from the most urgent (priority 0) down.
+///
+/// Run it in the dev shell, with a cluster up: `blood run priority_queue.main`.
+namespace priority_queue
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/priority_queue is not a job",
+        .Random(code) => "no randomness: errno $code",
+    }
+}
+
+/// The name of a priority, for the report.
+priv fn level(priority: i64) -> str {
+    match priority {
+        0 => "urgent",
+        1 => "normal",
+        _ => "someday",
+    }
+}
+
+priv fn show(item: Option<fdb.recipes.Item>) -> str {
+    match item {
+        .Some(it) => "${level(it.priority)} ${std.text.from_utf8_slice(it.value.view_of()) ?? "?"}",
+        .None => "nothing",
+    }
+}
+
+/// Worker `w` pushes three jobs, one transaction each: a normal one, an urgent one, a someday one.
+priv fn submit(db: fdb.Database, q: fdb.recipes.PriorityQueue, w: u64) -> u64 needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+    let jobs: Vec<(i64, str)> = [(1, "report-$w"), (0, "fix-outage-$w"), (2, "refactor-$w")]
+    for (priority, name) in jobs {
+        fdb.recipes.run(db) { mut tr => try { q.push(tr, priority, std.bytes.of_str(name).view_of())? } }?
+    }
+    jobs.len()
+}
+
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("priority_queue")])
+    let q = fdb.recipes.PriorityQueue.new(space)
+    fdb.recipes.run(db) { mut tr =>
+        q.clear(tr)
+        .Ok(())
+    }?
+
+    // Four workers push at once. `par_map` lends the linear database to each of them.
+    let workers: Vec<u64> = [w for w in 0..4]
+    let results = std.tasks.par_map(workers.view_of()) { w => try submit(db, q, w) }
+    let pushed: u64 = 0
+    for r in results {
+        match r {
+            .Ok(n) => pushed = pushed + n,
+            .Err(e) => fail e,
+        }
+    }
+
+    let out: str = ""
+    out.push("4 workers pushed $pushed jobs\n")
+    let first = fdb.recipes.run(db) { mut tr => try { q.peek_min(tr)? } }?
+    let last = fdb.recipes.run(db) { mut tr => try { q.peek_max(tr)? } }?
+    out.push("peek_min: ${show(first)}\npeek_max: ${show(last)}\n")
+
+    // Within a priority, jobs pushed at the same time can share a count: their random bytes then
+    // order them, which is why the workers interleave.
+    // Take the jobs from the most urgent down, one transaction each, as workers would.
+    out.push("pop_min order:\n")
+    loop {
+        let job = fdb.recipes.run(db) { mut tr => try { q.pop_min(tr)? } }?
+        if job is .None { break }
+        out.push("  ${show(job)}\n")
+    }
+    out
+}

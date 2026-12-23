@@ -8,6 +8,8 @@ pub enum Error {
     Fdb(fdb.Error)
     /// The recipe's keys hold something it did not write.
     InvalidData
+    /// `std.sys.Random` failed with this `errno` (recipes that draw random keys).
+    Random(i32)
 }
 
 /// Run `body` in a transaction and commit it, retrying FoundationDB errors as `fdb.Database.run`
