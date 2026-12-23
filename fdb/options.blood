@@ -98,3 +98,36 @@ pub fn option_int(v: i64) -> Vec<u8> {
     b.push_u64_le(v.to_u64())
     std.bytes.Bytes.into_vec(move b)
 }
+
+/// A network option and its value (`FDBNetworkOption`). Build one with its constructor in
+/// `option_types.blood`, such as `NetworkOption.trace_enable(dir)`, which takes the parameter
+/// type of the header; `BootConfig.option` applies it at boot.
+pub struct NetworkOption {
+    priv code: i32
+    priv value: Vec<u8>
+}
+
+/// A database option and its value (`FDBDatabaseOption`), for `Database.apply`.
+pub struct DatabaseOption {
+    priv code: i32
+    priv value: Vec<u8>
+}
+
+/// A transaction option and its value (`FDBTransactionOption`), for `Transaction.apply`.
+pub struct TransactionOption {
+    priv code: i32
+    priv value: Vec<u8>
+}
+
+/// The code of the option (`NET_OPTION_*`).
+pub fn NetworkOption.code(o: NetworkOption) -> i32 { o.code }
+/// The value of the option, as the C API takes it.
+pub fn NetworkOption.value(o: NetworkOption) -> [u8] { o.value.view_of() }
+/// The code of the option (`DB_OPTION_*`).
+pub fn DatabaseOption.code(o: DatabaseOption) -> i32 { o.code }
+/// The value of the option, as the C API takes it.
+pub fn DatabaseOption.value(o: DatabaseOption) -> [u8] { o.value.view_of() }
+/// The code of the option (`TR_OPTION_*`).
+pub fn TransactionOption.code(o: TransactionOption) -> i32 { o.code }
+/// The value of the option, as the C API takes it.
+pub fn TransactionOption.value(o: TransactionOption) -> [u8] { o.value.view_of() }

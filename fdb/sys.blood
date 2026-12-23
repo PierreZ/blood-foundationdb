@@ -16,12 +16,12 @@ namespace fdb
 /// FoundationDB, as the client uses it.
 pub shareable service Sys {
     priv fn max_api_version() -> i32;
-    /// Select `api_version` (0: the one selected already, else the default), set up the network
-    /// and run it. The rules for a second boot are the C shim's ("Booting and stopping").
-    priv fn boot(api_version: i32) fails { Error };
+    /// Select `api_version` (0: the one selected already, else the default), apply the network
+    /// `options` (encoded as in `BootConfig`), set up the network and run it. The rules for a
+    /// second boot are the C shim's ("Booting and stopping").
+    priv fn boot(api_version: i32, options: [u8]) fails { Error };
     /// Stop the network. Final: a wait on a pending future then fails with `shutdown_in_progress`.
     priv fn stop() fails { Error };
-    priv fn network_set_option(option: i32, value: [u8]) fails { Error };
 
     priv fn error_message(code: i32) -> str;
     priv fn error_predicate(predicate: i32, code: i32) -> bool;
@@ -94,11 +94,8 @@ priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
 /// is why this layer needs `std.sys.Poll` and its callers do not.
 pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
     fn max_api_version() -> i32 { Native.get_max_api_version() }
-    fn boot(api_version: i32) fails { Error } { check(Native.boot(api_version))? }
+    fn boot(api_version: i32, options: [u8]) fails { Error } { check(Native.boot(api_version, options))? }
     fn stop() fails { Error } { check(Native.stop())? }
-    fn network_set_option(option: i32, value: [u8]) fails { Error } {
-        check(Native.network_set_option(option, value))?
-    }
 
     fn error_message(code: i32) -> str { native_error_message(code) }
     fn error_predicate(predicate: i32, code: i32) -> bool { Native.error_predicate(predicate, code) != 0 }

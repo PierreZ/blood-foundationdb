@@ -1,0 +1,88 @@
+namespace fdb
+
+// Typed options (#83): the generated constructors (`option_types.blood`) carry the code of the
+// header with a value of the parameter type it gives, `Transaction.apply` and `Database.apply`
+// set them, and `boot_with` applies network options at boot. The network options on a real
+// cluster are checked by `checks/boot_stop` (`scripts/boot_check.sh`): one process per case,
+// since they are process-wide.
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "a typed option carries its code and a value of the header's type" {
+    let timeout = TransactionOption.timeout(1500)
+    assert timeout.code() == TR_OPTION_TIMEOUT
+    assert same_bytes(timeout.value(), option_int(1500).view_of())
+
+    let id = TransactionOption.debug_transaction_identifier("my_transaction")
+    assert id.code() == TR_OPTION_DEBUG_TRANSACTION_IDENTIFIER
+    assert same_bytes(id.value(), std.bytes.of_str("my_transaction").view_of())
+
+    let none = DatabaseOption.snapshot_ryw_disable()
+    assert none.code() == DB_OPTION_SNAPSHOT_RYW_DISABLE
+    assert none.value().len() == 0
+
+    let trace = NetworkOption.trace_enable("/tmp/traces")
+    assert trace.code() == NET_OPTION_TRACE_ENABLE
+    assert same_bytes(trace.value(), std.bytes.of_str("/tmp/traces").view_of())
+
+    let cert = NetworkOption.tls_cert_bytes([1u8, 2u8, 3u8])
+    assert cert.code() == NET_OPTION_TLS_CERT_BYTES
+    assert same_bytes(cert.value(), [1u8, 2u8, 3u8])
+}
+
+// `expect_code` is boot_tests.blood's.
+
+/// A retry limit of 0 set with `apply` makes `on_error` give the error back at once.
+priv fn apply_retry_limit() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    db.apply(DatabaseOption.transaction_timeout(60000))?
+    let tr = db.create_transaction()?
+    defer tr.close()
+    tr.apply(TransactionOption.retry_limit(0))?
+    let code = try { tr.on_error(Error { code: NOT_COMMITTED })?; 0 } catch { Error { code } => code }
+    expect_code(code, NOT_COMMITTED, "on_error past the retry limit")?
+}
+
+test "apply sets a typed option (memory)" { provide { Sys.Memory } { apply_retry_limit()? } }
+test "apply sets a typed option (cluster)" { provide { Cluster } { apply_retry_limit()? } }
+
+priv fn boot_with_code(config: BootConfig) -> i32 needs { Sys } {
+    try { boot_with(config)?; 0 } catch { Error { code } => code }
+}
+
+test "boot_with applies the network options in order, before the network is set up" {
+    provide { Sys.Memory } {
+        let config = BootConfig.new()
+            .api_version(710)
+            .option(NetworkOption.trace_enable("/tmp/traces"))
+            .option(NetworkOption.trace_format("json"))
+            .option(NetworkOption.trace_initialize_on_setup())
+        expect_code(boot_with_code(config), 0, "boot with options")?
+        let codes = MemoryControl.network_options()
+        expect_code(codes.len().to_i32(), 3, "options applied")?
+        expect_code(codes[0], NET_OPTION_TRACE_ENABLE, "first option")?
+        expect_code(codes[1], NET_OPTION_TRACE_FORMAT, "second option")?
+        expect_code(codes[2], NET_OPTION_TRACE_INITIALIZE_ON_SETUP, "third option")?
+        // The version of the config was selected: another one is refused.
+        expect_code(boot_with_code(BootConfig.new().api_version(API_VERSION)), API_VERSION_ALREADY_SET, "boot at another version")?
+    }
+}
+
+test "a boot with network options after the setup fails, one without succeeds" {
+    provide { Sys.Memory } {
+        boot()?
+        let late = BootConfig.new().option(NetworkOption.trace_roll_size(1000))
+        expect_code(boot_with_code(late), NETWORK_ALREADY_SETUP, "boot with an option after the setup")?
+        expect_code(boot_with_code(BootConfig.new()), 0, "boot without options")?
+        expect_code(MemoryControl.network_options().len().to_i32(), 0, "options applied")?
+    }
+}
