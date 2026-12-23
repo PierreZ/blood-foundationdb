@@ -66,7 +66,13 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `db.run` retries the closure and the commit on retryable errors. The closure returns a `Result`
 (`try { ... }`), because Blood cannot forward a callback's failures to a concrete `fails` row and
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
-body that only writes.
+body that only writes. A body that returns `.Err` commits nothing.
+
+A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
+that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
+`transact` retries those, and stops on any other error without committing, as Python and Java
+do on an exception (`examples/transfer`). It is the one retry loop: `run`, `write`,
+`fdb.directory.run` and `fdb.recipes.run` call it.
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
@@ -132,6 +138,7 @@ blood run simple_index.main
 blood run multimap.main
 blood run table.main
 blood run documents.main
+blood run transfer.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster.
