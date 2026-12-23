@@ -25,8 +25,9 @@
 ///   read with `transaction_too_old` (1007), to a newer one with `future_version` (1009);
 /// - watches, the client status, estimated range sizes and split points fail with
 ///   `unsupported_operation` (2108); there is no timeout and no backoff;
-/// - range reads conflict on the whole range between the selectors' keys and the keys they
-///   resolve to, which may be wider than a cluster's ranges, never narrower.
+/// - a range read whose selectors are not `first_greater_or_equal` or `first_greater_than`
+///   conflicts on the whole range between the selectors' keys and the keys they resolve to,
+///   which may be wider than a cluster's range, never narrower.
 ///
 /// `MemoryControl`, from the same layer, makes the next commits fail and counts what is still
 /// open, so a test can check that nothing leaks.
@@ -498,6 +499,9 @@ priv fn mem_get_key(mut m: Mem, t: u64, key: [u8], or_equal: bool, offset: i32, 
     .Key(found)
 }
 
+/// The key a selector names (`KeySelector::getKey`): its key, or the key after it when `or_equal`.
+priv fn selector_key(key: [u8], or_equal: bool) -> Vec<u8> { if or_equal { key_after(key) } else { key.to_vec() } }
+
 /// How many rows one page of a range read holds: everything in `WantAll` and `Exact`, else a
 /// page that grows with the iteration, like the cluster's.
 priv fn page_rows(mode: i32, iteration: i32) -> u64 {
@@ -530,8 +534,12 @@ priv fn mem_range(
     let e = resolve(m.txs[t].view, end, end_or_equal, end_offset, kl.view_of())
     let items: Vec<KeyValue> = []
     let more = false
-    let lo = min_key(begin, b.view_of())
-    let hi = max_key(end, e.view_of())
+    // Like the cluster's (`addConflictRange` of a range read in ReadYourWrites.cpp): a selector
+    // with offset 1 (`first_greater_or_equal` or `first_greater_than`) only depends on its own key,
+    // so rows between it and the key it resolves to cannot change the result. Other selectors
+    // cover everything up to the key they resolve to.
+    let lo = if begin_offset == 1 { selector_key(begin, begin_or_equal) } else { min_key(begin, b.view_of()) }
+    let hi = if end_offset == 1 { selector_key(end, end_or_equal) } else { max_key(end, e.view_of()) }
     if lt(b.view_of(), e.view_of()) {
         let rows = m.txs[t].view.range_cloned(.Included { value: b.clone() }, .Excluded { value: e.clone() })
         if reverse { rows.reverse() }
