@@ -1,0 +1,189 @@
+namespace fdb
+
+// The smaller parts of the C API (#84): conflict keys, prefix reads and clears, the client
+// version, the network thread's busyness, connection strings and mapped ranges. Each body runs on
+// `Sys.Memory` and on a cluster, like database_tests.blood.
+
+priv fn conflict_keys() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "conflict-keys")?
+    let a = k(s, "a")
+    let a0 = key_after(a.view_of())
+    expect_conflict(db, s, .ReadConflictKey(a.clone()), .Set(a.clone()), true, "read conflict key a, other sets a")?
+    // The key alone: the next key, a + 0x00, is outside it.
+    expect_conflict(db, s, .ReadConflictKey(a.clone()), .Set(a0.clone()), false, "read conflict key a, other sets a + 0x00")?
+    expect_conflict(db, s, .Get(a.clone()), .WriteConflictKey(a.clone()), true, "get a, other declares a write conflict on a")?
+    expect_conflict(db, s, .Get(a0.clone()), .WriteConflictKey(a.clone()), false, "get a + 0x00, other declares a write conflict on a")?
+}
+
+test "conflict keys cover their key only (memory)" { provide { Sys.Memory } { conflict_keys()? } }
+test "conflict keys cover their key only (cluster)" { provide { Cluster } { conflict_keys()? } }
+
+priv fn starts_with() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "starts-with")?
+    let p = s.pack([fdb.tuple.Element.str("p")])
+    // A prefix that ends in 0xff: its end drops the 0xff and increments the byte before.
+    let pff = p.clone()
+    pff.push(0xffu8)
+    let keys: Vec<Vec<u8>> = [p.clone(), with_suffix(p, [0x00u8]), with_suffix(p, [0x41u8, 0x42]), with_suffix(pff, [0x01u8]), with_suffix(pff, [0xffu8, 0xff])]
+    let outside: Vec<Vec<u8>> = [k(s, "o"), key_before_prefix(p.view_of()), prefix_end(p.view_of())?]
+    db.write { mut tr =>
+        for key in keys { tr.set(key.view_of(), bytes("in").view_of()) }
+        for key in outside { tr.set(key.view_of(), bytes("out").view_of()) }
+    }?
+    let rows = db.run { mut tr => try { tr.get_range_starts_with(p.view_of(), RangeOptions {})? } }?
+    expect(row_keys(rows.view_of()) == keys, "get_range_starts_with p: every key under p, nothing else")?
+    let rows_ff = db.run { mut tr => try { tr.get_range_starts_with(pff.view_of(), RangeOptions { reverse: true })? } }?
+    expect(row_keys(rows_ff.view_of()) == [with_suffix(pff, [0xffu8, 0xff]), with_suffix(pff, [0x01u8])], "get_range_starts_with p + 0xff, reverse")?
+    db.run { mut tr => try { tr.clear_range_starts_with(pff.view_of())? } }?
+    let left = db.run { mut tr => try { tr.get_range_starts_with(p.view_of(), RangeOptions {})? } }?
+    expect(row_keys(left.view_of()) == [p.clone(), with_suffix(p, [0x00u8]), with_suffix(p, [0x41u8, 0x42])], "clear_range_starts_with p + 0xff leaves the rest of p")?
+    db.run { mut tr => try { tr.clear_range_starts_with(p.view_of())? } }?
+    let (b, e) = s.range([])
+    let all = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
+    expect(row_keys(all.view_of()) == [k(s, "o"), key_before_prefix(p.view_of()), prefix_end(p.view_of())?], "clear_range_starts_with p keeps the keys around p")?
+    // A prefix of 0xff bytes only has no end.
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let r = try tr.get_range_starts_with([0xffu8, 0xff], RangeOptions {})
+    expect(r.err() == .Some(Error { code: CLIENT_INVALID_OPERATION }), "get_range_starts_with 0xff 0xff fails with 2000")?
+    let c = try tr.clear_range_starts_with([])
+    expect(c.err() == .Some(Error { code: CLIENT_INVALID_OPERATION }), "clear_range_starts_with of the empty prefix fails with 2000")?
+}
+
+test "prefix reads and clears (memory)" { provide { Sys.Memory } { starts_with()? } }
+test "prefix reads and clears (cluster)" { provide { Cluster } { starts_with()? } }
+
+priv fn with_suffix(p: Vec<u8>, suffix: [u8]) -> Vec<u8> {
+    let out = p.clone()
+    for b in suffix { out.push(b) }
+    out
+}
+
+/// A key just before `p`'s keys that does not start with `p`: `p` without its last byte.
+priv fn key_before_prefix(p: [u8]) -> Vec<u8> {
+    p[0..p.len() - 1].to_vec()
+}
+
+priv fn row_keys(rows: [KeyValue]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for r in rows { out.push(r.key.clone()) }
+    out
+}
+
+priv fn versions_and_busyness(live: bool) needs { Sys } fails { Error } {
+    let v = client_version()?
+    if live {
+        // "7.4.11,<git hash>,<protocol version>": starts with the library's major version.
+        let major = max_api_version() / 100
+        expect(v.starts_with("$major."), "client version $v starts with $major.")?
+    } else {
+        expect(v == "memory", "client version on Sys.Memory")?
+    }
+    let db = Database.open_default()?
+    defer db.close()
+    let _ = db.run { mut tr => try { tr.get_read_version()? } }?
+    let busy = db.main_thread_busyness()
+    expect(busy >= 0.0 && busy <= 1.0, "busyness between 0 and 1")?
+    if !live { expect(busy == 0.0, "busyness is 0 on Sys.Memory")? }
+}
+
+test "client version and network thread busyness (memory)" { provide { Sys.Memory } { versions_and_busyness(false)? } }
+test "client version and network thread busyness (cluster)" { provide { Cluster } { versions_and_busyness(true)? } }
+
+/// Open the database through the connection string the default one reports, and read what the
+/// default one wrote. A libfdb_c older than 7.2 has no connection strings (a late function).
+priv fn connection_string(has_it: bool) needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "connection-string")?
+    let key = k(s, "a")
+    db.write { mut tr => tr.set(key.view_of(), bytes("hello").view_of()) }?
+    // The cluster's connection string, from its special key (none on Sys.Memory: any will do).
+    let cs = if has_it {
+        let raw = db.run { mut tr => try { tr.get(with_suffix([0xffu8, 0xff], bytes("/connection_string").view_of()).view_of())? } }?
+        match raw {
+            .Some(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+            .None => "",
+        }
+    } else { "test:test@127.0.0.1:4500" }
+    expect(cs.len() > 0, "connection string read")?
+    let r = try Database.open_connection_string(cs)
+    match r {
+        .Ok(other) => {
+            defer other.close()
+            expect(has_it || max_api_version() >= 720, "opened on a library with connection strings")?
+            let got = other.run { mut tr => try { tr.get(key.view_of())? } }?
+            expect(got == .Some(bytes("hello")), "the other database reads the same cluster")?
+        }
+        .Err(e) => expect(e.code == UNSUPPORTED_OPERATION && max_api_version() < 720, "open_connection_string: error ${e.code}")?,
+    }
+}
+
+test "open a database by connection string (memory)" { provide { Sys.Memory } { connection_string(false)? } }
+test "open a database by connection string (cluster)" { provide { Cluster } { connection_string(max_api_version() >= 720)? } }
+
+/// An index read with its records in one request: index rows (blood-tests, mapped-range, index,
+/// color, id) and records (blood-tests, mapped-range, record, id, field). The mapper turns each
+/// index row into a range read of the record its id names. `Sys.Memory` has no mapped ranges.
+priv fn mapped_range(live: bool) needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "mapped-range")?
+    let colors: Vec<str> = ["blue", "red", "blue", "blue", "red", "blue", "blue"]
+    db.write { mut tr =>
+        for id in 0..colors.len() {
+            let i: i64 = id.to_i64()
+            let color = colors[id].clone()
+            tr.set(s.pack([fdb.tuple.Element.str("index"), fdb.tuple.Element.str(color), .Int(i)]).view_of(), [])
+            tr.set(s.pack([fdb.tuple.Element.str("record"), .Int(i), fdb.tuple.Element.str("color")]).view_of(), bytes(colors[id]).view_of())
+            tr.set(s.pack([fdb.tuple.Element.str("record"), .Int(i), fdb.tuple.Element.str("id")]).view_of(), bytes("record $i").view_of())
+        }
+    }?
+    // The index key is (blood-tests, mapped-range, index, color, id): the id is element 4.
+    let mapper = fdb.tuple.pack([
+        fdb.tuple.Element.str("blood-tests"),
+        fdb.tuple.Element.str("mapped-range"),
+        fdb.tuple.Element.str("record"),
+        fdb.tuple.Element.str("{K[4]}"),
+        fdb.tuple.Element.str("{...}"),
+    ])
+    let (b, e) = s.range([fdb.tuple.Element.str("index"), fdb.tuple.Element.str("blue")])
+    let begin = KeySelector.first_greater_or_equal(b.view_of())
+    let end = KeySelector.first_greater_or_equal(e.view_of())
+    let r: Result<Vec<MappedKeyValue>, Error> = try { db.run { mut tr => try { tr.get_mapped_range(begin, end, mapper.view_of(), RangeOptions {})? } }? }
+    if !live {
+        expect(r.err() == .Some(Error { code: UNSUPPORTED_OPERATION }), "get_mapped_range on Sys.Memory fails with 2108")?
+        return
+    }
+    let items = r?
+    let blue: Vec<i64> = [0, 2, 3, 5, 6]
+    expect(items.len() == blue.len(), "one mapped row per blue index row: ${items.len()}")?
+    for n in 0..items.len() {
+        let m = items[n].clone()
+        let id = blue[n]
+        expect(m.key == s.pack([fdb.tuple.Element.str("index"), fdb.tuple.Element.str("blue"), .Int(id)]), "mapped row $n: index key")?
+        expect(m.rows.len() == 2, "mapped row $n: two record fields")?
+        expect(m.rows[0].key == s.pack([fdb.tuple.Element.str("record"), .Int(id), fdb.tuple.Element.str("color")]), "mapped row $n: color field")?
+        expect(m.rows[0].value == bytes("blue"), "mapped row $n: color value")?
+        expect(m.rows[1].value == bytes("record $id"), "mapped row $n: id value")?
+        // The selectors are those of the secondary read: reading them again gives the same rows.
+        let again = db.run { mut tr => try { tr.get_range(m.begin, m.end, RangeOptions {})? } }?
+        expect(row_keys(again.view_of()) == row_keys(m.rows.view_of()), "mapped row $n: its selectors read its rows")?
+    }
+    // Pages: a limit of 2 per page, read page after page, gives the same rows; reverse too.
+    let page = db.run { mut tr => try { tr.get_mapped_range_page(begin, end, mapper.view_of(), RangeOptions { limit: 2, mode: .Exact }, 1).wait()? } }?
+    expect(page.items.len() == 2 && page.more, "first page of 2 says more")?
+    let back = db.run { mut tr => try { tr.get_mapped_range(begin, end, mapper.view_of(), RangeOptions { reverse: true, limit: 3 })? } }?
+    let back_ids: Vec<Vec<u8>> = []
+    for m in back { back_ids.push(m.key.clone()) }
+    let want: Vec<Vec<u8>> = []
+    for id in [6i64, 5, 3] { want.push(s.pack([fdb.tuple.Element.str("index"), fdb.tuple.Element.str("blue"), .Int(id)])) }
+    expect(back_ids == want, "reverse with a limit of 3")?
+}
+
+test "mapped range reads an index with its records (memory)" { provide { Sys.Memory } { mapped_range(false)? } }
+test "mapped range reads an index with its records (cluster)" { provide { Cluster } { mapped_range(true)? } }

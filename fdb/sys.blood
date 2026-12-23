@@ -32,6 +32,11 @@ pub shareable service Sys {
     /// Fails with `unsupported_operation` on a libfdb_c older than 7.2.
     priv fn database_get_client_status(db: u64) -> u64 fails { Error };
     priv fn database_create_transaction(db: u64) -> u64 fails { Error };
+    /// Fails with `unsupported_operation` on a libfdb_c older than 7.2.
+    priv fn create_database_from_connection_string(cs: [u8]) -> u64 fails { Error };
+    /// From 0 (idle) to 1 (saturated).
+    priv fn database_get_main_thread_busyness(db: u64) -> f64;
+    priv fn client_version() -> str fails { Error };
 
     priv fn transaction_destroy(tr: u64);
     priv fn transaction_reset(tr: u64);
@@ -69,6 +74,22 @@ pub shareable service Sys {
     priv fn transaction_watch(tr: u64, key: [u8]) -> u64;
     priv fn transaction_on_error(tr: u64, code: i32) -> u64;
     priv fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error };
+    priv fn transaction_get_mapped_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        mapper: [u8],
+        limit: i32,
+        target_bytes: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64;
 
     priv fn future_cancel(f: u64);
     priv fn future_destroy(f: u64);
@@ -83,6 +104,7 @@ pub shareable service Sys {
     priv fn wait_int64(f: u64) -> i64 fails { Error };
     priv fn wait_range(f: u64) -> RangePage fails { Error };
     priv fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error };
+    priv fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error };
 }
 
 /// A real cluster: `Sys.Live` with what it needs. `provide { fdb.Cluster }` at a program's root
@@ -120,6 +142,15 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
         check(Native.database_create_transaction(db, mut raw))?
         raw
     }
+    fn create_database_from_connection_string(cs: [u8]) -> u64 fails { Error } {
+        let raw: u64 = 0
+        check(Native.create_database_from_connection_string(cs, mut raw))?
+        raw
+    }
+    fn database_get_main_thread_busyness(db: u64) -> f64 {
+        f64.from_bits(Native.database_get_main_thread_busyness(db))
+    }
+    fn client_version() -> str fails { Error } { native_client_version()? }
 
     fn transaction_destroy(tr: u64) { Native.transaction_destroy(tr) }
     fn transaction_reset(tr: u64) { Native.transaction_reset(tr) }
@@ -188,6 +219,39 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
     fn transaction_get_approximate_size(tr: u64) -> u64 { Native.transaction_get_approximate_size(tr) }
     fn transaction_watch(tr: u64, key: [u8]) -> u64 { Native.transaction_watch(tr, key) }
     fn transaction_on_error(tr: u64, code: i32) -> u64 { Native.transaction_on_error(tr, code) }
+    fn transaction_get_mapped_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        mapper: [u8],
+        limit: i32,
+        target_bytes: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64 {
+        Native.transaction_get_mapped_range(
+            tr,
+            begin,
+            flag(begin_or_equal),
+            begin_offset,
+            end,
+            flag(end_or_equal),
+            end_offset,
+            mapper,
+            limit,
+            target_bytes,
+            mode,
+            iteration,
+            flag(snapshot),
+            flag(reverse),
+        )
+    }
     fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error } {
         check(Native.transaction_add_conflict_range(tr, begin, end, kind))?
     }
@@ -244,6 +308,12 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
         ready(f, p)?
         read_key_array(f)?
     }
+    fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_mapped_range(f)?
+    }
 }
 
 priv fn native_error_message(code: i32) -> str needs { Native } {
@@ -299,6 +369,66 @@ priv fn read_key_array(f: u64) -> Vec<Vec<u8>> needs { Native } fails { Error } 
         at += 4 + len
     }
     keys
+}
+
+/// The version string of the loaded libfdb_c; `api_function_missing` when it cannot be loaded.
+priv fn native_client_version() -> str needs { Native } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let n = Native.get_client_version(mut buf.items.slice_mut(0, buf.len()))
+    if n == 0 { fail Error { code: API_FUNCTION_MISSING } }
+    if n > buf.len() {
+        buf = Vec.filled(n, 0u8)
+        let _ = Native.get_client_version(mut buf.items.slice_mut(0, buf.len()))
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "unknown"
+}
+
+priv fn read_mapped_range(f: u64) -> MappedRangePage needs { Native } fails { Error } {
+    let count: i32 = 0
+    let more: i32 = 0
+    let bytes: u64 = 0
+    check(Native.future_mapped_size(f, mut count, mut more, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Native.future_mapped_copy(f, mut buf.items.slice_mut(0, bytes)))?
+    MappedRangePage { items: decode_mapped(buf.view_of(), count.to_u64()), more: more != 0 }
+}
+
+/// Decode what `bfdb_future_mapped_copy` encodes: key, value, the begin and end selectors of the
+/// secondary read, its row count and its rows.
+priv fn decode_mapped(b: [u8], count: u64) -> Vec<MappedKeyValue> {
+    let items: Vec<MappedKeyValue> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for _ in 0..count {
+        let key = decode_bytes(b, mut at)
+        let value = decode_bytes(b, mut at)
+        let begin = decode_selector(b, mut at)
+        let end = decode_selector(b, mut at)
+        let n = std.bytes.load_u32_le(b, at).to_u64()
+        at += 4
+        let rows: Vec<KeyValue> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let k = decode_bytes(b, mut at)
+            let v = decode_bytes(b, mut at)
+            rows.push(KeyValue { key: k, value: v })
+        }
+        items.push(MappedKeyValue { key, value, begin, end, rows })
+    }
+    items
+}
+
+priv fn decode_bytes(b: [u8], mut at: u64) -> Vec<u8> {
+    let len = std.bytes.load_u32_le(b, at).to_u64()
+    let out = b[at + 4..at + 4 + len].to_vec()
+    at += 4 + len
+    out
+}
+
+priv fn decode_selector(b: [u8], mut at: u64) -> KeySelector {
+    let key = decode_bytes(b, mut at)
+    let or_equal = b[at] != 0
+    let offset = std.bytes.load_u32_le(b, at + 1).to_i32()
+    at += 5
+    KeySelector { key, or_equal, offset }
 }
 
 /// Decode the rows `bfdb_future_kv_copy` encodes: u32 LE key length, key, u32 LE value length,

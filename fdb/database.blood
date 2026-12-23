@@ -11,6 +11,21 @@ pub fn Database.open(cluster_file: str) -> Database needs { Sys } fails { Error 
     Database { raw: Sys.create_database(std.bytes.of_str(cluster_file).view_of())? }
 }
 
+/// Open the database of the cluster that `connection_string` names, in a cluster file's format
+/// (`description:id@host:port,...`), with no cluster file. Fails with `unsupported_operation` on
+/// a libfdb_c older than 7.2.
+pub fn Database.open_connection_string(connection_string: str) -> Database needs { Sys } fails { Error } {
+    boot()?
+    Database { raw: Sys.create_database_from_connection_string(std.bytes.of_str(connection_string).view_of())? }
+}
+
+/// How busy the client's network thread is, from 0 (idle) to 1 (saturated): when it nears 1, the
+/// client itself, not the cluster, is the bottleneck. A moving average, updated every second or
+/// so by libfdb_c; always 0 on `Sys.Memory`.
+pub fn Database.main_thread_busyness(db: Database) -> f64 needs { Sys } {
+    Sys.database_get_main_thread_busyness(db.raw)
+}
+
 /// Open the database of the default cluster file.
 pub fn Database.open_default() -> Database needs { Sys } fails { Error } {
     Database.open("")?
