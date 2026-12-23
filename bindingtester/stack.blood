@@ -158,25 +158,10 @@ pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> needs { fdb.S
 
 /// A tuple integer as a big integer.
 pub fn to_big(e: fdb.tuple.Element) -> std.bigint.BigInt fails { Fatal } {
-    match e {
-        .Int(n) => std.bigint.BigInt.from_i64(n),
-        .UInt(n) => std.bigint.BigInt.from_u64(n),
-        // -1 - m
-        .NegInt(m) => std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg(),
-        _ => fail Fatal { msg: "expected an integer on the stack" },
-    }
+    e.to_bigint() catch { fdb.tuple.Error { msg } => fail Fatal { msg: "expected an integer on the stack: $msg" } }
 }
 
-/// A big integer as a tuple integer, if it fits the tuple layer's range.
+/// A big integer as a tuple integer, if its magnitude fits in 255 bytes.
 pub fn from_big(x: std.bigint.BigInt) -> fdb.tuple.Element fails { Fatal } {
-    if (try x.to_i64_checked()) is .Ok(n) { return .Int(n) }
-    if !x.is_neg() {
-        let n = x.to_u64_checked() catch { std.Overflow { .. } => fail Fatal { msg: "integer above 2^64 - 1" } }
-        return .UInt(n)
-    }
-    // x = -1 - m, so m = -x - 1.
-    let m = x.neg().sub(std.bigint.BigInt.one()).to_u64_checked() catch {
-        std.Overflow { .. } => fail Fatal { msg: "integer below -2^64" }
-    }
-    .NegInt(m)
+    fdb.tuple.Element.from_bigint(x) catch { fdb.tuple.Error { msg } => fail Fatal { msg } }
 }

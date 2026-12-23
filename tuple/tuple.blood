@@ -24,7 +24,57 @@ pub enum Element {
     /// 16 bytes.
     Uuid(Vec<u8>)
     Versionstamp(Versionstamp)
+    /// An integer beyond the 64-bit forms: above `std.u64.MAX` or below `-2^64`, with a
+    /// magnitude of at most 255 bytes. Built by `Element.from_bigint`, which picks `Int`, `UInt`
+    /// or `NegInt` for the values they hold, so every number has one element and one encoding.
+    BigInt(BigInt)
 }
+
+/// The value of an `Element.BigInt`: an integer outside `[-2^64, 2^64 - 1]` whose magnitude
+/// fits in 255 bytes. Only `Element.from_bigint` builds one.
+@derive(Eq)
+pub struct BigInt {
+    priv value: std.bigint.BigInt
+}
+
+/// The integer.
+pub fn BigInt.value(b: BigInt) -> std.bigint.BigInt { b.value.clone() }
+
+/// The most bytes the magnitude of a tuple integer can take: the length byte of the big-integer
+/// codes is one byte.
+pub const MAX_INT_BYTES: u64 = 255
+
+/// The tuple element of the integer `x`: `Int`, `UInt` or `NegInt` when one holds it, `BigInt`
+/// otherwise. Fails when the magnitude of `x` needs more than 255 bytes (`|x| >= 2^2040`).
+pub fn Element.from_bigint(x: std.bigint.BigInt) -> Element fails { Error } {
+    if (try x.to_i64_checked()) is .Ok(n) { return .Int(n) }
+    if !x.is_neg() {
+        if (try x.to_u64_checked()) is .Ok(n) { return .UInt(n) }
+    } else {
+        // x = -1 - m, so m = -x - 1.
+        if (try x.neg().sub(std.bigint.BigInt.one()).to_u64_checked()) is .Ok(m) { return .NegInt(m) }
+    }
+    if (x.bit_len() + 7) / 8 > MAX_INT_BYTES {
+        fail Error { msg: "integer magnitude needs more than $MAX_INT_BYTES bytes" }
+    }
+    .BigInt(make_big(x))
+}
+
+/// The value of an integer element (`Int`, `UInt`, `NegInt` or `BigInt`). Fails on any other
+/// element.
+pub fn Element.to_bigint(e: Element) -> std.bigint.BigInt fails { Error } {
+    match e {
+        .Int(n) => std.bigint.BigInt.from_i64(n),
+        .UInt(n) => std.bigint.BigInt.from_u64(n),
+        // -1 - m
+        .NegInt(m) => std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg(),
+        .BigInt(b) => b.value.clone(),
+        _ => fail Error { msg: "element is not an integer" },
+    }
+}
+
+/// Seal `x` in a `BigInt`; only `Element.from_bigint` calls it, after checking the range.
+priv fn make_big(x: std.bigint.BigInt) -> BigInt { BigInt { value: x.clone() } }
 
 /// A 96-bit versionstamp: a 10-byte commit version followed by a 2-byte user version. It is
 /// incomplete while its commit version is all `0xff`, until a commit fills it in.
@@ -212,7 +262,75 @@ priv fn encode(mut out: Vec<u8>, e: Element, nested: bool, mut stamps: StampScan
                 stamps.count += 1
             }
         }
+        .BigInt(b) => encode_big(mut out, b.value),
     }
+}
+
+/// Encode an integer with the big-integer codes: `0x1d`, the length and the big-endian
+/// magnitude for a positive value; `0x0b`, the complemented length and the complemented
+/// magnitude for a negative one. The caller ensures the magnitude fits in 255 bytes.
+priv fn encode_big(mut out: Vec<u8>, x: std.bigint.BigInt) {
+    let neg = x.is_neg()
+    let mag = magnitude_bytes(x.abs())
+    let len = mag.len()
+    if neg {
+        out.push(NEG_INT_BIG)
+        out.push(len.to_u8() ^ 0xff)
+        // (2^(8 len) - 1) - |x|: every byte complemented.
+        for c in mag { out.push(~c) }
+    } else {
+        out.push(POS_INT_BIG)
+        out.push(len.to_u8())
+        out.append_copy(mag)
+    }
+}
+
+/// The big-endian bytes of `a >= 0`, without leading zero bytes (none for zero).
+///
+/// `std.bigint` has no byte conversion, so this takes the low 64 bits at a time.
+priv fn magnitude_bytes(a: std.bigint.BigInt) -> Vec<u8> {
+    let len = (a.bit_len() + 7) / 8
+    let out: Vec<u8> = Vec.filled(len, 0x00u8)
+    let rest = a.clone()
+    let i = len
+    while i > 0 {
+        let word = rest.to_u64_wrapping()
+        rest = rest.shr(64)
+        let n: u64 = if i >= 8 { 8 } else { i }
+        for k in 0..n {
+            out[i - 1 - k] = ((word >> (k * 8)) & 0xff).to_u8()
+        }
+        i -= n
+    }
+    out
+}
+
+/// The non-negative integer of the big-endian bytes `b[at..at + len]`, 64 bits at a time.
+priv fn load_big(b: [u8], at: u64, len: u64) -> std.bigint.BigInt {
+    let v = std.bigint.BigInt.zero()
+    let head = len % 8
+    if head > 0 { v = std.bigint.BigInt.from_u64(load_be_n(b, at, head)) }
+    let p = at + head
+    while p < at + len {
+        v = v.shl(64).bit_or(std.bigint.BigInt.from_u64(load_be_n(b, p, 8)))
+        p += 8
+    }
+    v
+}
+
+/// The element of a big-integer encoding of `len` magnitude bytes at `at`, normalized: a value
+/// that one of the 64-bit forms holds decodes to that form.
+priv fn decode_big(b: [u8], at: u64, len: u64, neg: bool) -> Element {
+    let raw = load_big(b, at, len)
+    let x = if neg {
+        // -((2^(8 len) - 1) - raw)
+        let all_ones = std.bigint.BigInt.one().shl(len * 8).sub(std.bigint.BigInt.one())
+        raw.sub(all_ones)
+    } else {
+        raw
+    }
+    // A length byte holds at most 255, so the value always fits.
+    Element.from_bigint(x) catch { Error { .. } => .Nil }
 }
 
 priv fn encode_escaped(mut out: Vec<u8>, code: u8, b: [u8]) {
@@ -386,31 +504,13 @@ priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
         need(b, p, 1)?
         let len = (b[p] ^ 0xff).to_u64()
         need(b, p + 1, len)?
-        let q = p + 1
-        if len <= 8 {
-            let mask: u64 = if len == 8 { std.u64.MAX } else { (1u64 << (len * 8)) - 1 }
-            let a = load_be_n(b, q, len) ^ mask
-            if a == 0 { return (.Int(0), q + len) }
-            return (neg_element(a), q + len)
-        }
-        if len == 9 {
-            let a = load_be_n(b, q + 1, 8) ^ std.u64.MAX
-            if b[q] == 0xff {
-                if a == 0 { return (.Int(0), q + len) }
-                return (neg_element(a), q + len)
-            }
-            if b[q] == 0xfe && a == 0 { return (.NegInt(std.u64.MAX), q + len) }
-        }
-        fail Error { msg: "integer below -2^64 is not supported" }
+        return (decode_big(b, p + 1, len, true), p + 1 + len)
     }
     if code == POS_INT_BIG {
         need(b, p, 1)?
         let len = b[p].to_u64()
         need(b, p + 1, len)?
-        if len > 8 { fail Error { msg: "integer above 2^64 - 1 is not supported" } }
-        let v = load_be_n(b, p + 1, len)
-        let e: Element = if v <= std.i64.MAX.to_u64() { .Int(v.to_i64()) } else { .UInt(v) }
-        return (e, p + 1 + len)
+        return (decode_big(b, p + 1, len, false), p + 1 + len)
     }
     if code == FLOAT {
         need(b, p, 4)?
