@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// A table for one test, deleted before it starts.
-priv fn fresh_table(db: fdb.Database, name: str) -> Table needs { fdb.Sys } fails { fdb.Error } {
+priv fn fresh_table(db: fdb.Database, name: str) -> Table needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let table = Table.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("table"), fdb.tuple.Element.str(name)]))
     db.write { mut tr => table.delete(tr) }?
     table
@@ -13,15 +13,15 @@ priv fn ti(n: i64) -> fdb.tuple.Element { .Int(n) }
 
 priv fn tcell(key: fdb.tuple.Element, value: fdb.tuple.Element) -> Cell { Cell { key: key.clone(), value: value.clone() } }
 
-priv fn tget_cell(db: fdb.Database, t: Table, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+priv fn tget_cell(db: fdb.Database, t: Table, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { t.get_cell(tr, row, col)? } }?
 }
 
-priv fn tget_row(db: fdb.Database, t: Table, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+priv fn tget_row(db: fdb.Database, t: Table, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { t.get_row(tr, row)? } }?
 }
 
-priv fn tget_col(db: fdb.Database, t: Table, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+priv fn tget_col(db: fdb.Database, t: Table, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { t.get_col(tr, col)? } }?
 }
 
@@ -34,14 +34,14 @@ priv fn same_cells(got: [Cell], want: [Cell]) -> bool {
     true
 }
 
-priv fn table_key_count(db: fdb.Database, t: Table) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn table_key_count(db: fdb.Database, t: Table) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let (b, e) = t.space.range([])
     let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
 test "an empty table has no cells" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "empty")?
@@ -52,7 +52,7 @@ test "an empty table has no cells" {
 }
 
 test "a cell is stored in both orders" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "cell")?
@@ -70,7 +70,7 @@ test "a cell is stored in both orders" {
 }
 
 test "rows and columns read in tuple order" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "order")?
@@ -93,7 +93,7 @@ test "rows and columns read in tuple order" {
 }
 
 test "set_row replaces the row in both orders" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "set-row")?
@@ -112,7 +112,7 @@ test "set_row replaces the row in both orders" {
 }
 
 test "set_col replaces the column in both orders" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "set-col")?
@@ -129,7 +129,7 @@ test "set_col replaces the column in both orders" {
 }
 
 test "a value that is not a packed tuple is invalid data" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let t = fresh_table(db, "invalid")?

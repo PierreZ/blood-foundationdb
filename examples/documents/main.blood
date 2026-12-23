@@ -11,7 +11,7 @@
 namespace documents
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let r: Result<str, fdb.recipes.Error> = try demo()
         let report = match r {
             .Ok(text) => text,
@@ -52,7 +52,7 @@ priv fn person(name: str, born: i64, city: str, langs: [str]) -> fdb.recipes.Doc
     ])
 }
 
-priv fn demo() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { fdb.recipes.Error } {
     let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
     defer db.close()
 
@@ -114,6 +114,6 @@ priv fn tuple_text(t: [fdb.tuple.Element]) -> str {
 }
 
 /// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
-priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { fdb.recipes.Error } {
     tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }

@@ -73,7 +73,7 @@ pub fn Documents.insert(d: Documents, tr: fdb.Transaction, id: i64, doc: Doc) ne
 
 /// Store `doc` under a new random id, and return the id. Reads the id's range to check that it is
 /// free, so two transactions that pick the same id conflict and one of them retries.
-pub fn Documents.insert_new(d: Documents, tr: fdb.Transaction, doc: Doc) -> i64 needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn Documents.insert_new(d: Documents, tr: fdb.Transaction, doc: Doc) -> i64 needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     let seed = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Random(code) }
     let rng = std.rand.seeded(std.bytes.load_u64_le(seed.view_of(), 0))
     loop {
@@ -87,13 +87,13 @@ pub fn Documents.insert_new(d: Documents, tr: fdb.Transaction, doc: Doc) -> i64 
 }
 
 /// Document `id`, or `.None` when there is none.
-pub fn Documents.get(d: Documents, tr: fdb.Transaction, id: i64) -> Option<Doc> needs { fdb.Sys } fails { Error } {
+pub fn Documents.get(d: Documents, tr: fdb.Transaction, id: i64) -> Option<Doc> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     d.get_at(tr, id, [])?
 }
 
 /// The subdocument of document `id` at `path` (made of `doc_key` and `doc_index` steps), or
 /// `.None` when nothing is there. One point read when `path` leads to a leaf, else one range read.
-pub fn Documents.get_at(d: Documents, tr: fdb.Transaction, id: i64, path: [fdb.tuple.Element]) -> Option<Doc> needs { fdb.Sys } fails { Error } {
+pub fn Documents.get_at(d: Documents, tr: fdb.Transaction, id: i64, path: [fdb.tuple.Element]) -> Option<Doc> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let prefix: Vec<fdb.tuple.Element> = [.Int(id)]
     for step in path { prefix.push(step.clone()) }
     let leaf = doc_get(tr, d.space.pack(prefix.view_of()).view_of())?
@@ -111,7 +111,7 @@ pub fn Documents.get_at(d: Documents, tr: fdb.Transaction, id: i64, path: [fdb.t
 }
 
 /// Whether document `id` exists. A normal read of its range: it conflicts with writes to it.
-pub fn Documents.exists(d: Documents, tr: fdb.Transaction, id: i64) -> bool needs { fdb.Sys } fails { Error } {
+pub fn Documents.exists(d: Documents, tr: fdb.Transaction, id: i64) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
     if doc_get(tr, d.space.pack([.Int(id)]).view_of())? is .Some(_) { return true }
     let (begin, end) = d.space.range([.Int(id)])
     range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?.len() > 0
@@ -273,6 +273,6 @@ priv fn doc_json_str(s: str, mut out: str) {
 }
 
 /// Read one key, failing with `Error`.
-priv fn doc_get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { Error } {
+priv fn doc_get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }

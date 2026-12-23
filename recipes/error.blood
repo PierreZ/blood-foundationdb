@@ -16,7 +16,7 @@ pub enum Error {
 /// does. Recipe operations fail with `Error`, which `fdb.Database.run` cannot see through, so code
 /// that calls them in a retry loop uses this one: `fdb.recipes.run(db) { mut tr => try {
 /// blob.read(tr)? } }`.
-pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>) -> T needs { fdb.Sys } fails { Error } {
+pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>) -> T needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let tr = lift_create(db)?
     defer tr.close()
     loop {
@@ -31,12 +31,12 @@ pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>)
 }
 
 /// Read a range of keys, failing with `Error`.
-priv fn range(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+priv fn range(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     tr.get_range(begin, end, opts) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 
 /// Read one key, failing with `Error`.
-priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { Error } {
+priv fn get(tr: fdb.Transaction, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     tr.get(key) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 
@@ -50,12 +50,12 @@ priv fn lift_create(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails
 }
 
 /// `retry` for a FoundationDB error; other errors fail as they are.
-priv fn retry_recipe(tr: fdb.Transaction, e: Error) needs { fdb.Sys } fails { Error } {
+priv fn retry_recipe(tr: fdb.Transaction, e: Error) needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let .Fdb(f) = e else { fail e }
     retry(tr, f)?
 }
 
 /// Wait the backoff of `e`, or fail with it when it is not retryable.
-priv fn retry(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
+priv fn retry(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys, std.sys.Poll } fails { Error } {
     tr.on_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }

@@ -37,7 +37,7 @@ pub fn PriorityQueue.new(move space: fdb.tuple.Subspace) -> PriorityQueue {
 
 /// Add `value` with `priority`. After the items of that priority already there, in push order.
 /// Reads only with snapshot, so it never conflicts with other pushes or pops.
-pub fn PriorityQueue.push(q: PriorityQueue, tr: fdb.Transaction, priority: i64, value: [u8]) needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn PriorityQueue.push(q: PriorityQueue, tr: fdb.Transaction, priority: i64, value: [u8]) needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     let count = q.next_count(tr, priority)?
     let random = std.sys.Random.bytes(PRIORITY_QUEUE_RANDOM_BYTES) catch { std.os.Errno { code } => fail .Random(code) }
     if random.len() != PRIORITY_QUEUE_RANDOM_BYTES { fail .Random(std.os.EIO) }
@@ -46,22 +46,22 @@ pub fn PriorityQueue.push(q: PriorityQueue, tr: fdb.Transaction, priority: i64, 
 }
 
 /// The item with the smallest priority (the oldest of them), without removing it.
-pub fn PriorityQueue.peek_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+pub fn PriorityQueue.peek_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     q.end(tr, false, false)?
 }
 
 /// The item with the largest priority (the newest of them), without removing it.
-pub fn PriorityQueue.peek_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+pub fn PriorityQueue.peek_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     q.end(tr, true, false)?
 }
 
 /// Remove and return the item with the smallest priority (the oldest of them).
-pub fn PriorityQueue.pop_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+pub fn PriorityQueue.pop_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     q.end(tr, false, true)?
 }
 
 /// Remove and return the item with the largest priority (the newest of them).
-pub fn PriorityQueue.pop_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+pub fn PriorityQueue.pop_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     q.end(tr, true, true)?
 }
 
@@ -72,7 +72,7 @@ pub fn PriorityQueue.clear(q: PriorityQueue, tr: fdb.Transaction) needs { fdb.Sy
 }
 
 /// The first item (or the last one when `last`), removed when `remove`.
-priv fn PriorityQueue.end(q: PriorityQueue, tr: fdb.Transaction, last: bool, remove: bool) -> Option<Item> needs { fdb.Sys } fails { Error } {
+priv fn PriorityQueue.end(q: PriorityQueue, tr: fdb.Transaction, last: bool, remove: bool) -> Option<Item> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = q.space.range([])
     let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: last })?
     if rows.len() == 0 { return .None }
@@ -82,7 +82,7 @@ priv fn PriorityQueue.end(q: PriorityQueue, tr: fdb.Transaction, last: bool, rem
 }
 
 /// One more than the last count used for `priority`, or 0 for the first item of that priority.
-priv fn PriorityQueue.next_count(q: PriorityQueue, tr: fdb.Transaction, priority: i64) -> i64 needs { fdb.Sys } fails { Error } {
+priv fn PriorityQueue.next_count(q: PriorityQueue, tr: fdb.Transaction, priority: i64) -> i64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = q.space.range([.Int(priority)])
     let last = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
     if last.len() == 0 { return 0 }

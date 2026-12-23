@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// The documents of one test, cleared before it starts.
-priv fn dt_fresh(db: fdb.Database, name: str) -> Documents needs { fdb.Sys } fails { fdb.Error } {
+priv fn dt_fresh(db: fdb.Database, name: str) -> Documents needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("document"), fdb.tuple.Element.str(name)])
     let (b, e) = space.range([])
     db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
@@ -34,19 +34,19 @@ priv fn dt_json(doc: Option<Doc>) -> str {
     }
 }
 
-priv fn dt_get(db: fdb.Database, docs: Documents, id: i64, path: [fdb.tuple.Element]) -> str needs { fdb.Sys } fails { Error } {
+priv fn dt_get(db: fdb.Database, docs: Documents, id: i64, path: [fdb.tuple.Element]) -> str needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let p = path.to_vec()
     let got = run(db) { mut tr => try { docs.get_at(tr, id, p.view_of())? } }?
     dt_json(got)
 }
 
-priv fn dt_rows(db: fdb.Database, docs: Documents) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn dt_rows(db: fdb.Database, docs: Documents) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let (b, e) = docs.space.range([])
     db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})?.len() } }?
 }
 
 test "a document reads back whole, keys in tuple order" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "roundtrip")?
@@ -63,7 +63,7 @@ test "a document reads back whole, keys in tuple order" {
 }
 
 test "a path reads one subdocument or one leaf" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "paths")?
@@ -85,7 +85,7 @@ test "a path reads one subdocument or one leaf" {
 }
 
 test "lists keep their order past ten elements" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "long-list")?
@@ -101,7 +101,7 @@ test "lists keep their order past ten elements" {
 }
 
 test "insert replaces the old document, delete removes it" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "replace")?
@@ -135,7 +135,7 @@ test "insert replaces the old document, delete removes it" {
 }
 
 test "insert_new picks distinct free ids" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "new-ids")?
@@ -151,7 +151,7 @@ test "insert_new picks distinct free ids" {
 }
 
 test "keys the recipe did not write are invalid data" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let docs = dt_fresh(db, "invalid")?

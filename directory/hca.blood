@@ -25,14 +25,14 @@ pub fn HighContentionAllocator.new(subspace: fdb.tuple.Subspace) -> HighContenti
 }
 
 /// A new prefix, the packed tuple `(n,)` of a fresh `allocate_int`.
-pub fn HighContentionAllocator.allocate(hca: HighContentionAllocator, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn HighContentionAllocator.allocate(hca: HighContentionAllocator, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     let n = hca.allocate_int(tr)?
     fdb.tuple.pack([.Int(n)])
 }
 
 /// A new integer. It is reserved once `tr` commits: two transactions that would get the same one
 /// conflict, so one of them retries.
-pub fn HighContentionAllocator.allocate_int(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn HighContentionAllocator.allocate_int(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     // One draw of entropy per call seeds the stream of candidates, so a fixed `Random` gives a
     // fixed sequence that still moves on when a candidate is taken.
     let seed = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Random(code) }
@@ -51,7 +51,7 @@ priv fn window_size(start: i64) -> i64 {
     if start < 255 { 64 } else if start < 65535 { 1024 } else { 8192 }
 }
 
-priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng: std.rand.Rng) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng: std.rand.Rng) -> i64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     loop {
         let start: i64 = latest_window(hca, tr)?
         let window: i64 = 0
@@ -97,7 +97,7 @@ priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng
 priv const ONE: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
 
 /// The start of the newest window, read at snapshot isolation: 0 before the first allocation.
-priv fn latest_window(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
+priv fn latest_window(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error, Error } {
     let (b, e) = hca.counters.range([])
     let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
     if rows.is_empty() { return 0 }

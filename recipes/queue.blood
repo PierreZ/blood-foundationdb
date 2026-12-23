@@ -30,14 +30,14 @@ pub fn Queue.new(move space: fdb.tuple.Subspace) -> Queue {
 ///
 /// Like any write that is not idempotent, an `enqueue` retried after a `commit_unknown_result`
 /// (1021) may land twice.
-pub fn Queue.enqueue(q: Queue, tr: fdb.Transaction, value: [u8]) needs { fdb.Sys, std.sys.Random } fails { Error } {
+pub fn Queue.enqueue(q: Queue, tr: fdb.Transaction, value: [u8]) needs { fdb.Sys, std.sys.Random, std.sys.Poll } fails { Error } {
     let index = q.last_index(tr)? + 1
     let tail = std.sys.Random.bytes(QUEUE_RANDOM_BYTES) catch { std.os.Errno { code } => fail .Random(code) }
     tr.set(q.space.pack([.Int(index), .Bytes(tail)]).view_of(), value)
 }
 
 /// Remove the first item and return its value, or `.None` when the queue is empty.
-pub fn Queue.dequeue(q: Queue, tr: fdb.Transaction) -> Option<Vec<u8>> needs { fdb.Sys } fails { Error } {
+pub fn Queue.dequeue(q: Queue, tr: fdb.Transaction) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let first = q.first(tr)?
     if first.len() == 0 { return .None }
     tr.clear(first[0].key.view_of())
@@ -45,14 +45,14 @@ pub fn Queue.dequeue(q: Queue, tr: fdb.Transaction) -> Option<Vec<u8>> needs { f
 }
 
 /// The value of the first item, left in the queue, or `.None` when the queue is empty.
-pub fn Queue.peek(q: Queue, tr: fdb.Transaction) -> Option<Vec<u8>> needs { fdb.Sys } fails { Error } {
+pub fn Queue.peek(q: Queue, tr: fdb.Transaction) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let first = q.first(tr)?
     if first.len() == 0 { return .None }
     .Some(first[0].value.clone())
 }
 
 /// Whether the queue holds no item.
-pub fn Queue.is_empty(q: Queue, tr: fdb.Transaction) -> bool needs { fdb.Sys } fails { Error } {
+pub fn Queue.is_empty(q: Queue, tr: fdb.Transaction) -> bool needs { fdb.Sys, std.sys.Poll } fails { Error } {
     q.first(tr)?.len() == 0
 }
 
@@ -64,13 +64,13 @@ pub fn Queue.clear(q: Queue, tr: fdb.Transaction) needs { fdb.Sys } {
 
 /// The first item, as a vector of zero or one key-value pair. A normal read: two transactions that
 /// both act on it conflict.
-priv fn Queue.first(q: Queue, tr: fdb.Transaction) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+priv fn Queue.first(q: Queue, tr: fdb.Transaction) -> Vec<fdb.KeyValue> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = q.space.range([])
     range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?
 }
 
 /// The index of the last item, 0 when the queue is empty. A snapshot read, so it adds no conflict.
-priv fn Queue.last_index(q: Queue, tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { Error } {
+priv fn Queue.last_index(q: Queue, tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = q.space.range([])
     let last = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
     if last.len() == 0 { return 0 }

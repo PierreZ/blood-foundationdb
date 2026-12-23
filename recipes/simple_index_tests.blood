@@ -1,7 +1,7 @@
 namespace fdb.recipes
 
 /// Records and an index for one test, cleared before it starts.
-priv fn si_fresh(db: fdb.Database, name: str) -> IndexedRecords needs { fdb.Sys } fails { fdb.Error } {
+priv fn si_fresh(db: fdb.Database, name: str) -> IndexedRecords needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let base = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("simple-index"), fdb.tuple.Element.str(name)])
     let s = IndexedRecords.new(base.sub([fdb.tuple.Element.str("records")]), base.sub([fdb.tuple.Element.str("index")]))
     db.write { mut tr => s.clear(tr) }?
@@ -10,15 +10,15 @@ priv fn si_fresh(db: fdb.Database, name: str) -> IndexedRecords needs { fdb.Sys 
 
 priv fn si_s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
 
-priv fn si_set(db: fdb.Database, s: IndexedRecords, id: str, field: str, value: str) needs { fdb.Sys } fails { Error } {
+priv fn si_set(db: fdb.Database, s: IndexedRecords, id: str, field: str, value: str) needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { s.set(tr, si_s(id), si_s(field), std.bytes.of_str(value).view_of())? } }?
 }
 
-priv fn si_get(db: fdb.Database, s: IndexedRecords, id: str) -> Option<IndexedRecord> needs { fdb.Sys } fails { Error } {
+priv fn si_get(db: fdb.Database, s: IndexedRecords, id: str) -> Option<IndexedRecord> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { s.get(tr, si_s(id))? } }?
 }
 
-priv fn si_ids(db: fdb.Database, s: IndexedRecords, field: str) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+priv fn si_ids(db: fdb.Database, s: IndexedRecords, field: str) -> Vec<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     run(db) { mut tr => try { s.ids(tr, si_s(field))? } }?
 }
 
@@ -38,14 +38,14 @@ priv fn si_holds(r: Option<IndexedRecord>, field: str, value: str) -> bool {
 }
 
 /// How many keys are under `space`.
-priv fn si_keys(db: fdb.Database, space: fdb.tuple.Subspace) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn si_keys(db: fdb.Database, space: fdb.tuple.Subspace) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let (b, e) = space.range([])
     let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
 test "empty records find nothing" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "empty")?
@@ -58,7 +58,7 @@ test "empty records find nothing" {
 }
 
 test "records are found by id and by field" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "lookup")?
@@ -76,7 +76,7 @@ test "records are found by id and by field" {
 }
 
 test "changing the field moves the index entry" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "move")?
@@ -93,7 +93,7 @@ test "changing the field moves the index entry" {
 }
 
 test "setting the same field replaces the value" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "replace")?
@@ -106,7 +106,7 @@ test "setting the same field replaces the value" {
 }
 
 test "remove clears the record and its index entry" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "remove")?
@@ -121,7 +121,7 @@ test "remove clears the record and its index entry" {
 }
 
 test "ids and fields can be any tuple element" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "types")?
@@ -138,7 +138,7 @@ test "ids and fields can be any tuple element" {
 }
 
 test "two writers of the same id conflict" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "conflict")?
@@ -163,7 +163,7 @@ test "two writers of the same id conflict" {
 }
 
 test "a record key the recipe did not write is invalid data" {
-    provide { fdb.Sys } {
+    provide { fdb.Sys, std.sys.Poll.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let s = si_fresh(db, "invalid")?

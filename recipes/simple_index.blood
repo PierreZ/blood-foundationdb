@@ -35,14 +35,14 @@ pub fn IndexedRecords.new(move records: fdb.tuple.Subspace, move index: fdb.tupl
 /// Store the record `id`, replacing the one already there, and index it under `field`. Reads the
 /// current record to remove its old index entry, so two writers of the same id conflict and one
 /// retries: the index always matches the records.
-pub fn IndexedRecords.set(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element, field: fdb.tuple.Element, value: [u8]) needs { fdb.Sys } fails { Error } {
+pub fn IndexedRecords.set(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element, field: fdb.tuple.Element, value: [u8]) needs { fdb.Sys, std.sys.Poll } fails { Error } {
     s.remove(tr, id)?
     tr.set(s.records.pack([id.clone(), field.clone()]).view_of(), value)
     tr.set(s.index.pack([field.clone(), id.clone()]).view_of(), [])
 }
 
 /// The record `id`, or `.None` when there is none.
-pub fn IndexedRecords.get(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element) -> Option<IndexedRecord> needs { fdb.Sys } fails { Error } {
+pub fn IndexedRecords.get(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element) -> Option<IndexedRecord> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = s.records.range([id.clone()])
     let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 2 })?
     if rows.len() == 0 { return .None }
@@ -54,7 +54,7 @@ pub fn IndexedRecords.get(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.
 }
 
 /// The ids whose field is `field`, in tuple order: one range read of the index.
-pub fn IndexedRecords.ids(s: IndexedRecords, tr: fdb.Transaction, field: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+pub fn IndexedRecords.ids(s: IndexedRecords, tr: fdb.Transaction, field: fdb.tuple.Element) -> Vec<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let (begin, end) = s.index.range([field.clone()])
     let out: Vec<fdb.tuple.Element> = []
     for kv in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {
@@ -66,7 +66,7 @@ pub fn IndexedRecords.ids(s: IndexedRecords, tr: fdb.Transaction, field: fdb.tup
 }
 
 /// Remove the record `id` and its index entry. Does nothing when there is none.
-pub fn IndexedRecords.remove(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element) needs { fdb.Sys } fails { Error } {
+pub fn IndexedRecords.remove(s: IndexedRecords, tr: fdb.Transaction, id: fdb.tuple.Element) needs { fdb.Sys, std.sys.Poll } fails { Error } {
     let .Some(old) = s.get(tr, id)? else { return }
     tr.clear(s.records.pack([id.clone(), old.field.clone()]).view_of())
     tr.clear(s.index.pack([old.field.clone(), id.clone()]).view_of())

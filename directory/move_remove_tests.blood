@@ -1,7 +1,7 @@
 namespace fdb.directory
 
 /// `fresh_layer`, but the layer takes manual prefixes.
-priv fn fresh_manual_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys } fails { fdb.Error } {
+priv fn fresh_manual_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, DirectoryLayer) needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let (base, _) = fresh_layer(db, name)?
     let nodes = base.prefix.clone()
     nodes.push(0xfe)
@@ -9,35 +9,35 @@ priv fn fresh_manual_layer(db: fdb.Database, name: str) -> (fdb.tuple.Subspace, 
     (base, dl)
 }
 
-priv fn move_error(dl: DirectoryLayer, db: fdb.Database, old_path: [str], new_path: [str]) -> Option<Error> needs { fdb.Sys } {
+priv fn move_error(dl: DirectoryLayer, db: fdb.Database, old_path: [str], new_path: [str]) -> Option<Error> needs { fdb.Sys, std.sys.Poll } {
     let r = try dl.move_directory_db(db, old_path, new_path)
     r.err()
 }
 
-priv fn remove_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys } {
+priv fn remove_error(dl: DirectoryLayer, db: fdb.Database, path: [str]) -> Option<Error> needs { fdb.Sys, std.sys.Poll } {
     let r = try dl.remove_db(db, path)
     r.err()
 }
 
-priv fn manual_error(dl: DirectoryLayer, db: fdb.Database, path: [str], prefix: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random } {
+priv fn manual_error(dl: DirectoryLayer, db: fdb.Database, path: [str], prefix: [u8]) -> Option<Error> needs { fdb.Sys, std.sys.Random, std.sys.Poll } {
     let r = try dl.create_with_prefix_db(db, path, [], prefix)
     r.err()
 }
 
 /// The value at `key`, outside the directory layer.
-priv fn read(db: fdb.Database, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys } fails { fdb.Error } {
+priv fn read(db: fdb.Database, key: [u8]) -> Option<Vec<u8>> needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     db.run { mut tr => try { tr.get(key)? } }?
 }
 
 /// How many keys start with `prefix`.
-priv fn count_under(db: fdb.Database, prefix: [u8]) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn count_under(db: fdb.Database, prefix: [u8]) -> u64 needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let end = fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail fdb.Error { code: 2000 } }
     let rows = db.run { mut tr => try { tr.get_range_keys(prefix, end.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
 test "a moved directory keeps its prefix and subdirectories" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "move")?
@@ -65,7 +65,7 @@ test "a moved directory keeps its prefix and subdirectories" {
 }
 
 test "move refuses bad sources and destinations" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "move-errors")?
@@ -87,7 +87,7 @@ test "move refuses bad sources and destinations" {
 }
 
 test "a subspace moves itself and its subdirectories" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "move-subspace")?
@@ -105,7 +105,7 @@ test "a subspace moves itself and its subdirectories" {
 }
 
 test "remove clears the directory, its subdirectories and their contents" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "remove")?
@@ -142,7 +142,7 @@ test "remove clears the directory, its subdirectories and their contents" {
 }
 
 test "remove refuses a missing directory and the root" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "remove-errors")?
@@ -159,7 +159,7 @@ test "remove refuses a missing directory and the root" {
 }
 
 test "a subspace removes itself or a subdirectory" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "remove-subspace")?
@@ -176,7 +176,7 @@ test "a subspace removes itself or a subdirectory" {
 }
 
 test "a partition is removed whole" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "remove-partition")?
@@ -191,7 +191,7 @@ test "a partition is removed whole" {
 }
 
 test "a manual prefix is used when it is free" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_manual_layer(db, "manual")?
@@ -225,7 +225,7 @@ test "a manual prefix is used when it is free" {
 }
 
 test "manual prefixes need allow_manual_prefixes" {
-    provide { fdb.Sys, std.sys.Random.Live } {
+    provide { fdb.Sys, std.sys.Poll.Live, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "manual-off")?

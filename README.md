@@ -38,7 +38,7 @@ In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS
 
 ```rust
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, fdb.Sys } {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Poll.Live } {
         let greeting = try { greet()? } catch { fdb.Error { code } => return 1 }
         std.sys.Stdio.write_out("$greeting\n") ?? ()
         fdb.stop() ?? ()
@@ -46,7 +46,7 @@ pub fn main() -> u8 {
     0
 }
 
-fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
+fn greet() -> str needs { fdb.Sys, std.sys.Poll } fails { fdb.Error } {
     let db = fdb.Database.open_default()?
     defer db.close()
     let key = std.bytes.of_str("hello")
@@ -67,6 +67,11 @@ body that only writes.
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
+
+Waiting on a future parks the task on a file descriptor that the future's callback signals, so a
+wait needs `std.sys.Poll` (`provide { std.sys.Poll.Live }` at the root). A task that is
+cancelled while it waits, such as the loser of a `race`, cancels the FoundationDB operation and
+fails with `operation_cancelled` (1101).
 
 ## Running the tests and examples
 

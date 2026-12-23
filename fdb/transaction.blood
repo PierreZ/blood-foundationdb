@@ -50,7 +50,7 @@ pub fn Transaction.get_read_version_future(tr: Transaction) -> I64Future needs {
 }
 
 /// The read version the transaction reads at.
-pub fn Transaction.get_read_version(tr: Transaction) -> i64 needs { Sys } fails { Error } {
+pub fn Transaction.get_read_version(tr: Transaction) -> i64 needs { Sys, std.sys.Poll } fails { Error } {
     tr.get_read_version_future().wait()?
 }
 
@@ -59,12 +59,12 @@ pub fn Transaction.get_future(tr: Transaction, key: [u8], snapshot: bool) -> Val
 }
 
 /// The value of `key`, or `.None` if it has none.
-pub fn Transaction.get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+pub fn Transaction.get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys, std.sys.Poll } fails { Error } {
     tr.get_future(key, false).wait()?
 }
 
 /// `get` without a read conflict.
-pub fn Transaction.snapshot_get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+pub fn Transaction.snapshot_get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys, std.sys.Poll } fails { Error } {
     tr.get_future(key, true).wait()?
 }
 
@@ -73,7 +73,7 @@ pub fn Transaction.get_key_future(tr: Transaction, sel: KeySelector, snapshot: b
 }
 
 /// The key that `sel` selects.
-pub fn Transaction.get_key(tr: Transaction, sel: KeySelector, snapshot: bool) -> Vec<u8> needs { Sys } fails { Error } {
+pub fn Transaction.get_key(tr: Transaction, sel: KeySelector, snapshot: bool) -> Vec<u8> needs { Sys, std.sys.Poll } fails { Error } {
     tr.get_key_future(sel, snapshot).wait()?
 }
 
@@ -103,7 +103,7 @@ priv fn clamp_i32(n: u64) -> i32 {
 }
 
 /// Every row from `begin` (included) to `end` (excluded), reading page after page.
-pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions) -> Vec<KeyValue> needs { Sys } fails { Error } {
+pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions) -> Vec<KeyValue> needs { Sys, std.sys.Poll } fails { Error } {
     let out: Vec<KeyValue> = []
     let b = begin.clone()
     let e = end.clone()
@@ -128,7 +128,7 @@ pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelect
 }
 
 /// Every row whose key starts at or after `begin` and before `end`.
-pub fn Transaction.get_range_keys(tr: Transaction, begin: [u8], end: [u8], opts: RangeOptions) -> Vec<KeyValue> needs { Sys } fails { Error } {
+pub fn Transaction.get_range_keys(tr: Transaction, begin: [u8], end: [u8], opts: RangeOptions) -> Vec<KeyValue> needs { Sys, std.sys.Poll } fails { Error } {
     tr.get_range(KeySelector.first_greater_or_equal(begin), KeySelector.first_greater_or_equal(end), opts)?
 }
 
@@ -181,7 +181,7 @@ pub fn Transaction.commit_future(tr: Transaction) -> UnitFuture needs { Sys } {
 }
 
 /// Commit, once, with no retry.
-pub fn Transaction.commit(tr: Transaction) needs { Sys } fails { Error } {
+pub fn Transaction.commit(tr: Transaction) needs { Sys, std.sys.Poll } fails { Error } {
     tr.commit_future().wait()?
 }
 
@@ -198,6 +198,6 @@ pub fn Transaction.on_error_future(tr: Transaction, e: Error) -> UnitFuture need
 
 /// After `e`: wait the backoff and reset the transaction when `e` is retryable, or fail with
 /// `e` again.
-pub fn Transaction.on_error(tr: Transaction, e: Error) needs { Sys } fails { Error } {
+pub fn Transaction.on_error(tr: Transaction, e: Error) needs { Sys, std.sys.Poll } fails { Error } {
     tr.on_error_future(e).wait()?
 }

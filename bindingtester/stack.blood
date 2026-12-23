@@ -64,7 +64,7 @@ pub fn Stack.push_pending(mut s: Stack, num: u64, move f: fdb.KeyFuture) {
 }
 
 /// The value of pending item `id`: the key, or the packed `("ERROR", code)` if its future failed.
-priv fn Stack.resolve(mut s: Stack, id: u64) -> fdb.tuple.Element needs { fdb.Sys } {
+priv fn Stack.resolve(mut s: Stack, id: u64) -> fdb.tuple.Element needs { fdb.Sys, std.sys.Poll } {
     for i in 0..s.done_ids.len() {
         if s.done_ids[i] == id { return s.done[i].clone() }
     }
@@ -88,7 +88,7 @@ priv fn Stack.resolve(mut s: Stack, id: u64) -> fdb.tuple.Element needs { fdb.Sy
 }
 
 /// Wait for every pending item, so that each holds its value.
-pub fn Stack.resolve_all(mut s: Stack) needs { fdb.Sys } {
+pub fn Stack.resolve_all(mut s: Stack) needs { fdb.Sys, std.sys.Poll } {
     for i in 0..s.items.len() {
         let id = s.items[i].pending
         if id != 0 {
@@ -103,13 +103,13 @@ pub fn error_bytes(code: i32) -> Vec<u8> {
     fdb.tuple.pack([.Bytes(std.bytes.of_str("ERROR")), .Bytes(std.bytes.of_str("$code"))])
 }
 
-pub fn Stack.pop(mut s: Stack) -> Item needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop(mut s: Stack) -> Item needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let it = s.items.pop() catch { NotFound { .. } => fail Fatal { msg: "pop from an empty stack" } }
     if it.pending == 0 { return it }
     Item { value: s.resolve(it.pending), num: it.num }
 }
 
-pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .Bytes(b) => b.clone(),
@@ -118,7 +118,7 @@ pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> needs { fdb.Sys } fails { Fatal 
     }
 }
 
-pub fn Stack.pop_str(mut s: Stack) -> str needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_str(mut s: Stack) -> str needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .String(t) => t.clone(),
@@ -128,7 +128,7 @@ pub fn Stack.pop_str(mut s: Stack) -> str needs { fdb.Sys } fails { Fatal } {
 }
 
 /// An integer that fits in `i64` (counts, offsets, limits, error codes).
-pub fn Stack.pop_int(mut s: Stack) -> i64 needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_int(mut s: Stack) -> i64 needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let it = s.pop()?
     match it.value {
         .Int(n) => n,
@@ -136,18 +136,18 @@ pub fn Stack.pop_int(mut s: Stack) -> i64 needs { fdb.Sys } fails { Fatal } {
     }
 }
 
-pub fn Stack.pop_count(mut s: Stack) -> u64 needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_count(mut s: Stack) -> u64 needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let n = s.pop_int()?
     if n < 0 { fail Fatal { msg: "negative count" } }
     n.to_u64()
 }
 
-pub fn Stack.pop_bool(mut s: Stack) -> bool needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_bool(mut s: Stack) -> bool needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     s.pop_int()? != 0
 }
 
 /// Pop `n` items: the first one popped (the top) comes first.
-pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Fatal } {
+pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> needs { fdb.Sys, std.sys.Poll } fails { Fatal } {
     let out: Vec<fdb.tuple.Element> = []
     for _ in 0..n {
         let it = s.pop()?
