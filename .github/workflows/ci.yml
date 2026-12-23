@@ -37,6 +37,7 @@ jobs:
           nix develop -c blood run counter.main
           nix develop -c blood run scan.main
           nix develop -c blood run blob.main
+          nix develop -c blood run queue.main
 
   bindingtester:
     runs-on: ubuntu-latest

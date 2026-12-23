@@ -1,0 +1,197 @@
+namespace fdb.recipes
+
+/// A queue for one test, cleared before it starts.
+priv fn fresh_queue(db: fdb.Database, name: str) -> Queue needs { fdb.Sys } fails { fdb.Error } {
+    let q = Queue.new(queue_space(name))
+    db.write { mut tr => q.clear(tr) }?
+    q
+}
+
+priv fn queue_space(name: str) -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("queue"), fdb.tuple.Element.str(name)])
+}
+
+priv fn enqueue_str(db: fdb.Database, q: Queue, s: str) needs { fdb.Sys, std.sys.Random } fails { Error } {
+    run(db) { mut tr => try { q.enqueue(tr, std.bytes.of_str(s).view_of())? } }?
+}
+
+/// Dequeue one item as text, `""` when the queue is empty.
+priv fn dequeue_str(db: fdb.Database, q: Queue) -> str needs { fdb.Sys } fails { Error } {
+    let v = run(db) { mut tr => try { q.dequeue(tr)? } }?
+    match v {
+        .Some(b) => std.text.from_utf8_slice(b.view_of()) ?? "?",
+        .None => "",
+    }
+}
+
+priv fn queue_rows(db: fdb.Database, q: Queue) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = q.space.range([])
+    db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+}
+
+/// The item of producer `p` number `i`, as 2 bytes.
+priv fn item(p: u64, i: u64) -> Vec<u8> {
+    [p.to_u8(), i.to_u8()]
+}
+
+/// Producer `p` enqueues `n` items, one transaction each.
+priv fn produce(db: fdb.Database, q: Queue, p: u64, n: u64) needs { fdb.Sys, std.sys.Random } fails { Error } {
+    for i in 0..n {
+        let v = item(p, i)
+        run(db) { mut tr => try { q.enqueue(tr, v.view_of())? } }?
+    }
+}
+
+/// Dequeue until the queue is empty, one transaction each.
+priv fn consume(db: fdb.Database, q: Queue) -> Vec<Vec<u8>> needs { fdb.Sys } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let v = run(db) { mut tr => try { q.dequeue(tr)? } }?
+        let .Some(b) = v else { return out }
+        out.push(b)
+    }
+}
+
+test "an empty queue has nothing to dequeue" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "empty")?
+        assert run(db) { mut tr => try { q.is_empty(tr)? } }?
+        assert run(db) { mut tr => try { q.peek(tr)? } }? is .None
+        assert dequeue_str(db, q)? == ""
+    }
+}
+
+test "items come out in the order they went in" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "fifo")?
+        for s in ["a", "b", "c", "d", "e"] { enqueue_str(db, q, s)? }
+        assert dequeue_str(db, q)? == "a"
+        assert dequeue_str(db, q)? == "b"
+        // Enqueue after some dequeues: the new items go after the remaining ones.
+        for s in ["f", "g"] { enqueue_str(db, q, s)? }
+        for s in ["c", "d", "e", "f", "g"] { assert dequeue_str(db, q)? == s }
+        assert dequeue_str(db, q)? == ""
+    }
+}
+
+test "peek leaves the item and is_empty follows the queue" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "peek")?
+        enqueue_str(db, q, "first")?
+        enqueue_str(db, q, "second")?
+        assert !run(db) { mut tr => try { q.is_empty(tr)? } }?
+        let p = run(db) { mut tr => try { q.peek(tr)? } }?
+        let none: Vec<u8> = []
+        assert (p ?? none) == std.bytes.of_str("first")
+        assert queue_rows(db, q)?.len() == 2
+        assert dequeue_str(db, q)? == "first"
+        assert dequeue_str(db, q)? == "second"
+        assert run(db) { mut tr => try { q.is_empty(tr)? } }?
+    }
+}
+
+test "several enqueues in one transaction keep their order" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "one-transaction")?
+        // The snapshot read of the last index sees this transaction's own writes.
+        run(db) { mut tr => try {
+            q.enqueue(tr, std.bytes.of_str("x").view_of())?
+            q.enqueue(tr, std.bytes.of_str("y").view_of())?
+            q.enqueue(tr, std.bytes.of_str("z").view_of())?
+        } }?
+        for s in ["x", "y", "z"] { assert dequeue_str(db, q)? == s }
+    }
+}
+
+test "clear empties the queue" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "clear")?
+        for s in ["a", "b", "c"] { enqueue_str(db, q, s)? }
+        db.write { mut tr => q.clear(tr) }?
+        assert queue_rows(db, q)?.len() == 0
+        assert run(db) { mut tr => try { q.is_empty(tr)? } }?
+    }
+}
+
+test "the stored layout matches the other bindings" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "layout")?
+        enqueue_str(db, q, "a")?
+        enqueue_str(db, q, "b")?
+        let rows = queue_rows(db, q)?
+        assert rows.len() == 2
+        for i in 0..2 {
+            // (index, 20 random bytes) = value, indexes counting from 1.
+            let t = q.space.unpack(rows[i].key.view_of())?
+            assert t.len() == 2
+            assert t[0] is .Int(n) && n == (i + 1).to_i64()
+            assert t[1] is .Bytes(r) && r.len() == QUEUE_RANDOM_BYTES
+        }
+        assert rows[1].value == std.bytes.of_str("b")
+    }
+}
+
+test "a key that is not an item is invalid data" {
+    provide { fdb.Sys, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "invalid")?
+        db.write { mut tr => tr.set(q.space.pack([.String("not an index")]).view_of(), b"v") }?
+        let r: Result<(), Error> = try enqueue_str(db, q, "a")
+        assert r is .Err(.InvalidData)
+    }
+}
+
+test "concurrent producers lose nothing and keep their own order" {
+    provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "producers")?
+        let producers: Vec<u64> = [p for p in 0..8]
+        let done = std.tasks.par_map(producers.view_of()) { p =>
+            try produce(db, q, p, 25)
+        }
+        for r in done { assert r is .Ok(_) }
+        let got = consume(db, q)?
+        assert got.len() == 200
+        // Each producer's items come out in the order it enqueued them, all of them once.
+        let next: Vec<u64> = [0 for _ in 0..8]
+        for v in got {
+            let p = v[0].to_u64()
+            assert v[1].to_u64() == next[p]
+            next[p] = next[p] + 1
+        }
+        for n in next { assert n == 25 }
+    }
+}
+
+test "concurrent consumers take each item once" {
+    provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let q = fresh_queue(db, "consumers")?
+        produce(db, q, 0, 120)?
+        let consumers: Vec<u64> = [c for c in 0..6]
+        let taken = std.tasks.par_map(consumers.view_of()) { _ =>
+            try consume(db, q)
+        }
+        let seen: Set<u64> = Set.new()
+        for r in taken {
+            let .Ok(items) = r else { fail Error.InvalidData }
+            for v in items { assert seen.insert(v[1].to_u64()) }
+        }
+        assert seen.len() == 120
+    }
+}

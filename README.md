@@ -31,8 +31,8 @@ In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors. Links `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer, in progress: the high contention allocator that picks directory prefixes. |
-| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob` | Small programs that show the client. |
+| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue (#45 tracks the rest). |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `queue` | Small programs that show the client. |
 
 ## A first program
 
@@ -79,6 +79,7 @@ blood run hello.main
 blood run counter.main
 blood run scan.main
 blood run blob.main
+blood run queue.main
 ```
 
 The tuple tests need no cluster.
