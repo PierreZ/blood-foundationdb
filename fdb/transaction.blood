@@ -136,6 +136,11 @@ pub fn Transaction.get_estimated_range_size_future(tr: Transaction, begin: [u8],
     I64Future { raw: Sys.transaction_get_estimated_range_size_bytes(tr.raw, begin, end) }
 }
 
+/// Keys that split the range into chunks of about `chunk_size` bytes.
+pub fn Transaction.get_range_split_points_future(tr: Transaction, begin: [u8], end: [u8], chunk_size: i64) -> KeyArrayFuture needs { Sys } {
+    KeyArrayFuture { raw: Sys.transaction_get_range_split_points(tr.raw, begin, end, chunk_size) }
+}
+
 pub fn Transaction.set(tr: Transaction, key: [u8], value: [u8]) needs { Sys } {
     Sys.transaction_set(tr.raw, key, value)
 }

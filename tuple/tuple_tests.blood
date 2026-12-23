@@ -122,3 +122,13 @@ test "unpack(pack(t)) == t for generated tuples" (seed: u64, mut tape: std.Tape)
     let back = unpack(pack(t.view_of()).view_of())?
     assert back == t
 }
+
+test "strinc skips trailing 0xff" {
+    let a: Vec<u8> = [0x61, 0x62]
+    assert strinc(a.view_of())? == [0x61u8, 0x63]
+    let b: Vec<u8> = [0x61, 0xff, 0xff]
+    assert strinc(b.view_of())? == [0x62u8]
+    let c: Vec<u8> = [0xff]
+    assert (try strinc(c.view_of())).is_err()
+    assert (try strinc([])).is_err()
+}

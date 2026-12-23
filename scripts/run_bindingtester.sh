@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run FoundationDB's bindingtester against the Blood tester.
+#
+# Usage: scripts/run_bindingtester.sh [ITERATIONS]
+# Runs the regression seeds, then ITERATIONS (default 1) rounds of random tests. A failure does
+# not stop the run: its repro command is printed, and again in the summary. Exits non-zero if
+# any run failed. Needs scripts/setup_bindingtester.sh first and a cluster created with
+# tenant_mode=optional_experimental (scripts/start-fdb.sh does it).
+set -uo pipefail
+
+api=740
+root=$(pwd)
+fdb_dir="$root/target/foundationdb"
+python="$root/target/bt-venv/bin/python"
+cd "$fdb_dir" || exit 1
+
+failures=()
+runs=0
+
+random_seed() {
+  od -An -N4 -tu4 /dev/urandom | tr -d ' '
+}
+
+run_test() {
+  local args=("$@") seed=""
+  local i
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    [ "${args[i]}" = "--seed" ] && seed="${args[i + 1]}"
+  done
+  if [ -z "$seed" ]; then
+    seed=$(random_seed)
+    args+=(--seed "$seed")
+  fi
+  local cmd=("$python" ./bindings/bindingtester/bindingtester.py "${args[@]}")
+  local repro
+  repro="(cd $(printf '%q' "$fdb_dir") && $(printf '%q ' "${cmd[@]}"))"
+  runs=$((runs + 1))
+  echo "+ $repro"
+  if ! "${cmd[@]}"; then
+    echo "FAILED: $repro"
+    failures+=("$repro")
+  fi
+}
+
+START=1
+END=${1-1}
+for i in $(seq "$START" "$END"); do
+  echo "Running iteration $i"
+  run_test --num-ops 1000 --api-version $api --test-name tuple --compare python blood
+  run_test --num-ops 1000 --api-version $api --test-name api --compare python blood
+done
+
+echo
+echo "$runs bindingtester runs, ${#failures[@]} failed."
+if [ "${#failures[@]}" -ne 0 ]; then
+  printf '  %s\n' "${failures[@]}"
+  exit 1
+fi

@@ -69,6 +69,9 @@
               fdb.lib
               fdb.server
               fdb.cli
+              # For the bindingtester harness (scripts/setup_bindingtester.sh).
+              pkgs.python3
+              pkgs.git
             ];
             # Blood links through clang, which reads LIBRARY_PATH for `-lfdb_c`; programs and
             # tests then load libfdb_c from LD_LIBRARY_PATH (DYLD_LIBRARY_PATH on macOS).

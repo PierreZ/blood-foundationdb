@@ -34,3 +34,20 @@ jobs:
           nix develop -c blood run hello.main
           nix develop -c blood run counter.main
           nix develop -c blood run scan.main
+
+  bindingtester:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Start FoundationDB
+        run: |
+          nix develop -c scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
+      - name: Set up the bindingtester
+        run: nix develop -c scripts/setup_bindingtester.sh
+      - name: Run the bindingtester
+        run: nix develop -c scripts/run_bindingtester.sh 2
