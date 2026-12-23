@@ -24,7 +24,7 @@ if ! fdbcli -C "$cluster" --exec status --timeout 3 >/dev/null 2>&1; then
 fi
 
 if [ "$fresh" = 1 ]; then
-  fdbcli -C "$cluster" --exec 'configure new single memory tenant_mode=optional_experimental' --timeout 60
+  fdbcli -C "$cluster" --exec 'configure new single memory tenant_mode=optional_experimental' --timeout 60 >&2
 fi
 
 for _ in $(seq 1 60); do

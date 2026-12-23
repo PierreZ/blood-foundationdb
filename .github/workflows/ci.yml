@@ -12,7 +12,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - uses: cachix/cachix-action@v16
         with:
@@ -20,7 +20,9 @@ jobs:
       - name: Flake check
         run: nix flake check
       - name: Start FoundationDB
-        run: nix develop -c scripts/start-fdb.sh .fdb | tee -a "$GITHUB_ENV"
+        run: |
+          nix develop -c scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
       - name: Check
         run: nix develop -c blood check
       - name: Lint
