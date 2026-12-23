@@ -1,0 +1,98 @@
+namespace fdb
+
+// `Database.transact` with an error type of the caller's: its own failures abort the
+// transaction, its FoundationDB errors are retried like in `run`.
+
+/// A caller's error type: a FoundationDB error, or a rule of the caller's.
+@derive(Copy, Eq)
+priv enum AppError {
+    Fdb(Error)
+    Rule
+}
+
+impl Failure for AppError {
+    fn from_fdb(e: Error) -> AppError { .Fdb(e) }
+    fn to_fdb(f: AppError) -> Option<Error> {
+        match f {
+            .Fdb(e) => .Some(e),
+            .Rule => .None,
+        }
+    }
+}
+
+/// Read `key`, failing with `AppError`.
+priv fn app_get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys } fails { AppError } {
+    tr.get(key) catch { Error { code } => fail .Fdb(Error { code }) }
+}
+
+priv fn own_error() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "own-error")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let attempts: u64 = 0
+    let r = db.transact { mut tr =>
+        attempts += 1
+        try {
+            tr.set(k.view_of(), bytes("written").view_of())
+            if app_get(tr, k.view_of())?.is_some() { fail AppError.Rule }
+            0u64
+        }
+    }
+    expect(r.err() == .Some(AppError.Rule), "the caller gets its own error")?
+    expect(attempts == 1, "its own error is not retried")?
+    expect(db.run { mut tr => try { tr.get(k.view_of())? } }?.is_none(), "a body that fails commits nothing")?
+}
+
+test "a body's own error aborts the transaction (memory)" { provide { Sys.Memory } { own_error()? } }
+test "a body's own error aborts the transaction (cluster)" { provide { Cluster } { own_error()? } }
+
+priv fn own_error_retries_fdb() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "own-error-retry")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let attempts: u64 = 0
+    let r = db.transact { mut tr =>
+        attempts += 1
+        try {
+            let v = app_get(tr, k.view_of())?
+            if attempts == 1 {
+                // Another writer commits after this read: this attempt must conflict.
+                db.write { mut other => other.set(k.view_of(), bytes("c").view_of()) } catch {
+                    Error { code } => fail AppError.Fdb(Error { code }),
+                }
+            }
+            tr.set(k.view_of(), bytes("d").view_of())
+            if attempts == 2 && v.is_none() { fail AppError.Rule }
+            v
+        }
+    }
+    expect(attempts == 2, "a conflict is retried")?
+    expect(r == .Ok(.Some(bytes("c"))), "the second attempt saw the other write")?
+
+    // A FoundationDB error from the body is retried when retryable...
+    let tries: u64 = 0
+    let retried = db.transact { mut tr =>
+        tries += 1
+        try {
+            if tries < 3 { fail AppError.Fdb(Error { code: TRANSACTION_TOO_OLD }) }
+            tr.set(k.view_of(), bytes("e").view_of())
+            tries
+        }
+    }
+    expect(retried == .Ok(3u64), "retryable errors from the body are retried")?
+    // ... and handed back when not.
+    let fatal = db.transact { mut tr =>
+        try {
+            tr.set(k.view_of(), bytes("f").view_of())
+            if true { fail AppError.Fdb(Error { code: CLIENT_INVALID_OPERATION }) }
+            ()
+        }
+    }
+    expect(fatal.err() == .Some(AppError.Fdb(Error { code: CLIENT_INVALID_OPERATION })), "other errors are handed back")?
+    expect(db.run { mut tr => try { tr.get(k.view_of())? } }? == .Some(bytes("e")), "the failed body committed nothing")?
+}
+
+test "transact retries FoundationDB errors inside the caller's error (memory)" { provide { Sys.Memory } { own_error_retries_fdb()? } }
+test "transact retries FoundationDB errors inside the caller's error (cluster)" { provide { Cluster } { own_error_retries_fdb()? } }

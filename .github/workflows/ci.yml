@@ -56,6 +56,7 @@ jobs:
           nix develop -c blood run documents.main
           nix develop -c blood run vector.main
           nix develop -c blood run spatial.main
+          nix develop -c blood run transfer.main
 
   # The client against older client libraries, each with a cluster of its release (#73). The
   # test job covers 7.4, the release of the embedded headers; 7.1 is the oldest supported.
