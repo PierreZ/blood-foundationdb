@@ -1,0 +1,103 @@
+/// Keep a sparse table of planets with `fdb.recipes.Table`, and read it by row and by column.
+///
+/// Each cell is stored twice, under `("examples", "table", "R", row, column)` and
+/// `("examples", "table", "C", column, row)`, so a whole row or a whole column is one range read.
+/// Cells nobody set take no space: only some planets have a known number of rings.
+///
+/// Run it in the dev shell, with a cluster up: `blood run table.main`.
+namespace table
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/table is not a cell",
+    }
+}
+
+/// A tuple element as text: strings bare, integers in decimal.
+/// A string element: rows, columns and some values are strings.
+priv fn s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+priv fn show(e: fdb.tuple.Element) -> str {
+    match e {
+        .String(s) => s.clone(),
+        .Int(n) => "$n",
+        _ => "?",
+    }
+}
+
+priv fn show_cells(cells: [fdb.recipes.Cell]) -> str {
+    let out: str = ""
+    for c in cells {
+        if out.len() > 0 { out.push(", ") }
+        out.push("${show(c.key)}=${show(c.value)}")
+    }
+    out
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([s("examples"), s("table")])
+    let planets = fdb.recipes.Table.new(space)
+
+    // `set_cell` and `delete` only write, so they cannot fail. Rows and columns are tuple
+    // elements: here planet names, and attribute names.
+    fdb.recipes.run(db) { mut tr =>
+        planets.delete(tr)
+        planets.set_cell(tr, s("Earth"), s("moons"), .Int(1))
+        planets.set_cell(tr, s("Mars"), s("moons"), .Int(2))
+        planets.set_cell(tr, s("Jupiter"), s("moons"), .Int(95))
+        planets.set_cell(tr, s("Jupiter"), s("rings"), .Int(4))
+        planets.set_cell(tr, s("Saturn"), s("rings"), .Int(7))
+        planets.set_cell(tr, s("Earth"), s("type"), s("rocky"))
+        planets.set_cell(tr, s("Jupiter"), s("type"), s("gas giant"))
+        .Ok(())
+    }?
+
+    let out: str = ""
+    // One range read in row order: every attribute of Jupiter, by attribute name.
+    let jupiter = fdb.recipes.run(db) { mut tr => try { planets.get_row(tr, s("Jupiter"))? } }?
+    out.push("row Jupiter: ${show_cells(jupiter.view_of())}\n")
+    // One range read in column order: every planet with known moons, by planet name.
+    let moons = fdb.recipes.run(db) { mut tr => try { planets.get_col(tr, s("moons"))? } }?
+    out.push("column moons: ${show_cells(moons.view_of())}\n")
+
+    // Saturn's moons became known: replace its row. `set_row` reads the row to clear the old
+    // cells in column order too, so it can fail and returns a Result.
+    fdb.recipes.run(db) { mut tr => try {
+        planets.set_row(tr, s("Saturn"), [
+            fdb.recipes.Cell { key: s("moons"), value: .Int(146) },
+            fdb.recipes.Cell { key: s("type"), value: s("gas giant") },
+        ])?
+    } }?
+    let rings = fdb.recipes.run(db) { mut tr => try { planets.get_col(tr, s("rings"))? } }?
+    out.push("after set_row Saturn, column rings: ${show_cells(rings.view_of())}\n")
+    let moons = fdb.recipes.run(db) { mut tr => try { planets.get_col(tr, s("moons"))? } }?
+    out.push("after set_row Saturn, column moons: ${show_cells(moons.view_of())}\n")
+
+    let mars_rings = fdb.recipes.run(db) { mut tr => try { planets.get_cell(tr, s("Mars"), s("rings"))? } }?
+    let shown = match mars_rings {
+        .Some(v) => show(v),
+        .None => "(empty)",
+    }
+    out.push("cell Mars/rings: $shown\n")
+    out
+}
