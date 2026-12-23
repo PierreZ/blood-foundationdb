@@ -1,0 +1,101 @@
+/// The priority queue recipe: items ordered by priority, popped from either end.
+///
+/// https://apple.github.io/foundationdb/priority-queues.html. Each item is one key,
+/// `(subspace, priority, count, random) = value`:
+///
+/// - `priority` comes first, so the smallest priority is the first key of the subspace and the
+///   largest the last one. `peek` and `pop` are a range read with `limit: 1` (reversed for max).
+/// - `count` keeps items of one priority in push order (first in, first out). It is the last count
+///   of that priority plus one, found with a snapshot read: pushes add no read conflict, so
+///   concurrent pushes never abort each other.
+/// - Two concurrent pushes of one priority can read the same last count. The 20 random bytes keep
+///   their keys distinct (their relative order is then random).
+///
+/// Pops read the first or last key without snapshot, so two concurrent pops conflict and one
+/// retries: each item is popped once. The recipe page sketches a staging extension for heavy pop
+/// contention, which this port leaves out.
+namespace fdb.recipes
+
+/// Bytes of randomness in each key, as in the Python recipe.
+pub const PRIORITY_QUEUE_RANDOM_BYTES: u64 = 20
+
+/// A priority queue stored under `space`, which it owns: nothing else should write there.
+pub struct PriorityQueue {
+    space: fdb.tuple.Subspace
+}
+
+/// An item taken from a priority queue.
+@derive(Eq)
+pub struct Item {
+    pub priority: i64
+    pub value: Vec<u8>
+}
+
+pub fn PriorityQueue.new(move space: fdb.tuple.Subspace) -> PriorityQueue {
+    PriorityQueue { space }
+}
+
+/// Add `value` with `priority`. After the items of that priority already there, in push order.
+/// Reads only with snapshot, so it never conflicts with other pushes or pops.
+pub fn PriorityQueue.push(q: PriorityQueue, tr: fdb.Transaction, priority: i64, value: [u8]) needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let count = q.next_count(tr, priority)?
+    let random = std.sys.Random.bytes(PRIORITY_QUEUE_RANDOM_BYTES) catch { std.os.Errno { code } => fail .Random(code) }
+    if random.len() != PRIORITY_QUEUE_RANDOM_BYTES { fail .Random(std.os.EIO) }
+    let key = q.space.pack([.Int(priority), .Int(count), fdb.tuple.Element.bytes(random.view_of())])
+    tr.set(key.view_of(), value)
+}
+
+/// The item with the smallest priority (the oldest of them), without removing it.
+pub fn PriorityQueue.peek_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+    q.end(tr, false, false)?
+}
+
+/// The item with the largest priority (the newest of them), without removing it.
+pub fn PriorityQueue.peek_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+    q.end(tr, true, false)?
+}
+
+/// Remove and return the item with the smallest priority (the oldest of them).
+pub fn PriorityQueue.pop_min(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+    q.end(tr, false, true)?
+}
+
+/// Remove and return the item with the largest priority (the newest of them).
+pub fn PriorityQueue.pop_max(q: PriorityQueue, tr: fdb.Transaction) -> Option<Item> needs { fdb.Sys } fails { Error } {
+    q.end(tr, true, true)?
+}
+
+/// Remove every item.
+pub fn PriorityQueue.clear(q: PriorityQueue, tr: fdb.Transaction) needs { fdb.Sys } {
+    let (begin, end) = q.space.range([])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// The first item (or the last one when `last`), removed when `remove`.
+priv fn PriorityQueue.end(q: PriorityQueue, tr: fdb.Transaction, last: bool, remove: bool) -> Option<Item> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = q.space.range([])
+    let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: last })?
+    if rows.len() == 0 { return .None }
+    let (priority, _) = q.parse(rows[0].key.view_of())?
+    if remove { tr.clear(rows[0].key.view_of()) }
+    .Some(Item { priority, value: rows[0].value.clone() })
+}
+
+/// One more than the last count used for `priority`, or 0 for the first item of that priority.
+priv fn PriorityQueue.next_count(q: PriorityQueue, tr: fdb.Transaction, priority: i64) -> i64 needs { fdb.Sys } fails { Error } {
+    let (begin, end) = q.space.range([.Int(priority)])
+    let last = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
+    if last.len() == 0 { return 0 }
+    let (_, count) = q.parse(last[0].key.view_of())?
+    count + 1
+}
+
+/// The priority and count of an item key, failing with `InvalidData` for any other key.
+priv fn PriorityQueue.parse(q: PriorityQueue, key: [u8]) -> (i64, i64) fails { Error } {
+    let t = unpack(q.space, key)?
+    if t.len() != 3 { fail .InvalidData }
+    let .Int(priority) = t[0] else { fail .InvalidData }
+    let .Int(count) = t[1] else { fail .InvalidData }
+    if !(t[2] is .Bytes(_)) { fail .InvalidData }
+    (priority, count)
+}
