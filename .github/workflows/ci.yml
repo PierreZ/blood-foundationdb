@@ -42,6 +42,7 @@ jobs:
           nix develop -c blood run priority_queue.main
           nix develop -c blood run simple_index.main
           nix develop -c blood run multimap.main
+          nix develop -c blood run table.main
           nix develop -c blood run documents.main
 
   bindingtester:
