@@ -1,0 +1,114 @@
+namespace fdb.recipes
+
+/// A blob for one test, deleted before it starts.
+priv fn fresh_blob(db: fdb.Database, name: str) -> Blob needs { fdb.Sys } fails { fdb.Error } {
+    let blob = Blob.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("blob"), fdb.tuple.Element.str(name)]))
+    db.write { mut tr => blob.delete(tr) }?
+    blob
+}
+
+/// `n` bytes that differ from one position to the next, so a misplaced chunk shows.
+priv fn pattern(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((i * 7 % 251).to_u8()) }
+    out
+}
+
+priv fn read_all(db: fdb.Database, blob: Blob) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { blob.read(tr)? } }?
+}
+
+priv fn size_of(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { blob.size(tr)? } }?
+}
+
+priv fn read_at(db: fdb.Database, blob: Blob, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { blob.read_at(tr, offset, len)? } }?
+}
+
+priv fn chunk_count(db: fdb.Database, blob: Blob) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = blob.space.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+    rows.len()
+}
+
+test "an empty blob reads as nothing" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "empty")?
+        assert read_all(db, blob)?.len() == 0
+        assert size_of(db, blob)? == 0
+        assert read_at(db, blob, 0, 10)?.len() == 0
+        db.write { mut tr => blob.write(tr, []) }?
+        assert chunk_count(db, blob)? == 0
+    }
+}
+
+test "a blob of several chunks reads back whole" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "several")?
+        let data = pattern(CHUNK_SIZE * 3 + 17)
+        db.write { mut tr => blob.write(tr, data.view_of()) }?
+        assert chunk_count(db, blob)? == 4
+        assert size_of(db, blob)? == data.len()
+        assert read_all(db, blob)?.view_of().eq(data.view_of())
+    }
+}
+
+test "write replaces the previous blob" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "replace")?
+        db.write { mut tr => blob.write(tr, pattern(CHUNK_SIZE * 2).view_of()) }?
+        db.write { mut tr => blob.write(tr, std.bytes.of_str("short").view_of()) }?
+        assert chunk_count(db, blob)? == 1
+        assert read_all(db, blob)?.view_of().eq(std.bytes.of_str("short").view_of())
+    }
+}
+
+test "append continues where the blob ends" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "append")?
+        let data = pattern(CHUNK_SIZE + 500)
+        db.write { mut tr => blob.write(tr, data.view_of()[0..CHUNK_SIZE + 100]) }?
+        run(db) { mut tr => try { blob.append(tr, data.view_of()[CHUNK_SIZE + 100..data.len()])? } }?
+        assert size_of(db, blob)? == data.len()
+        assert read_all(db, blob)?.view_of().eq(data.view_of())
+    }
+}
+
+test "read_at returns the bytes of any window" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "read-at")?
+        let data = pattern(CHUNK_SIZE * 2 + 300)
+        // Two writes, so the chunk boundaries are not all multiples of CHUNK_SIZE.
+        db.write { mut tr => blob.write(tr, data.view_of()[0..123]) }?
+        run(db) { mut tr => try { blob.append(tr, data.view_of()[123..data.len()])? } }?
+        let windows: Vec<(u64, u64)> = [(0, 10), (100, 50), (CHUNK_SIZE - 5, 20), (5, CHUNK_SIZE * 2), (CHUNK_SIZE * 2 + 290, 100), (data.len(), 10)]
+        for (offset, len) in windows {
+            let end = if offset + len < data.len() { offset + len } else { data.len() }
+            let want = if offset < end { data.view_of()[offset..end].to_vec() } else { [] }
+            assert read_at(db, blob, offset, len)?.view_of().eq(want.view_of())
+        }
+    }
+}
+
+test "a key the blob did not write is invalid data" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let blob = fresh_blob(db, "invalid")?
+        let stray = blob.space.pack([fdb.tuple.Element.str("not an offset")])
+        db.write { mut tr => tr.set(stray.view_of(), std.bytes.of_str("x").view_of()) }?
+        let got: Result<u64, Error> = try size_of(db, blob)
+        assert got is .Err(.InvalidData)
+    }
+}

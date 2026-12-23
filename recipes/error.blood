@@ -1,0 +1,54 @@
+/// Failures of the recipes, and the retry loop that understands them.
+namespace fdb.recipes
+
+/// Why a recipe operation failed.
+@derive(Copy, Eq)
+pub enum Error {
+    /// A FoundationDB error. `run` retries the retryable ones.
+    Fdb(fdb.Error)
+    /// The recipe's keys hold something it did not write.
+    InvalidData
+}
+
+/// Run `body` in a transaction and commit it, retrying FoundationDB errors as `fdb.Database.run`
+/// does. Recipe operations fail with `Error`, which `fdb.Database.run` cannot see through, so code
+/// that calls them in a retry loop uses this one: `fdb.recipes.run(db) { mut tr => try {
+/// blob.read(tr)? } }`.
+pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>) -> T needs { fdb.Sys } fails { Error } {
+    let tr = lift_create(db)?
+    defer tr.close()
+    loop {
+        match body(mut tr) {
+            .Ok(v) => {
+                let committed: Result<(), fdb.Error> = try tr.commit()
+                if committed is .Err(e) { retry(tr, e)? } else { return v }
+            }
+            .Err(e) => retry_recipe(tr, e)?,
+        }
+    }
+}
+
+/// Read a range of keys, failing with `Error`.
+priv fn range(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+    tr.get_range(begin, end, opts) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// Unpack a key of `space`, failing with `InvalidData` when it is not a tuple of that subspace.
+priv fn unpack(space: fdb.tuple.Subspace, key: [u8]) -> Vec<fdb.tuple.Element> fails { Error } {
+    space.unpack(key) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+}
+
+priv fn lift_create(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails { Error } {
+    db.create_transaction() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// `retry` for a FoundationDB error; other errors fail as they are.
+priv fn retry_recipe(tr: fdb.Transaction, e: Error) needs { fdb.Sys } fails { Error } {
+    let .Fdb(f) = e else { fail e }
+    retry(tr, f)?
+}
+
+/// Wait the backoff of `e`, or fail with it when it is not retryable.
+priv fn retry(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
+    tr.on_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}

@@ -1,0 +1,102 @@
+/// The blob recipe: a large byte string stored as chunks.
+///
+/// https://apple.github.io/foundationdb/blob.html. A value is limited to 100 kB, so a blob is
+/// cut into chunks of at most `CHUNK_SIZE` bytes, each stored under `(subspace, offset)` where
+/// `offset` is the position of its first byte. Tuple integers sort numerically, so the chunks sit
+/// in order and the whole blob is one range read.
+namespace fdb.recipes
+
+/// The largest chunk, in bytes. Well under the 100 kB value limit, and big enough that a blob of
+/// a few megabytes stays a few hundred keys.
+pub const CHUNK_SIZE: u64 = 10_000
+
+/// A blob stored under `space`, which it owns: nothing else should write there.
+pub struct Blob {
+    space: fdb.tuple.Subspace
+}
+
+pub fn Blob.new(move space: fdb.tuple.Subspace) -> Blob {
+    Blob { space }
+}
+
+/// Replace the blob with `data`. Only writes, so it never conflicts with other writers.
+pub fn Blob.write(b: Blob, tr: fdb.Transaction, data: [u8]) needs { fdb.Sys } {
+    b.delete(tr)
+    b.write_chunks(tr, 0, data)
+}
+
+/// Add `data` at the end of the blob. Reads the last chunk to find the end.
+pub fn Blob.append(b: Blob, tr: fdb.Transaction, data: [u8]) needs { fdb.Sys } fails { Error } {
+    let end = b.size(tr)?
+    b.write_chunks(tr, end, data)
+}
+
+/// The whole blob, empty if it was never written.
+pub fn Blob.read(b: Blob, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = b.space.range([])
+    let out = std.bytes.Bytes.new()
+    for chunk in range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })? {
+        out.push_bytes(chunk.value.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The size of the blob in bytes: the offset of its last chunk plus that chunk's length.
+pub fn Blob.size(b: Blob, tr: fdb.Transaction) -> u64 needs { fdb.Sys } fails { Error } {
+    let (begin, end) = b.space.range([])
+    let last = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1, reverse: true })?
+    if last.len() == 0 { return 0 }
+    b.offset_of(last[0].key.view_of())? + last[0].value.len()
+}
+
+/// Up to `len` bytes starting at `offset`: fewer when the blob ends first. Reads only the chunks
+/// that hold them: the chunk that starts at or before `offset`, then the following ones.
+pub fn Blob.read_at(b: Blob, tr: fdb.Transaction, offset: u64, len: u64) -> Vec<u8> needs { fdb.Sys } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if len == 0 { return std.bytes.Bytes.into_vec(move out) }
+    // From the last key at or before `offset` (which is before the subspace when no chunk starts
+    // at or before it) to the first chunk that starts at or after `offset + len`, excluded.
+    let start = b.key(offset)
+    let stop = b.key(offset + len)
+    let chunks = range(tr, fdb.KeySelector.last_less_or_equal(start.view_of()), fdb.KeySelector.first_greater_or_equal(stop.view_of()), fdb.RangeOptions { mode: .WantAll })?
+    for chunk in chunks {
+        if !b.space.contains(chunk.key.view_of()) { continue }
+        let at = b.offset_of(chunk.key.view_of())?
+        let chunk_end = at + chunk.value.len()
+        // The part of this chunk inside [offset, offset + len).
+        let from = if offset > at { offset } else { at }
+        let to = if offset + len < chunk_end { offset + len } else { chunk_end }
+        if from < to {
+            out.push_bytes(chunk.value.view_of()[from - at..to - at])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Remove the blob.
+pub fn Blob.delete(b: Blob, tr: fdb.Transaction) needs { fdb.Sys } {
+    let (begin, end) = b.space.range([])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// Write `data` as chunks, the first one at `start`.
+priv fn Blob.write_chunks(b: Blob, tr: fdb.Transaction, start: u64, data: [u8]) needs { fdb.Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = if at + CHUNK_SIZE < data.len() { at + CHUNK_SIZE } else { data.len() }
+        tr.set(b.key(start + at).view_of(), data[at..end])
+        at = end
+    }
+}
+
+priv fn Blob.key(b: Blob, offset: u64) -> Vec<u8> {
+    b.space.pack([.Int(offset.to_i64())])
+}
+
+priv fn Blob.offset_of(b: Blob, key: [u8]) -> u64 fails { Error } {
+    let t = unpack(b.space, key)?
+    if t.len() != 1 { fail .InvalidData }
+    let .Int(n) = t[0] else { fail .InvalidData }
+    if n < 0 { fail .InvalidData }
+    n.to_u64()
+}
