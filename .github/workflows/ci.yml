@@ -56,6 +56,7 @@ jobs:
           nix develop -c blood run documents.main
           nix develop -c blood run vector.main
           nix develop -c blood run spatial.main
+          nix develop -c blood run indirection.main
 
   bindingtester:
     runs-on: ubuntu-latest
