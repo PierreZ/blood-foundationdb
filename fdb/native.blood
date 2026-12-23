@@ -64,6 +64,7 @@ pub shareable extern service Native {
     priv fn future_error(f: u64) -> i32 = "bfdb_future_error";
     priv fn future_wait_start(f: u64, mut out_handoff: u64, mut out_fd: i32) -> i32 = "bfdb_future_wait_start";
     priv fn future_wait_release(handoff: u64) = "bfdb_future_wait_release";
+    priv fn future_block_until_ready(f: u64) -> i32 = "bfdb_future_block_until_ready";
     priv fn future_get_int64(f: u64, mut out: i64) -> i32 = "bfdb_future_get_int64";
     priv fn future_value_len(f: u64, mut out_present: i32, mut out_len: u64) -> i32 = "bfdb_future_value_len";
     priv fn future_value_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_value_copy";

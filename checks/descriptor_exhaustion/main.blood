@@ -1,0 +1,56 @@
+/// Run `WORKERS` workers side by side, each committing `TRANSACTIONS` atomic adds to one key,
+/// then check that every transaction committed and that the counter holds their sum.
+/// `scripts/descriptor_check.sh` runs it with a descriptor limit too low for one signal per
+/// parked wait (#71): a wait that cannot get one must block instead of failing.
+namespace descriptor_exhaustion
+
+priv const WORKERS: u64 = 64
+priv const TRANSACTIONS: u64 = 100
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try { check()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("fdb error $code")
+                return 1
+            }
+        }
+    }
+}
+
+priv fn check() -> u8 needs { fdb.Sys, std.sys.Stdio, std.tasks.Tasks } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    db.write { mut tr => tr.clear(KEY) }?
+    let started = std.sync.Latch.new(WORKERS)
+    let failed = std.sync.Atomic.new(0u64)
+    let first = std.sync.Atomic.new(0i32)
+    std.tasks.parallel_for(WORKERS) { _ => worker(db, started, failed, first) }
+    let v = db.run { mut tr => try { tr.get(KEY)? } }? ?? []
+    let counter = if v.len() == 8 { std.bytes.load_u64_le(v.view_of(), 0) } else { 0 }
+    let errors = failed.load(.SeqCst)
+    let total = WORKERS * TRANSACTIONS
+    if errors != 0 || counter != total {
+        std.sys.Stdio.eprintln("$errors of $total transactions failed (first error ${first.load(.SeqCst)}), the counter holds $counter")
+        return 1
+    }
+    std.sys.Stdio.eprintln("$total transactions committed")
+    0
+}
+
+priv const KEY: [u8; 2] = [0x64, 0x78]
+
+/// Wait until every worker runs, so they wait on their futures side by side, then commit.
+priv fn worker(db: fdb.Database, started: std.sync.Latch, failed: std.sync.Atomic<u64>, first: std.sync.Atomic<i32>) needs { fdb.Sys } {
+    started.arrive_and_wait()
+    for _ in 0..TRANSACTIONS {
+        let r: Result<(), fdb.Error> = try db.write { mut tr => tr.atomic_op(KEY, [1, 0, 0, 0, 0, 0, 0, 0], .Add) }
+        match r {
+            .Ok(_) => {},
+            .Err(e) => {
+                let _ = first.compare_exchange(0, e.code, .SeqCst, .SeqCst)
+                let _ = failed.fetch_add(1, .SeqCst)
+            },
+        }
+    }
+}

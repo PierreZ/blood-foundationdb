@@ -87,6 +87,7 @@
     X(fdb_future_cancel) \
     X(fdb_future_destroy) \
     X(fdb_future_is_ready) \
+    X(fdb_future_block_until_ready) \
     X(fdb_future_get_error) \
     X(fdb_future_set_callback) \
     X(fdb_future_get_int64) \
@@ -178,6 +179,7 @@ static int load(void) {
 #define fdb_future_cancel (*p_fdb_future_cancel)
 #define fdb_future_destroy (*p_fdb_future_destroy)
 #define fdb_future_is_ready (*p_fdb_future_is_ready)
+#define fdb_future_block_until_ready (*p_fdb_future_block_until_ready)
 #define fdb_future_get_error (*p_fdb_future_get_error)
 #define fdb_future_set_callback (*p_fdb_future_set_callback)
 #define fdb_future_get_int64 (*p_fdb_future_get_int64)
@@ -604,13 +606,20 @@ static int handoff_signal(bfdb_handoff* h) {
     h->read_fd = fd;
     h->write_fd = fd;
 #else
+    // macOS has no pipe2, so a concurrent exec may inherit these two descriptors before
+    // FD_CLOEXEC is set. They only carry a wake, so the leak is harmless.
     int fds[2];
     if (pipe(fds) != 0) {
         return -1;
     }
     for (int i = 0; i < 2; i++) {
-        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+        int flags = fcntl(fds[i], F_GETFL);
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) != 0 || flags < 0 ||
+            fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
     }
     h->read_fd = fds[0];
     h->write_fd = fds[1];
@@ -621,27 +630,38 @@ static int handoff_signal(bfdb_handoff* h) {
 // Register (step 2): allocate the handoff with two references and set the callback with it as
 // the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops its
 // reference with bfdb_future_wait_release(*out_handoff). The callback may already have run.
+//
+// When no handoff can be made because the process is out of descriptors (or memory), return 0
+// with no handoff (`*out_handoff` 0, `*out_fd` -1): the waiter blocks in
+// bfdb_future_block_until_ready instead (#71).
 int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
+    *out_handoff = 0;
+    *out_fd = -1;
     bfdb_handoff* h = malloc(sizeof *h);
     if (h == NULL) {
-        return ERR_INTERNAL;
+        return 0;
     }
     if (handoff_signal(h) != 0) {
         free(h);
-        return ERR_INTERNAL;
+        return 0;
     }
     atomic_init(&h->refs, 2);
-    *out_handoff = HANDLE(h);
-    *out_fd = h->read_fd;
     int err = fdb_future_set_callback(AS_F(f), handoff_fire, h);
     if (err) {
         // The callback will never run: drop its reference and the waiter's.
         handoff_release(h);
         handoff_release(h);
-        *out_handoff = 0;
-        *out_fd = -1;
+        return err;
     }
-    return err;
+    *out_handoff = HANDLE(h);
+    *out_fd = h->read_fd;
+    return 0;
+}
+
+// The fallback wait when no handoff or poller can be had: it needs no descriptor, but it holds
+// the thread and cannot be cancelled.
+int bfdb_future_block_until_ready(uint64_t f) {
+    return fdb_future_block_until_ready(AS_F(f));
 }
 
 // Release (step 6): drop the waiter's reference. 0 is no handoff.

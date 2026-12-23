@@ -321,23 +321,33 @@ priv struct Parked {
 
 /// Steps 1 to 3: return once `raw` is ready, or once the task is cancelled (`code` is then
 /// `operation_cancelled` and the future may still be pending).
+///
+/// Each park takes descriptors: the handoff's signal, and the poller's. When the process has
+/// none left, the park blocks its thread in `fdb_future_block_until_ready` instead, which needs
+/// none but cannot be cancelled (#71). Failing there would fail the transaction with an error
+/// that is not retryable.
 priv fn park(raw: u64) -> Parked needs { Native, std.sys.Poll } {
     if Native.future_is_ready(raw) != 0 { return Parked { handoff: 0, code: 0 } }
     let handoff: u64 = 0
     let fd: i32 = -1
     let code = Native.future_wait_start(raw, mut handoff, mut fd)
     if code != 0 { return Parked { handoff, code } }
-    Parked { handoff, code: wait_readable(fd) }
+    let waited = if fd < 0 { NO_POLLER } else { wait_readable(fd) }
+    if waited == NO_POLLER { return Parked { handoff, code: Native.future_block_until_ready(raw) } }
+    Parked { handoff, code: waited }
 }
 
+/// `wait_readable` could not poll (out of descriptors, most likely).
+priv const NO_POLLER: i32 = -1
+
 /// Wait for the handoff's signal: 0 once it is set, `operation_cancelled` when the task is
-/// cancelled first, `internal_error` when the poller fails. The fd stays owned by the handoff.
+/// cancelled first, `NO_POLLER` when the poller fails. The fd stays owned by the handoff.
 priv fn wait_readable(fd: i32) -> i32 needs { std.sys.Poll } {
     let slot = std.sync.IoSlot.new()
     let signal = std.os.from_raw(fd)
     let code = poll_signal(mut slot, signal.borrow())
     let _ = std.os.into_raw(signal)
-    let closed = try { slot.close()?; 0 } catch { std.sys.IoError { .. } => INTERNAL_ERROR }
+    let closed = try { slot.close()?; 0 } catch { std.sys.IoError { .. } => NO_POLLER }
     if code != 0 { code } else { closed }
 }
 
@@ -348,7 +358,7 @@ priv fn poll_signal(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd) -> i32 nee
         0
     } catch {
         std.tasks.Cancelled { .. } => OPERATION_CANCELLED,
-        std.sys.IoError { .. } => INTERNAL_ERROR,
+        std.sys.IoError { .. } => NO_POLLER,
     }
 }
 
