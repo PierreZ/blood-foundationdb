@@ -1,0 +1,246 @@
+/// The spatial indexing recipe: labelled points in 2D, found by rectangle.
+///
+/// https://apple.github.io/foundationdb/spatial-indexing.html. A point `(x, y)` is stored under its
+/// position `z` on a Z-order curve: the bits of `x` and `y` interleaved, `x` in the even bits and
+/// `y` in the odd ones (`xy_to_z`, and `z_to_xy` back). Points that are close in the plane are
+/// mostly close on the curve, and a rectangle lies between the `z` of its low corner and the `z`
+/// of its high corner, so one range read over `z` finds every point in it.
+///
+/// Two subspaces index each label, as in the Java recipe (`MicroSpatial.java` in
+/// apple/foundationdb): `(space, "Z", z, label) = ''` finds labels by position, `(space, "L",
+/// label, z) = ''` finds the position of a label. `set_location` updates both in one transaction.
+///
+/// Coordinates are `u32`, so `z` takes all 64 bits of a `u64`; tuple integers above
+/// `std.i64.MAX` encode as `UInt` and still sort numerically, so keys sort in `z` order.
+namespace fdb.recipes
+
+/// A point of the plane.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: u32
+    pub y: u32
+}
+
+/// A label and where it is.
+@derive(Eq)
+pub struct Located {
+    pub label: str
+    pub point: Point
+}
+
+/// The position of `p` on the Z-order curve: bit `i` of `x` becomes bit `2i` of `z`, bit `i` of
+/// `y` becomes bit `2i + 1`.
+pub fn xy_to_z(p: Point) -> u64 {
+    spatial_spread(p.x) | spatial_spread(p.y) << 1
+}
+
+/// The point at position `z` on the Z-order curve: the inverse of `xy_to_z`.
+pub fn z_to_xy(z: u64) -> Point {
+    Point { x: spatial_gather(z), y: spatial_gather(z >> 1) }
+}
+
+/// Every even bit of the curve: the bits of `x`.
+const SPATIAL_X_BITS: u64 = 0x5555_5555_5555_5555
+
+/// Every odd bit of the curve: the bits of `y`.
+const SPATIAL_Y_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA
+
+/// How many keys a rectangle query reads at once.
+const SPATIAL_PAGE: u64 = 64
+
+/// A spatial index stored under `space`, which it owns: nothing else should write there.
+pub struct SpatialIndex {
+    z_label: fdb.tuple.Subspace
+    label_z: fdb.tuple.Subspace
+}
+
+/// A spatial index under `space`.
+pub fn SpatialIndex.new(space: fdb.tuple.Subspace) -> SpatialIndex {
+    SpatialIndex {
+        z_label: space.sub([fdb.tuple.Element.str("Z")]),
+        label_z: space.sub([fdb.tuple.Element.str("L")]),
+    }
+}
+
+/// Put `label` at `p`, moving it when it was elsewhere: the old entries are read and cleared in
+/// the same transaction, so a label is never at two places.
+pub fn SpatialIndex.set_location(s: SpatialIndex, tr: fdb.Transaction, label: str, p: Point) needs { fdb.Sys } fails { Error } {
+    s.remove(tr, label)?
+    let z = fdb.tuple.Element.from_u64(xy_to_z(p))
+    let name = fdb.tuple.Element.str(label)
+    tr.set(s.label_z.pack([name.clone(), z.clone()]).view_of(), [])
+    tr.set(s.z_label.pack([z, name]).view_of(), [])
+}
+
+/// Where `label` is, or `None` when it is not in the index.
+pub fn SpatialIndex.location(s: SpatialIndex, tr: fdb.Transaction, label: str) -> Option<Point> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = s.label_z.range([fdb.tuple.Element.str(label)])
+    let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?
+    if rows.len() == 0 { return .None }
+    let (_, z) = spatial_entry(s.label_z, rows[0].key.view_of(), true)?
+    .Some(z_to_xy(z))
+}
+
+/// Take `label` out of the index. Nothing happens when it is not there.
+pub fn SpatialIndex.remove(s: SpatialIndex, tr: fdb.Transaction, label: str) needs { fdb.Sys } fails { Error } {
+    let name = fdb.tuple.Element.str(label)
+    let (begin, end) = s.label_z.range([name.clone()])
+    // One entry when the index is consistent; clear every one found, in both subspaces.
+    let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })?
+    for kv in rows {
+        let (_, z) = spatial_entry(s.label_z, kv.key.view_of(), true)?
+        tr.clear(s.z_label.pack([fdb.tuple.Element.from_u64(z), name.clone()]).view_of())
+    }
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// The labels whose position `z` is in `[lo, hi]`, in `z` order (labels at the same point in
+/// label order). One range read.
+pub fn SpatialIndex.in_z_range(s: SpatialIndex, tr: fdb.Transaction, lo: u64, hi: u64) -> Vec<Located> needs { fdb.Sys } fails { Error } {
+    let out: Vec<Located> = []
+    if lo > hi { return out }
+    let begin = s.z_label.pack([fdb.tuple.Element.from_u64(lo)])
+    let (_, end) = s.z_label.range([fdb.tuple.Element.from_u64(hi)])
+    let rows = range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { mode: .WantAll })?
+    for kv in rows {
+        let (label, z) = spatial_entry(s.z_label, kv.key.view_of(), false)?
+        out.push(Located { label, point: z_to_xy(z) })
+    }
+    out
+}
+
+/// The labels inside the rectangle with corners `a` and `b`, edges included, in `z` order.
+///
+/// The rectangle lies between the `z` of its low corner and the `z` of its high corner, but that
+/// stretch of the curve also leaves the rectangle and comes back. The read goes along it a page at
+/// a time; at the first key outside, it jumps to the next `z` back inside (`spatial_next_inside`,
+/// the BIGMIN of Tropf and Herzog), so it skips the stretches outside instead of reading them.
+pub fn SpatialIndex.in_rect(s: SpatialIndex, tr: fdb.Transaction, a: Point, b: Point) -> Vec<Located> needs { fdb.Sys } fails { Error } {
+    let lo = Point { x: spatial_min(a.x, b.x), y: spatial_min(a.y, b.y) }
+    let hi = Point { x: spatial_max(a.x, b.x), y: spatial_max(a.y, b.y) }
+    let zmin = xy_to_z(lo)
+    let zmax = xy_to_z(hi)
+    let out: Vec<Located> = []
+    let (_, end) = s.z_label.range([fdb.tuple.Element.from_u64(zmax)])
+    let from = fdb.KeySelector.first_greater_or_equal(s.z_label.pack([fdb.tuple.Element.from_u64(zmin)]).view_of())
+    loop {
+        let rows = range(tr, from, fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: SPATIAL_PAGE })?
+        // `.Some(jump)` at the first key outside the rectangle, `.None` when the page is all in.
+        let left: Option<Option<u64>> = for kv in rows.view_of() {
+            let (label, z) = spatial_entry(s.z_label, kv.key.view_of(), false)?
+            let p = z_to_xy(z)
+            if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y {
+                break .Some(spatial_next_inside(z, zmin, zmax))
+            }
+            out.push(Located { label, point: p })
+        } else { .None }
+        match left {
+            .Some(.Some(z)) => from = fdb.KeySelector.first_greater_or_equal(s.z_label.pack([fdb.tuple.Element.from_u64(z)]).view_of()),
+            .Some(.None) => return out,
+            .None => {
+                if rows.len() < SPATIAL_PAGE { return out }
+                from = fdb.KeySelector.first_greater_than(rows[rows.len() - 1].key.view_of())
+            }
+        }
+    }
+}
+
+/// The smallest `z` above `z` whose point is inside the rectangle from `z_to_xy(zmin)` to
+/// `z_to_xy(zmax)`, or `None` when there is none. `zmin` and `zmax` must be the low and high
+/// corners (each coordinate of `zmin` at most the one of `zmax`).
+///
+/// BIGMIN, from Tropf and Herzog, "Multidimensional Range Search in Dynamically Balanced Trees"
+/// (1981): walk the bits from the top, narrowing the rectangle to the half that `z` is in, and
+/// remember the low corner of the other half each time it lies above `z`.
+pub fn spatial_next_inside(z: u64, zmin: u64, zmax: u64) -> Option<u64> {
+    let lo = zmin
+    let hi = zmax
+    let best: Option<u64> = .None
+    let bit: u64 = 64
+    while bit > 0 {
+        bit = bit - 1
+        let mask = 1u64 << bit
+        let v = z & mask != 0
+        let l = lo & mask != 0
+        let h = hi & mask != 0
+        if !v && !l && h {
+            // The rectangle spans both halves and `z` is in the low one: the high half starts
+            // above `z`, so it is a candidate; keep looking in the low half.
+            best = .Some(spatial_load_ones(lo, bit))
+            hi = spatial_load_zeros(hi, bit)
+        } else if !v && l {
+            // The whole rectangle is above `z`: its low corner is the answer.
+            return .Some(lo)
+        } else if v && !h {
+            // The whole rectangle is below `z`: the last candidate, if any.
+            return best
+        } else if v && !l && h {
+            // `z` is in the high half: continue there.
+            lo = spatial_load_ones(lo, bit)
+        }
+        // Otherwise both bounds agree with `z` on this bit.
+    }
+    // `z` is inside the rectangle: the next point inside is the last candidate.
+    best
+}
+
+/// `z` with `bit` set and the lower bits of the same coordinate cleared: the low corner of the
+/// upper half.
+priv fn spatial_load_ones(z: u64, bit: u64) -> u64 {
+    let mask = 1u64 << bit
+    (z | mask) & ~(spatial_lower_same(bit))
+}
+
+/// `z` with `bit` cleared and the lower bits of the same coordinate set: the high corner of the
+/// lower half.
+priv fn spatial_load_zeros(z: u64, bit: u64) -> u64 {
+    let mask = 1u64 << bit
+    (z & ~mask) | spatial_lower_same(bit)
+}
+
+/// The bits below `bit` that belong to the same coordinate as `bit`.
+priv fn spatial_lower_same(bit: u64) -> u64 {
+    let same = if bit % 2 == 0 { SPATIAL_X_BITS } else { SPATIAL_Y_BITS }
+    ((1u64 << bit) - 1) & same
+}
+
+/// The 32 bits of `v` moved to the even bits of a `u64`.
+priv fn spatial_spread(v: u32) -> u64 {
+    let x = v.to_u64()
+    x = (x | x << 16) & 0x0000_FFFF_0000_FFFF
+    x = (x | x << 8) & 0x00FF_00FF_00FF_00FF
+    x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F
+    x = (x | x << 2) & 0x3333_3333_3333_3333
+    x = (x | x << 1) & SPATIAL_X_BITS
+    x
+}
+
+/// The even bits of `z` packed into 32 bits: the inverse of `spatial_spread`.
+priv fn spatial_gather(z: u64) -> u32 {
+    let x = z & SPATIAL_X_BITS
+    x = (x | x >> 1) & 0x3333_3333_3333_3333
+    x = (x | x >> 2) & 0x0F0F_0F0F_0F0F_0F0F
+    x = (x | x >> 4) & 0x00FF_00FF_00FF_00FF
+    x = (x | x >> 8) & 0x0000_FFFF_0000_FFFF
+    x = (x | x >> 16) & 0x0000_0000_FFFF_FFFF
+    x.to_u32()
+}
+
+priv fn spatial_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+priv fn spatial_max(a: u32, b: u32) -> u32 { if a < b { b } else { a } }
+
+/// The label and `z` of a key of one of the two subspaces: `(label, z)` when `label_first`, `(z,
+/// label)` otherwise. Fails with `InvalidData` on any other key.
+priv fn spatial_entry(space: fdb.tuple.Subspace, key: [u8], label_first: bool) -> (str, u64) fails { Error } {
+    let t = unpack(space, key)?
+    if t.len() != 2 { fail .InvalidData }
+    let (l, zi): (u64, u64) = if label_first { (0, 1) } else { (1, 0) }
+    let .String(label) = t[l] else { fail .InvalidData }
+    let z = match t[zi] {
+        .Int(n) => if n < 0 { fail .InvalidData } else { n.to_u64() },
+        .UInt(u) => u.value(),
+        _ => fail .InvalidData,
+    }
+    (label.clone(), z)
+}

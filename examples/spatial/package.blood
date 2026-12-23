@@ -1,0 +1,12 @@
+/// Find the places inside a map rectangle, with the spatial indexing design recipe.
+Package {
+    name: "spatial"
+    version: "0.1.0"
+    src: "."
+    entry: "spatial.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}

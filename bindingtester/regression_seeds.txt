@@ -1,0 +1,20 @@
+# Regression seeds: scripts/run_bindingtester.sh runs these before its random rounds, in every
+# run (each push, the nightly job, by hand). One run per line: the harness arguments without the
+# tester name, as a failing run prints them. When a seed finds a bug, add its line here with
+# the issue above it, and keep it once fixed.
+
+# The scripted test is fixed (its seed only picks random keys) and has no Python comparison: it
+# checks the results it expects, and UNIT_TESTS runs the client unit tests. Its threads wait on
+# each other, so they only pass when the machines really run at the same time.
+--api-version 740 --test-name scripted --seed 3399837159
+
+# Fixed seeds of each test, so a run always covers them whatever the random rounds draw.
+--num-ops 1000 --api-version 740 --test-name tuple --compare python --seed 670170553
+--num-ops 1000 --api-version 740 --test-name api --compare python --seed 430534372
+--num-ops 1000 --api-version 740 --test-name api --concurrency 5 --seed 129109544
+--num-ops 2000 --api-version 740 --test-name api --concurrency 10 --seed 2867207481
+
+# Directory seeds come with the directory instructions of the tester (#26), for example:
+# --num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed SEED
+# --num-ops 300 --api-version 740 --test-name directory --compare python --seed SEED
+# --num-ops 100 --api-version 740 --test-name directory_hca --concurrency 5 --seed SEED

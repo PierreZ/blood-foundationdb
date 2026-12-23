@@ -2,7 +2,7 @@
 ///
 /// Stores its metadata with the same layout as the other bindings, so a directory made by one of
 /// them opens here. It creates (with automatic or manual prefixes), opens, lists, moves and
-/// removes directories; partitions come next.
+/// removes directories and directory partitions.
 Package {
     name: "fdb.directory"
     version: "0.1.0"
