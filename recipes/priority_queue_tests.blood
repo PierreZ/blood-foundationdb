@@ -1,18 +1,18 @@
 namespace fdb.recipes
 
 /// A priority queue for one test, emptied before it starts.
-priv fn fresh_queue(db: fdb.Database, name: str) -> PriorityQueue needs { fdb.Sys } fails { fdb.Error } {
+priv fn pq_fresh_queue(db: fdb.Database, name: str) -> PriorityQueue needs { fdb.Sys } fails { fdb.Error } {
     let q = PriorityQueue.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("priority_queue"), fdb.tuple.Element.str(name)]))
     db.write { mut tr => q.clear(tr) }?
     q
 }
 
-priv fn push_one(db: fdb.Database, q: PriorityQueue, priority: i64, value: str) needs { fdb.Sys, std.sys.Random } fails { Error } {
+priv fn pq_push_one(db: fdb.Database, q: PriorityQueue, priority: i64, value: str) needs { fdb.Sys, std.sys.Random } fails { Error } {
     run(db) { mut tr => try { q.push(tr, priority, std.bytes.of_str(value).view_of())? } }?
 }
 
 /// Pop everything from one end, one transaction per item, and return the values in order.
-priv fn drain(db: fdb.Database, q: PriorityQueue, max: bool) -> Vec<str> needs { fdb.Sys } fails { Error } {
+priv fn pq_drain(db: fdb.Database, q: PriorityQueue, max: bool) -> Vec<str> needs { fdb.Sys } fails { Error } {
     let out: Vec<str> = []
     loop {
         let item = run(db) { mut tr => try { if max { q.pop_max(tr)? } else { q.pop_min(tr)? } } }?
@@ -21,17 +21,17 @@ priv fn drain(db: fdb.Database, q: PriorityQueue, max: bool) -> Vec<str> needs {
     }
 }
 
-priv fn peek(db: fdb.Database, q: PriorityQueue, max: bool) -> Option<Item> needs { fdb.Sys } fails { Error } {
+priv fn pq_peek(db: fdb.Database, q: PriorityQueue, max: bool) -> Option<Item> needs { fdb.Sys } fails { Error } {
     run(db) { mut tr => try { if max { q.peek_max(tr)? } else { q.peek_min(tr)? } } }?
 }
 
-priv fn count_keys(db: fdb.Database, q: PriorityQueue) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+priv fn pq_count_keys(db: fdb.Database, q: PriorityQueue) -> u64 needs { fdb.Sys } fails { fdb.Error } {
     let (b, e) = q.space.range([])
     let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
     rows.len()
 }
 
-priv fn same(got: [str], want: [str]) -> bool {
+priv fn pq_same(got: [str], want: [str]) -> bool {
     if got.len() != want.len() { return false }
     for i in 0..got.len() {
         if got[i] != want[i] { return false }
@@ -40,13 +40,13 @@ priv fn same(got: [str], want: [str]) -> bool {
 }
 
 /// `n` pushes of `priority`, one transaction each, valued `"<worker>:<i>"`.
-priv fn push_many(db: fdb.Database, q: PriorityQueue, worker: u64, priority: i64, n: u64) -> u64 needs { fdb.Sys, std.sys.Random } fails { Error } {
-    for i in 0..n { push_one(db, q, priority, "$worker:$i")? }
+priv fn pq_push_many(db: fdb.Database, q: PriorityQueue, worker: u64, priority: i64, n: u64) -> u64 needs { fdb.Sys, std.sys.Random } fails { Error } {
+    for i in 0..n { pq_push_one(db, q, priority, "$worker:$i")? }
     n
 }
 
 /// Pop from the min end until the queue is empty; returns the values popped.
-priv fn pop_until_empty(db: fdb.Database, q: PriorityQueue) -> Vec<Vec<u8>> needs { fdb.Sys } fails { Error } {
+priv fn pq_pop_until_empty(db: fdb.Database, q: PriorityQueue) -> Vec<Vec<u8>> needs { fdb.Sys } fails { Error } {
     let out: Vec<Vec<u8>> = []
     loop {
         let item = run(db) { mut tr => try { q.pop_min(tr)? } }?
@@ -59,10 +59,10 @@ test "an empty priority queue has nothing to peek or pop" {
     provide { fdb.Sys } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "empty")?
-        assert peek(db, q, false)? == .None
-        assert peek(db, q, true)? == .None
-        assert drain(db, q, false)?.len() == 0
+        let q = pq_fresh_queue(db, "empty")?
+        assert pq_peek(db, q, false)? == .None
+        assert pq_peek(db, q, true)? == .None
+        assert pq_drain(db, q, false)?.len() == 0
     }
 }
 
@@ -70,18 +70,18 @@ test "pop_min returns items by increasing priority" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "min")?
-        push_one(db, q, 1, "a")?
-        push_one(db, q, 5, "b")?
-        push_one(db, q, 2, "c")?
-        push_one(db, q, 4, "d")?
-        push_one(db, q, 3, "e")?
-        let top = peek(db, q, false)?
+        let q = pq_fresh_queue(db, "min")?
+        pq_push_one(db, q, 1, "a")?
+        pq_push_one(db, q, 5, "b")?
+        pq_push_one(db, q, 2, "c")?
+        pq_push_one(db, q, 4, "d")?
+        pq_push_one(db, q, 3, "e")?
+        let top = pq_peek(db, q, false)?
         assert top == .Some(Item { priority: 1, value: std.bytes.of_str("a") })
         // Peeking does not remove.
-        assert peek(db, q, false)? == top
-        assert same(drain(db, q, false)?.view_of(), ["a", "c", "e", "d", "b"])
-        assert count_keys(db, q)? == 0
+        assert pq_peek(db, q, false)? == top
+        assert pq_same(pq_drain(db, q, false)?.view_of(), ["a", "c", "e", "d", "b"])
+        assert pq_count_keys(db, q)? == 0
     }
 }
 
@@ -89,14 +89,14 @@ test "pop_max returns items by decreasing priority" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "max")?
-        push_one(db, q, 1, "a")?
-        push_one(db, q, 5, "b")?
-        push_one(db, q, 2, "c")?
-        push_one(db, q, -3, "neg")?
-        let top = peek(db, q, true)?
+        let q = pq_fresh_queue(db, "max")?
+        pq_push_one(db, q, 1, "a")?
+        pq_push_one(db, q, 5, "b")?
+        pq_push_one(db, q, 2, "c")?
+        pq_push_one(db, q, -3, "neg")?
+        let top = pq_peek(db, q, true)?
         assert top == .Some(Item { priority: 5, value: std.bytes.of_str("b") })
-        assert same(drain(db, q, true)?.view_of(), ["b", "c", "a", "neg"])
+        assert pq_same(pq_drain(db, q, true)?.view_of(), ["b", "c", "a", "neg"])
     }
 }
 
@@ -104,16 +104,16 @@ test "items of one priority keep their push order" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "fifo")?
-        push_one(db, q, 1, "a1")?
-        push_one(db, q, 1, "a2")?
-        push_one(db, q, 2, "b")?
-        push_one(db, q, 1, "a3")?
-        assert same(drain(db, q, false)?.view_of(), ["a1", "a2", "a3", "b"])
+        let q = pq_fresh_queue(db, "fifo")?
+        pq_push_one(db, q, 1, "a1")?
+        pq_push_one(db, q, 1, "a2")?
+        pq_push_one(db, q, 2, "b")?
+        pq_push_one(db, q, 1, "a3")?
+        assert pq_same(pq_drain(db, q, false)?.view_of(), ["a1", "a2", "a3", "b"])
         // From the max end, the newest of the largest priority comes first.
-        push_one(db, q, 1, "a1")?
-        push_one(db, q, 1, "a2")?
-        assert same(drain(db, q, true)?.view_of(), ["a2", "a1"])
+        pq_push_one(db, q, 1, "a1")?
+        pq_push_one(db, q, 1, "a2")?
+        assert pq_same(pq_drain(db, q, true)?.view_of(), ["a2", "a1"])
     }
 }
 
@@ -121,7 +121,7 @@ test "several pushes in one transaction get increasing counts" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "one-transaction")?
+        let q = pq_fresh_queue(db, "one-transaction")?
         run(db) { mut tr => try {
             q.push(tr, 7, std.bytes.of_str("x").view_of())?
             q.push(tr, 7, std.bytes.of_str("y").view_of())?
@@ -135,7 +135,7 @@ test "several pushes in one transaction get increasing counts" {
             let t = q.space.unpack(rows[i].key.view_of()) ?? []
             assert t.len() == 3 && t[0] == .Int(7) && t[1] == .Int(i.to_i64())
         }
-        assert same(drain(db, q, false)?.view_of(), ["x", "y", "z"])
+        assert pq_same(pq_drain(db, q, false)?.view_of(), ["x", "y", "z"])
     }
 }
 
@@ -143,8 +143,8 @@ test "the stored layout matches the other bindings" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "layout")?
-        push_one(db, q, 3, "v")?
+        let q = pq_fresh_queue(db, "layout")?
+        pq_push_one(db, q, 3, "v")?
         let (b, e) = q.space.range([])
         let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
         assert rows.len() == 1
@@ -162,10 +162,10 @@ test "a key the queue did not write is invalid data" {
     provide { fdb.Sys } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "invalid")?
+        let q = pq_fresh_queue(db, "invalid")?
         let k = q.space.pack([fdb.tuple.Element.str("not an item")])
         db.write { mut tr => tr.set(k.view_of(), std.bytes.of_str("x").view_of()) }?
-        let r: Result<Option<Item>, Error> = try peek(db, q, false)
+        let r: Result<Option<Item>, Error> = try pq_peek(db, q, false)
         assert r is .Err(.InvalidData)
     }
 }
@@ -174,20 +174,20 @@ test "concurrent pushers lose no item and keep each pusher's order" {
     provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "concurrent")?
+        let q = pq_fresh_queue(db, "concurrent")?
         let workers: Vec<u64> = [i for i in 0..8]
         // Every worker pushes 25 items of the same priority, so they race on the same last count.
         let pushed = std.tasks.par_map(workers.view_of()) { w =>
-            try push_many(db, q, w, 1, 25)
+            try pq_push_many(db, q, w, 1, 25)
         }
         for r in pushed {
             let .Ok(n) = r else { fail Error.InvalidData }
             assert n == 25
         }
-        assert count_keys(db, q)? == 200
+        assert pq_count_keys(db, q)? == 200
         // Each worker's items stay in its own push order: a worker's next push reads its previous
         // count, so its counts strictly increase.
-        let popped = pop_until_empty(db, q)?
+        let popped = pq_pop_until_empty(db, q)?
         assert popped.len() == 200
         let next: Vec<u64> = [0 for _ in 0..8]
         for v in popped {
@@ -207,11 +207,11 @@ test "concurrent poppers pop each item once" {
     provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
-        let q = fresh_queue(db, "concurrent-pop")?
-        push_many(db, q, 0, 1, 60)?
+        let q = pq_fresh_queue(db, "concurrent-pop")?
+        pq_push_many(db, q, 0, 1, 60)?
         let workers: Vec<u64> = [i for i in 0..6]
         let popped = std.tasks.par_map(workers.view_of()) { _ =>
-            try pop_until_empty(db, q)
+            try pq_pop_until_empty(db, q)
         }
         let seen: Vec<bool> = [false for _ in 0..60]
         let total: u64 = 0
