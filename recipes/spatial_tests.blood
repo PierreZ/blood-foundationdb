@@ -1,0 +1,340 @@
+namespace fdb.recipes
+
+// The curve functions are pure: their tests need no database. The index bodies run twice: on
+// `fdb.Sys.Memory` (no cluster) and on a cluster (`fdb.Cluster`).
+
+priv fn sp_pt(x: u32, y: u32) -> Point { Point { x, y } }
+
+/// A `u32` from the tape: small values, values near the top, or any.
+priv fn sp_coord(mut tape: std.Tape) -> u32 {
+    match tape.pick(3) {
+        0 => tape.pick(16).to_u32(),
+        1 => std.u32.MAX - tape.pick(16).to_u32(),
+        _ => (tape.draw<u64>() & 0xFFFF_FFFF).to_u32(),
+    }
+}
+
+test "spatial: xy_to_z interleaves the bits, x in the even ones" {
+    assert xy_to_z(sp_pt(0, 0)) == 0
+    assert xy_to_z(sp_pt(1, 0)) == 1
+    assert xy_to_z(sp_pt(0, 1)) == 2
+    assert xy_to_z(sp_pt(1, 1)) == 3
+    // x = 0b011, y = 0b101: z = y2 x2 y1 x1 y0 x0 = 1 0 0 1 1 1.
+    assert xy_to_z(sp_pt(3, 5)) == 39
+    assert xy_to_z(sp_pt(std.u32.MAX, 0)) == 0x5555_5555_5555_5555
+    assert xy_to_z(sp_pt(0, std.u32.MAX)) == 0xAAAA_AAAA_AAAA_AAAA
+    assert xy_to_z(sp_pt(std.u32.MAX, std.u32.MAX)) == std.u64.MAX
+    assert z_to_xy(39) == sp_pt(3, 5)
+}
+
+test "spatial: z_to_xy(xy_to_z(p)) == p" {
+    verify.property(.{ seed: 1, trials: 500, name: "point-round-trip" }) { mut tape =>
+        let p = sp_pt(sp_coord(mut tape), sp_coord(mut tape))
+        z_to_xy(xy_to_z(p)) == p
+    }
+}
+
+test "spatial: xy_to_z(z_to_xy(z)) == z" {
+    verify.property(.{ seed: 2, trials: 500, name: "z-round-trip" }) { mut tape =>
+        let z = tape.draw<u64>()
+        xy_to_z(z_to_xy(z)) == z
+    }
+}
+
+test "spatial: z grows with each coordinate" {
+    verify.property(.{ seed: 3, trials: 500, name: "z-monotonic" }) { mut tape =>
+        let a = sp_coord(mut tape)
+        let b = sp_coord(mut tape)
+        let other = sp_coord(mut tape)
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) }
+        xy_to_z(sp_pt(lo, other)) <= xy_to_z(sp_pt(hi, other)) && xy_to_z(sp_pt(other, lo)) <= xy_to_z(sp_pt(other, hi))
+    }
+}
+
+/// Whether `p` is in the rectangle from `lo` to `hi`, edges included.
+priv fn sp_inside(p: Point, lo: Point, hi: Point) -> bool {
+    p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
+}
+
+/// The next `z` after `z` inside the rectangle, found by trying every `z` up to `zmax`.
+priv fn sp_next_by_hand(z: u64, lo: Point, hi: Point) -> Option<u64> {
+    let zmax = xy_to_z(hi)
+    let c = z
+    while c < zmax {
+        c = c + 1
+        if sp_inside(z_to_xy(c), lo, hi) { return .Some(c) }
+    }
+    .None
+}
+
+test "spatial: the jump lands on the next point inside the rectangle" {
+    verify.property(.{ seed: 4, trials: 1000, name: "bigmin" }) { mut tape =>
+        // A 32x32 grid, so the answer can be checked by trying every z.
+        let a = sp_pt(tape.pick(32).to_u32(), tape.pick(32).to_u32())
+        let b = sp_pt(tape.pick(32).to_u32(), tape.pick(32).to_u32())
+        let lo = sp_pt(spatial_min(a.x, b.x), spatial_min(a.y, b.y))
+        let hi = sp_pt(spatial_max(a.x, b.x), spatial_max(a.y, b.y))
+        let zmin = xy_to_z(lo)
+        let zmax = xy_to_z(hi)
+        let z = zmin + tape.pick(zmax - zmin + 1)
+        spatial_next_inside(z, zmin, zmax) == sp_next_by_hand(z, lo, hi)
+    }
+}
+
+test "spatial: the jump works near the top of the plane" {
+    // A rectangle whose corners have z above std.i64.MAX.
+    let lo = sp_pt(std.u32.MAX - 9, std.u32.MAX - 20)
+    let hi = sp_pt(std.u32.MAX - 2, std.u32.MAX - 3)
+    let zmin = xy_to_z(lo)
+    let zmax = xy_to_z(hi)
+    let z = zmin
+    while z < zmax {
+        assert spatial_next_inside(z, zmin, zmax) == sp_next_by_hand(z, lo, hi)
+        z = z + 1
+    }
+    assert spatial_next_inside(zmax, zmin, zmax) == .None
+}
+
+/// `assert` for the shared bodies: an `assert` outside a test would leave the open database
+/// unconsumed, so fail instead (the `defer` then closes it) and say what failed.
+priv fn sp_expect(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidData
+    }
+}
+
+priv fn sp_open() -> fdb.Database needs { fdb.Sys } fails { Error } {
+    fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+priv fn sp_space(name: str) -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("spatial"), fdb.tuple.Element.str(name)])
+}
+
+/// An empty index for one test: its subspace is cleared first.
+priv fn sp_fresh(db: fdb.Database, name: str) -> SpatialIndex needs { fdb.Sys } fails { Error } {
+    let space = sp_space(name)
+    let (b, e) = space.range([])
+    run(db) { mut tr =>
+        tr.clear_range(b.view_of(), e.view_of())
+        .Ok(())
+    }?
+    SpatialIndex.new(space)
+}
+
+priv fn sp_set(db: fdb.Database, s: SpatialIndex, label: str, x: u32, y: u32) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.set_location(tr, label, sp_pt(x, y))? } }?
+}
+
+priv fn sp_where(db: fdb.Database, s: SpatialIndex, label: str) -> str needs { fdb.Sys } fails { Error } {
+    let at = run(db) { mut tr => try { s.location(tr, label)? } }?
+    match at {
+        .Some(p) => "${p.x},${p.y}",
+        .None => "(none)",
+    }
+}
+
+/// Labels as text, joined by spaces: `label@x,y`.
+priv fn sp_show(items: [Located]) -> str {
+    let out: str = ""
+    for l in items {
+        if out.len() > 0 { out.push(" ") }
+        out.push("${l.label}@${l.point.x},${l.point.y}")
+    }
+    out
+}
+
+priv fn sp_rect(db: fdb.Database, s: SpatialIndex, a: Point, b: Point) -> Vec<Located> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.in_rect(tr, a, b)? } }?
+}
+
+/// How many keys the index holds, in both subspaces.
+priv fn sp_keys(db: fdb.Database, name: str) -> u64 needs { fdb.Sys } fails { Error } {
+    let (b, e) = sp_space(name).range([])
+    let rows = run(db) { mut tr => try { range(tr, fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), fdb.RangeOptions { mode: .WantAll })? } }?
+    rows.len()
+}
+
+priv fn sp_set_move_remove() needs { fdb.Sys } fails { Error } {
+    let db = sp_open()?
+    defer db.close()
+    let s = sp_fresh(db, "set-move-remove")?
+    sp_expect(sp_where(db, s, "cafe")? == "(none)", "no cafe yet")?
+    sp_set(db, s, "cafe", 3, 5)?
+    sp_set(db, s, "park", 10, 2)?
+    sp_expect(sp_where(db, s, "cafe")? == "3,5", "cafe at 3,5")?
+    sp_expect(sp_keys(db, "set-move-remove")? == 4, "two keys per label")?
+    // Moving clears the old entries: the label is at one place only.
+    sp_set(db, s, "cafe", 7, 7)?
+    sp_expect(sp_where(db, s, "cafe")? == "7,7", "cafe moved to 7,7")?
+    sp_expect(sp_keys(db, "set-move-remove")? == 4, "still two keys per label")?
+    let all = run(db) { mut tr => try { s.in_z_range(tr, 0, std.u64.MAX)? } }?
+    sp_expect(sp_show(all.view_of()) == "cafe@7,7 park@10,2", "z order: cafe (z 63) before park (z 76)")?
+    run(db) { mut tr => try { s.remove(tr, "cafe")? } }?
+    sp_expect(sp_where(db, s, "cafe")? == "(none)", "cafe removed")?
+    run(db) { mut tr => try { s.remove(tr, "cafe")? } }?
+    sp_expect(sp_keys(db, "set-move-remove")? == 2, "park's two keys left")?
+}
+
+test "spatial: set, move and remove a label (memory)" { provide { fdb.Sys.Memory } { sp_set_move_remove()? } }
+test "spatial: set, move and remove a label (cluster)" { provide { fdb.Cluster } { sp_set_move_remove()? } }
+
+/// A pseudo-random step, so the point sets are the same on every run.
+priv fn sp_next(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+/// The rectangle's labels the slow way: every label, in z order, kept when inside.
+priv fn sp_rect_by_hand(db: fdb.Database, s: SpatialIndex, a: Point, b: Point) -> Vec<Located> needs { fdb.Sys } fails { Error } {
+    let lo = sp_pt(spatial_min(a.x, b.x), spatial_min(a.y, b.y))
+    let hi = sp_pt(spatial_max(a.x, b.x), spatial_max(a.y, b.y))
+    let all = run(db) { mut tr => try { s.in_z_range(tr, 0, std.u64.MAX)? } }?
+    let out: Vec<Located> = []
+    for l in all.view_of() {
+        if sp_inside(l.point, lo, hi) { out.push(Located { label: l.label.clone(), point: l.point }) }
+    }
+    out
+}
+
+priv fn sp_rect_body() needs { fdb.Sys } fails { Error } {
+    let db = sp_open()?
+    defer db.close()
+    let s = sp_fresh(db, "rect")?
+    // 150 points on a 40x40 grid, more than a page, and 20 near the top corner of the plane,
+    // where z is above std.i64.MAX.
+    run(db) { mut tr => try {
+        let state: u64 = 53
+        for i in 0..170u64 {
+            state = sp_next(state)
+            let x = ((state >> 33) % 40).to_u32()
+            state = sp_next(state)
+            let y = ((state >> 33) % 40).to_u32()
+            let p = if i < 150 { sp_pt(x, y) } else { sp_pt(std.u32.MAX - x, std.u32.MAX - y) }
+            s.set_location(tr, "p$i", p)?
+        }
+    } }?
+    let top = std.u32.MAX
+    let rects: Vec<(Point, Point)> = [
+        (sp_pt(0, 0), sp_pt(39, 39)),
+        (sp_pt(0, 0), sp_pt(top, top)),
+        (sp_pt(5, 7), sp_pt(20, 30)),
+        (sp_pt(20, 30), sp_pt(5, 7)),
+        (sp_pt(31, 0), sp_pt(33, 39)),
+        (sp_pt(0, 17), sp_pt(39, 17)),
+        (sp_pt(12, 12), sp_pt(12, 12)),
+        (sp_pt(100, 100), sp_pt(200, 200)),
+        (sp_pt(top - 39, top - 39), sp_pt(top, top)),
+        (sp_pt(top - 20, top - 30), sp_pt(top - 3, top - 8)),
+        (sp_pt(30, 0), sp_pt(top, 35)),
+    ]
+    for (a, b) in rects {
+        let got = sp_rect(db, s, a, b)?
+        let want = sp_rect_by_hand(db, s, a, b)?
+        sp_expect(sp_show(got.view_of()) == sp_show(want.view_of()), "rect ${a.x},${a.y} to ${b.x},${b.y}: ${sp_show(want.view_of())}, got ${sp_show(got.view_of())}")?
+    }
+    sp_expect(sp_rect(db, s, sp_pt(0, 0), sp_pt(39, 39))?.len() == 150, "the 150 low points")?
+    sp_expect(sp_rect(db, s, sp_pt(0, 0), sp_pt(top, top))?.len() == 170, "every point")?
+}
+
+test "spatial: a rectangle finds the points inside it (memory)" { provide { fdb.Sys.Memory } { sp_rect_body()? } }
+test "spatial: a rectangle finds the points inside it (cluster)" { provide { fdb.Cluster } { sp_rect_body()? } }
+
+priv fn sp_z_range_body() needs { fdb.Sys } fails { Error } {
+    let db = sp_open()?
+    defer db.close()
+    let s = sp_fresh(db, "z-range")?
+    // z: a 3, b 3, c 12, d 39, e 2^64 - 1.
+    sp_set(db, s, "b", 1, 1)?
+    sp_set(db, s, "a", 1, 1)?
+    sp_set(db, s, "c", 2, 2)?
+    sp_set(db, s, "d", 3, 5)?
+    sp_set(db, s, "e", std.u32.MAX, std.u32.MAX)?
+    let windows: Vec<(u64, u64, str)> = [
+        (0, std.u64.MAX, "a@1,1 b@1,1 c@2,2 d@3,5 e@4294967295,4294967295"),
+        (3, 3, "a@1,1 b@1,1"),
+        (4, 39, "c@2,2 d@3,5"),
+        (13, 38, ""),
+        (39, 3, ""),
+        (std.u64.MAX, std.u64.MAX, "e@4294967295,4294967295"),
+    ]
+    for (lo, hi, want) in windows {
+        let got = run(db) { mut tr => try { s.in_z_range(tr, lo, hi)? } }?
+        sp_expect(sp_show(got.view_of()) == want, "in_z_range($lo, $hi) == $want")?
+    }
+}
+
+test "spatial: a z range lists labels in z order (memory)" { provide { fdb.Sys.Memory } { sp_z_range_body()? } }
+test "spatial: a z range lists labels in z order (cluster)" { provide { fdb.Cluster } { sp_z_range_body()? } }
+
+priv fn sp_neighbours_body() needs { fdb.Sys } fails { Error } {
+    let db = sp_open()?
+    defer db.close()
+    let s = sp_fresh(db, "neighbours")?
+    let space = sp_space("neighbours")
+    // Keys of the index's space that are not the index's own: right before "L", between "L"
+    // and "Z", and right after "Z". None is a label, so reading one would fail with InvalidData.
+    let strays: Vec<Vec<u8>> = [
+        space.pack([fdb.tuple.Element.str("K")]),
+        space.pack([fdb.tuple.Element.str("M")]),
+        space.pack([fdb.tuple.Element.str("ZZ")]),
+        space.pack([fdb.tuple.Element.str("Z\x00")]),
+    ]
+    run(db) { mut tr =>
+        for k in strays.view_of() { tr.set(k.view_of(), b"x") }
+        .Ok(())
+    }?
+    sp_set(db, s, "top", std.u32.MAX, std.u32.MAX)?
+    sp_set(db, s, "zero", 0, 0)?
+    let all = sp_rect(db, s, sp_pt(0, 0), sp_pt(std.u32.MAX, std.u32.MAX))?
+    sp_expect(sp_show(all.view_of()) == "zero@0,0 top@4294967295,4294967295", "both labels and nothing else")?
+    sp_expect(sp_where(db, s, "top")? == "4294967295,4294967295", "top's location")?
+    sp_expect(sp_where(db, s, "Z")? == "(none)", "no label Z")?
+    run(db) { mut tr => try { s.remove(tr, "top")? } }?
+    sp_expect(sp_keys(db, "neighbours")? == 6, "the strays and zero's two keys")?
+}
+
+test "spatial: reads stay inside the index (memory)" { provide { fdb.Sys.Memory } { sp_neighbours_body()? } }
+test "spatial: reads stay inside the index (cluster)" { provide { fdb.Cluster } { sp_neighbours_body()? } }
+
+test "spatial: the stored layout matches the other bindings" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = sp_fresh(db, "layout")?
+        run(db) { mut tr => try { s.set_location(tr, "cafe", sp_pt(3, 5))? } }?
+        // Java (MicroSpatial): labelZ = Subspace(("L",)), zLabel = Subspace(("Z",)),
+        // tr.set(labelZ.pack((label, z)), Tuple.from().pack()), and the same for zLabel.
+        let space = sp_space("layout")
+        let lz = db.run { mut tr => try { tr.get(space.pack([.String("L"), .String("cafe"), .Int(39)]).view_of())? } }?
+        let zl = db.run { mut tr => try { tr.get(space.pack([.String("Z"), .Int(39), .String("cafe")]).view_of())? } }?
+        assert lz == .Some(fdb.tuple.pack([]))
+        assert zl == .Some(fdb.tuple.pack([]))
+        assert sp_keys(db, "layout")? == 2
+        // A z above std.i64.MAX is a tuple integer too, coded as a positive 8-byte integer.
+        run(db) { mut tr => try { s.set_location(tr, "far", sp_pt(std.u32.MAX, std.u32.MAX))? } }?
+        let far = db.run { mut tr => try { tr.get(space.pack([.String("Z"), fdb.tuple.Element.from_u64(std.u64.MAX), .String("far")]).view_of())? } }?
+        assert far is .Some(_)
+    }
+}
+
+test "spatial: a key the index did not write is invalid data" {
+    provide { fdb.Cluster } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let s = sp_fresh(db, "invalid")?
+        let space = sp_space("invalid")
+        // A label that is not a string. (A position that is not an integer sorts outside the
+        // integers, so no read reaches it.)
+        db.write { mut tr => tr.set(space.pack([.String("Z"), .Int(5), .Int(7)]).view_of(), []) }?
+        let rect: Result<Vec<Located>, Error> = try sp_rect(db, s, sp_pt(0, 0), sp_pt(std.u32.MAX, std.u32.MAX))
+        assert rect is .Err(.InvalidData)
+        // A negative position.
+        db.write { mut tr =>
+            tr.clear(space.pack([.String("Z"), .Int(5), .Int(7)]).view_of())
+            tr.set(space.pack([.String("L"), .String("cafe"), .Int(-1)]).view_of(), [])
+        }?
+        let at: Result<Option<Point>, Error> = try run(db) { mut tr => try { s.location(tr, "cafe")? } }
+        assert at is .Err(.InvalidData)
+    }
+}
