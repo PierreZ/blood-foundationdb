@@ -1,0 +1,141 @@
+namespace fdb.recipes
+
+/// A table for one test, deleted before it starts.
+priv fn fresh_table(db: fdb.Database, name: str) -> Table needs { fdb.Sys } fails { fdb.Error } {
+    let table = Table.new(fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("table"), fdb.tuple.Element.str(name)]))
+    db.write { mut tr => table.delete(tr) }?
+    table
+}
+
+priv fn ts(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+priv fn ti(n: i64) -> fdb.tuple.Element { .Int(n) }
+
+priv fn tcell(key: fdb.tuple.Element, value: fdb.tuple.Element) -> Cell { Cell { key: key.clone(), value: value.clone() } }
+
+priv fn tget_cell(db: fdb.Database, t: Table, row: fdb.tuple.Element, col: fdb.tuple.Element) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { t.get_cell(tr, row, col)? } }?
+}
+
+priv fn tget_row(db: fdb.Database, t: Table, row: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { t.get_row(tr, row)? } }?
+}
+
+priv fn tget_col(db: fdb.Database, t: Table, col: fdb.tuple.Element) -> Vec<Cell> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { t.get_col(tr, col)? } }?
+}
+
+/// Whether `got` holds exactly `want`, in that order.
+priv fn same_cells(got: [Cell], want: [Cell]) -> bool {
+    if got.len() != want.len() { return false }
+    for n in 0..got.len() {
+        if got[n].key != want[n].key || got[n].value != want[n].value { return false }
+    }
+    true
+}
+
+priv fn table_key_count(db: fdb.Database, t: Table) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let (b, e) = t.space.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})? } }?
+    rows.len()
+}
+
+test "an empty table has no cells" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "empty")?
+        assert tget_cell(db, t, ts("alice"), ts("age"))? is .None
+        assert tget_row(db, t, ts("alice"))?.len() == 0
+        assert tget_col(db, t, ts("age"))?.len() == 0
+    }
+}
+
+test "a cell is stored in both orders" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "cell")?
+        db.write { mut tr => t.set_cell(tr, ts("alice"), ts("age"), ti(31)) }?
+        assert table_key_count(db, t)? == 2
+        assert tget_cell(db, t, ts("alice"), ts("age"))? == .Some(ti(31))
+        assert same_cells(tget_row(db, t, ts("alice"))?.view_of(), [tcell(ts("age"), ti(31))])
+        assert same_cells(tget_col(db, t, ts("age"))?.view_of(), [tcell(ts("alice"), ti(31))])
+        db.write { mut tr => t.set_cell(tr, ts("alice"), ts("age"), ts("unknown")) }?
+        assert tget_cell(db, t, ts("alice"), ts("age"))? == .Some(ts("unknown"))
+        db.write { mut tr => t.clear_cell(tr, ts("alice"), ts("age")) }?
+        assert tget_cell(db, t, ts("alice"), ts("age"))? is .None
+        assert table_key_count(db, t)? == 0
+    }
+}
+
+test "rows and columns read in tuple order" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "order")?
+        db.write { mut tr =>
+            t.set_cell(tr, ts("bob"), ts("city"), ts("Lyon"))
+            t.set_cell(tr, ts("alice"), ts("city"), ts("Paris"))
+            t.set_cell(tr, ts("alice"), ts("age"), ti(31))
+            t.set_cell(tr, ts("carol"), ts("age"), ti(44))
+        }?
+        assert same_cells(tget_row(db, t, ts("alice"))?.view_of(), [tcell(ts("age"), ti(31)), tcell(ts("city"), ts("Paris"))])
+        assert same_cells(tget_col(db, t, ts("city"))?.view_of(), [tcell(ts("alice"), ts("Paris")), tcell(ts("bob"), ts("Lyon"))])
+        assert same_cells(tget_col(db, t, ts("age"))?.view_of(), [tcell(ts("alice"), ti(31)), tcell(ts("carol"), ti(44))])
+        // Integers sort numerically, not by their text: 9 before 10.
+        db.write { mut tr =>
+            t.set_cell(tr, ti(10), ts("n"), ti(1))
+            t.set_cell(tr, ti(9), ts("n"), ti(2))
+        }?
+        assert same_cells(tget_col(db, t, ts("n"))?.view_of(), [tcell(ti(9), ti(2)), tcell(ti(10), ti(1))])
+    }
+}
+
+test "set_row replaces the row in both orders" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "set-row")?
+        db.write { mut tr =>
+            t.set_cell(tr, ts("alice"), ts("age"), ti(31))
+            t.set_cell(tr, ts("alice"), ts("city"), ts("Paris"))
+            t.set_cell(tr, ts("bob"), ts("city"), ts("Lyon"))
+        }?
+        run(db) { mut tr => try { t.set_row(tr, ts("alice"), [tcell(ts("city"), ts("Nice")), tcell(ts("job"), ts("baker"))])? } }?
+        assert same_cells(tget_row(db, t, ts("alice"))?.view_of(), [tcell(ts("city"), ts("Nice")), tcell(ts("job"), ts("baker"))])
+        // The old age is gone from the column too, which the Python recipe leaves behind.
+        assert tget_col(db, t, ts("age"))?.len() == 0
+        assert same_cells(tget_col(db, t, ts("city"))?.view_of(), [tcell(ts("alice"), ts("Nice")), tcell(ts("bob"), ts("Lyon"))])
+        assert table_key_count(db, t)? == 6
+    }
+}
+
+test "set_col replaces the column in both orders" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "set-col")?
+        db.write { mut tr =>
+            t.set_cell(tr, ts("alice"), ts("city"), ts("Paris"))
+            t.set_cell(tr, ts("bob"), ts("city"), ts("Lyon"))
+            t.set_cell(tr, ts("bob"), ts("age"), ti(28))
+        }?
+        run(db) { mut tr => try { t.set_col(tr, ts("city"), [tcell(ts("bob"), ts("Brest"))])? } }?
+        assert same_cells(tget_col(db, t, ts("city"))?.view_of(), [tcell(ts("bob"), ts("Brest"))])
+        assert tget_row(db, t, ts("alice"))?.len() == 0
+        assert same_cells(tget_row(db, t, ts("bob"))?.view_of(), [tcell(ts("age"), ti(28)), tcell(ts("city"), ts("Brest"))])
+    }
+}
+
+test "a value that is not a packed tuple is invalid data" {
+    provide { fdb.Sys } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let t = fresh_table(db, "invalid")?
+        let key = t.rows.pack([ts("alice"), ts("age")])
+        db.write { mut tr => tr.set(key.view_of(), [0x05]) }?
+        let r: Result<Option<fdb.tuple.Element>, Error> = try tget_cell(db, t, ts("alice"), ts("age"))
+        assert r is .Err(.InvalidData)
+    }
+}
