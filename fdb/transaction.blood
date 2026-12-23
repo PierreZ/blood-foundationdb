@@ -1,0 +1,198 @@
+/// Transactions.
+///
+/// Each read has a blocking form (`get`) and a future form (`get_future`) for callers that want
+/// to start several reads before waiting. A read with `snapshot: true` adds no read conflict.
+namespace fdb
+
+/// A transaction. `linear`: end it with `close`.
+pub linear struct Transaction { priv raw: u64 }
+
+/// How a range read runs.
+@derive(Copy)
+pub struct RangeOptions {
+    /// The most rows to return; 0 for no limit.
+    pub limit: u64 = 0
+    /// Rows from the end of the range first.
+    pub reverse: bool = false
+    pub mode: StreamingMode = .Iterator
+    pub snapshot: bool = false
+}
+
+priv fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+/// Destroy the transaction. A transaction that was not committed is rolled back.
+pub fn Transaction.close(move tr: Transaction) needs { Sys } {
+    let Transaction { raw } = tr
+    Sys.transaction_destroy(raw)
+}
+
+/// Forget everything the transaction did and start over, as a new transaction.
+pub fn Transaction.reset(tr: Transaction) needs { Sys } {
+    Sys.transaction_reset(tr.raw)
+}
+
+/// Cancel the transaction: its pending and later operations fail with `operation_cancelled`.
+pub fn Transaction.cancel(tr: Transaction) needs { Sys } {
+    Sys.transaction_cancel(tr.raw)
+}
+
+/// Set a transaction option by its code (`fdb.options`).
+pub fn Transaction.set_option(tr: Transaction, option: i32, value: [u8]) needs { Sys } fails { Error } {
+    check(Sys.transaction_set_option(tr.raw, option, value))?
+}
+
+pub fn Transaction.set_read_version(tr: Transaction, version: i64) needs { Sys } {
+    Sys.transaction_set_read_version(tr.raw, version)
+}
+
+pub fn Transaction.get_read_version_future(tr: Transaction) -> I64Future needs { Sys } {
+    I64Future { raw: Sys.transaction_get_read_version(tr.raw) }
+}
+
+/// The read version the transaction reads at.
+pub fn Transaction.get_read_version(tr: Transaction) -> i64 needs { Sys } fails { Error } {
+    tr.get_read_version_future().wait()?
+}
+
+pub fn Transaction.get_future(tr: Transaction, key: [u8], snapshot: bool) -> ValueFuture needs { Sys } {
+    ValueFuture { raw: Sys.transaction_get(tr.raw, key, flag(snapshot)) }
+}
+
+/// The value of `key`, or `.None` if it has none.
+pub fn Transaction.get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    tr.get_future(key, false).wait()?
+}
+
+/// `get` without a read conflict.
+pub fn Transaction.snapshot_get(tr: Transaction, key: [u8]) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    tr.get_future(key, true).wait()?
+}
+
+pub fn Transaction.get_key_future(tr: Transaction, sel: KeySelector, snapshot: bool) -> KeyFuture needs { Sys } {
+    KeyFuture { raw: Sys.transaction_get_key(tr.raw, sel.key.view_of(), flag(sel.or_equal), sel.offset, flag(snapshot)) }
+}
+
+/// The key that `sel` selects.
+pub fn Transaction.get_key(tr: Transaction, sel: KeySelector, snapshot: bool) -> Vec<u8> needs { Sys } fails { Error } {
+    tr.get_key_future(sel, snapshot).wait()?
+}
+
+/// One page of the range from `begin` (included) to `end` (excluded), of at most `opts.limit`
+/// rows. `iteration` starts at 1 and grows page by page in `.Iterator` mode.
+pub fn Transaction.get_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions, iteration: u64) -> RangeFuture needs { Sys } {
+    let raw = Sys.transaction_get_range(
+        tr.raw,
+        begin.key.view_of(),
+        flag(begin.or_equal),
+        begin.offset,
+        end.key.view_of(),
+        flag(end.or_equal),
+        end.offset,
+        clamp_i32(opts.limit),
+        0,
+        opts.mode.code(),
+        clamp_i32(iteration),
+        flag(opts.snapshot),
+        flag(opts.reverse),
+    )
+    RangeFuture { raw }
+}
+
+priv fn clamp_i32(n: u64) -> i32 {
+    if n > 2147483647 { 2147483647 } else { n.to_i32() }
+}
+
+/// Every row from `begin` (included) to `end` (excluded), reading page after page.
+pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions) -> Vec<KeyValue> needs { Sys } fails { Error } {
+    let out: Vec<KeyValue> = []
+    let b = begin.clone()
+    let e = end.clone()
+    let iteration: u64 = 1
+    loop {
+        let want: u64 = if opts.limit == 0 { 0 } else { opts.limit - out.len() }
+        let page = tr.get_range_page(b, e, RangeOptions { limit: want, ..opts }, iteration).wait()?
+        let n = page.items.len()
+        if n > 0 {
+            let last = page.items[n - 1].key.clone()
+            if opts.reverse {
+                e = KeySelector.first_greater_or_equal(last.view_of())
+            } else {
+                b = KeySelector.first_greater_than(last.view_of())
+            }
+        }
+        out.append_move(page.items)
+        if !page.more || n == 0 || (opts.limit > 0 && out.len() >= opts.limit) { break }
+        iteration += 1
+    }
+    out
+}
+
+/// Every row whose key starts at or after `begin` and before `end`.
+pub fn Transaction.get_range_keys(tr: Transaction, begin: [u8], end: [u8], opts: RangeOptions) -> Vec<KeyValue> needs { Sys } fails { Error } {
+    tr.get_range(KeySelector.first_greater_or_equal(begin), KeySelector.first_greater_or_equal(end), opts)?
+}
+
+pub fn Transaction.get_estimated_range_size_future(tr: Transaction, begin: [u8], end: [u8]) -> I64Future needs { Sys } {
+    I64Future { raw: Sys.transaction_get_estimated_range_size_bytes(tr.raw, begin, end) }
+}
+
+pub fn Transaction.set(tr: Transaction, key: [u8], value: [u8]) needs { Sys } {
+    Sys.transaction_set(tr.raw, key, value)
+}
+
+pub fn Transaction.clear(tr: Transaction, key: [u8]) needs { Sys } {
+    Sys.transaction_clear(tr.raw, key)
+}
+
+/// Clear every key from `begin` (included) to `end` (excluded).
+pub fn Transaction.clear_range(tr: Transaction, begin: [u8], end: [u8]) needs { Sys } {
+    Sys.transaction_clear_range(tr.raw, begin, end)
+}
+
+pub fn Transaction.atomic_op(tr: Transaction, key: [u8], param: [u8], op: MutationType) needs { Sys } {
+    Sys.transaction_atomic_op(tr.raw, key, param, op.code())
+}
+
+pub fn Transaction.add_conflict_range(tr: Transaction, begin: [u8], end: [u8], kind: ConflictRangeType) needs { Sys } fails { Error } {
+    let code: i32 = match kind { .Read => 0, .Write => 1 }
+    check(Sys.transaction_add_conflict_range(tr.raw, begin, end, code))?
+}
+
+pub fn Transaction.watch(tr: Transaction, key: [u8]) -> UnitFuture needs { Sys } {
+    UnitFuture { raw: Sys.transaction_watch(tr.raw, key) }
+}
+
+/// The versionstamp the commit used. Ask before `commit`, wait after it.
+pub fn Transaction.get_versionstamp(tr: Transaction) -> KeyFuture needs { Sys } {
+    KeyFuture { raw: Sys.transaction_get_versionstamp(tr.raw) }
+}
+
+pub fn Transaction.get_approximate_size_future(tr: Transaction) -> I64Future needs { Sys } {
+    I64Future { raw: Sys.transaction_get_approximate_size(tr.raw) }
+}
+
+pub fn Transaction.commit_future(tr: Transaction) -> UnitFuture needs { Sys } {
+    UnitFuture { raw: Sys.transaction_commit(tr.raw) }
+}
+
+/// Commit, once, with no retry.
+pub fn Transaction.commit(tr: Transaction) needs { Sys } fails { Error } {
+    tr.commit_future().wait()?
+}
+
+/// The version the commit wrote at, after a successful `commit`.
+pub fn Transaction.get_committed_version(tr: Transaction) -> i64 needs { Sys } fails { Error } {
+    let v: i64 = 0
+    check(Sys.transaction_get_committed_version(tr.raw, mut v))?
+    v
+}
+
+pub fn Transaction.on_error_future(tr: Transaction, e: Error) -> UnitFuture needs { Sys } {
+    UnitFuture { raw: Sys.transaction_on_error(tr.raw, e.code) }
+}
+
+/// After `e`: wait the backoff and reset the transaction when `e` is retryable, or fail with
+/// `e` again.
+pub fn Transaction.on_error(tr: Transaction, e: Error) needs { Sys } fails { Error } {
+    tr.on_error_future(e).wait()?
+}

@@ -1,0 +1,9 @@
+/// `fdb.tuple`: the FoundationDB tuple layer and subspaces, in pure Blood (`namespace fdb.tuple`).
+///
+/// No FFI and no capabilities: it encodes and decodes bytes only.
+Package {
+    name: "fdb.tuple"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

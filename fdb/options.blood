@@ -1,0 +1,104 @@
+/// Codes from `fdb.options` that the client uses by name.
+namespace fdb
+
+/// How a range read sizes its pages (`FDBStreamingMode`).
+@derive(Copy, Eq)
+pub enum StreamingMode {
+    /// Everything at once, as fast as possible.
+    WantAll
+    /// Pages that grow as the iteration goes on (the default).
+    Iterator
+    /// Exactly `limit` rows in one page.
+    Exact
+    Small
+    Medium
+    Large
+    /// As much as the server can return in one go.
+    Serial
+}
+
+/// The C code of the mode.
+pub fn StreamingMode.code(m: StreamingMode) -> i32 {
+    match m {
+        .WantAll => -2,
+        .Iterator => -1,
+        .Exact => 0,
+        .Small => 1,
+        .Medium => 2,
+        .Large => 3,
+        .Serial => 4,
+    }
+}
+
+/// Atomic operations (`FDBMutationType`).
+@derive(Copy, Eq)
+pub enum MutationType {
+    /// Little-endian addition.
+    Add
+    BitAnd
+    BitOr
+    BitXor
+    AppendIfFits
+    Max
+    Min
+    SetVersionstampedKey
+    SetVersionstampedValue
+    ByteMin
+    ByteMax
+    CompareAndClear
+}
+
+/// The C code of the mutation.
+pub fn MutationType.code(m: MutationType) -> i32 {
+    match m {
+        .Add => 2,
+        .BitAnd => 6,
+        .BitOr => 7,
+        .BitXor => 8,
+        .AppendIfFits => 9,
+        .Max => 12,
+        .Min => 13,
+        .SetVersionstampedKey => 14,
+        .SetVersionstampedValue => 15,
+        .ByteMin => 16,
+        .ByteMax => 17,
+        .CompareAndClear => 20,
+    }
+}
+
+/// The mutation named as in `fdb.options` (`"ADD"`, `"BIT_XOR"`, ...), or `.None`.
+pub fn MutationType.from_name(name: str) -> Option<MutationType> {
+    match name {
+        "ADD" => .Some(.Add),
+        "AND" | "BIT_AND" => .Some(.BitAnd),
+        "OR" | "BIT_OR" => .Some(.BitOr),
+        "XOR" | "BIT_XOR" => .Some(.BitXor),
+        "APPEND_IF_FITS" => .Some(.AppendIfFits),
+        "MAX" => .Some(.Max),
+        "MIN" => .Some(.Min),
+        "SET_VERSIONSTAMPED_KEY" => .Some(.SetVersionstampedKey),
+        "SET_VERSIONSTAMPED_VALUE" => .Some(.SetVersionstampedValue),
+        "BYTE_MIN" => .Some(.ByteMin),
+        "BYTE_MAX" => .Some(.ByteMax),
+        "COMPARE_AND_CLEAR" => .Some(.CompareAndClear),
+        _ => .None,
+    }
+}
+
+/// Conflict range kinds (`FDBConflictRangeType`).
+@derive(Copy, Eq)
+pub enum ConflictRangeType {
+    Read
+    Write
+}
+
+/// A few transaction option codes (`FDBTransactionOption`).
+pub const TR_OPTION_CAUSAL_READ_RISKY: i32 = 20
+pub const TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE: i32 = 30
+pub const TR_OPTION_READ_YOUR_WRITES_DISABLE: i32 = 51
+pub const TR_OPTION_ACCESS_SYSTEM_KEYS: i32 = 301
+pub const TR_OPTION_READ_SYSTEM_KEYS: i32 = 302
+pub const TR_OPTION_TIMEOUT: i32 = 500
+pub const TR_OPTION_RETRY_LIMIT: i32 = 501
+pub const TR_OPTION_MAX_RETRY_DELAY: i32 = 502
+pub const TR_OPTION_SIZE_LIMIT: i32 = 503

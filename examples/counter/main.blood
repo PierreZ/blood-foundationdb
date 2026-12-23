@@ -1,0 +1,84 @@
+/// Eight tasks increment one counter at the same time, two ways:
+///
+/// - with a read-modify-write in `db.run`: the transactions conflict, and `run` retries the
+///   losers until every increment lands;
+/// - with the atomic `Add` mutation, which never conflicts.
+///
+/// Run it in the dev shell, with a cluster up: `blood run counter.main`.
+namespace counter
+
+priv const TASKS: u64 = 8
+priv const INCREMENTS: u64 = 25
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let report = try { count()? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn count() -> str needs { fdb.Sys, std.tasks.Tasks } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("counter")])
+    let by_read = space.pack([fdb.tuple.Element.str("read-modify-write")])
+    let by_add = space.pack([fdb.tuple.Element.str("atomic-add")])
+    db.write { mut tr =>
+        tr.clear(by_read.view_of())
+        tr.clear(by_add.view_of())
+    }?
+
+    // Each worker runs on a thread of the pool; `par_for` returns once all of them are done.
+    let workers: Vec<u64> = [i for i in 0..TASKS]
+    std.tasks.par_for(workers.view_of()) { _ =>
+        for _ in 0..INCREMENTS {
+            increment(db, by_read.view_of()) ?? ()
+            add_one(db, by_add.view_of()) ?? ()
+        }
+    }
+
+    let read = read_counter(db, by_read.view_of())?
+    let added = read_counter(db, by_add.view_of())?
+    "expected ${TASKS * INCREMENTS}\nread-modify-write: $read\natomic add: $added\n"
+}
+
+/// Read the counter and write it back plus one. Concurrent increments conflict; `run` retries.
+priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+    db.run { mut tr =>
+        try {
+            let n = decode(tr.get(key)?)
+            tr.set(key, encode(n + 1).view_of())
+        }
+    }?
+}
+
+/// Add one with an atomic mutation: no read, so no conflict.
+priv fn add_one(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+    db.write { mut tr => tr.atomic_op(key, encode(1).view_of(), .Add) }?
+}
+
+priv fn read_counter(db: fdb.Database, key: [u8]) -> u64 needs { fdb.Sys } fails { fdb.Error } {
+    let v = db.run { mut tr => try { tr.get(key)? } }?
+    decode(v)
+}
+
+/// The counter as 8 little-endian bytes, the layout the `Add` mutation uses.
+priv fn encode(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode(v: Option<Vec<u8>>) -> u64 {
+    let .Some(b) = v else { return 0 }
+    if b.len() != 8 { return 0 }
+    std.bytes.load_u64_le(b.view_of(), 0)
+}

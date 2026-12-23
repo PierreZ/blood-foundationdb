@@ -1,0 +1,414 @@
+// A thin C layer between Blood and libfdb_c.
+//
+// Blood passes handles as u64 and byte slices as (pointer, size_t). This file turns those into
+// the C API's pointer and int shapes, runs the network thread (fdb_run_network blocks, so it gets
+// a pthread of its own), and copies future results into buffers that Blood owns: the memory a
+// future hands out stays valid only while the future is alive, and Blood destroys futures itself.
+
+#define FDB_API_VERSION 740
+#include <foundationdb/fdb_c.h>
+
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+
+#define AS_DB(h) ((FDBDatabase*)(uintptr_t)(h))
+#define AS_TR(h) ((FDBTransaction*)(uintptr_t)(h))
+#define AS_F(h) ((FDBFuture*)(uintptr_t)(h))
+#define HANDLE(p) ((uint64_t)(uintptr_t)(p))
+
+// error_code_client_invalid_operation: an argument that the C API cannot take.
+#define ERR_CLIENT_INVALID_OPERATION 2000
+// error_code_api_version_unset and error_code_network_not_setup.
+#define ERR_NETWORK_NOT_SETUP 2008
+
+static int as_len(size_t n) {
+    return n > INT_MAX ? INT_MAX : (int)n;
+}
+
+// ---------------------------------------------------------------------------------------------
+// API version and network thread
+// ---------------------------------------------------------------------------------------------
+
+static pthread_mutex_t network_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t network_thread;
+// 0: not started, 1: running, 2: stopped (the C API cannot start the network again).
+static int network_state = 0;
+static int network_error = 0;
+
+static void* run_network(void* arg) {
+    (void)arg;
+    network_error = fdb_run_network();
+    return NULL;
+}
+
+int bfdb_get_max_api_version(void) {
+    return fdb_get_max_api_version();
+}
+
+// Select the API version, set up the network and run it on its own thread. Safe to call more
+// than once and from any thread: later calls return 0 once the network runs.
+int bfdb_boot(int api_version) {
+    int err = 0;
+    pthread_mutex_lock(&network_lock);
+    if (network_state == 1) {
+        goto out;
+    }
+    if (network_state == 2) {
+        err = ERR_NETWORK_NOT_SETUP;
+        goto out;
+    }
+    err = fdb_select_api_version(api_version);
+    if (err) {
+        goto out;
+    }
+    err = fdb_setup_network();
+    if (err) {
+        goto out;
+    }
+    if (pthread_create(&network_thread, NULL, run_network, NULL) != 0) {
+        err = ERR_CLIENT_INVALID_OPERATION;
+        goto out;
+    }
+    network_state = 1;
+out:
+    pthread_mutex_unlock(&network_lock);
+    return err;
+}
+
+// Stop the network and wait for its thread. Final for the process.
+int bfdb_stop(void) {
+    int err = 0;
+    pthread_mutex_lock(&network_lock);
+    if (network_state == 1) {
+        err = fdb_stop_network();
+        if (!err) {
+            pthread_join(network_thread, NULL);
+            err = network_error;
+        }
+        network_state = 2;
+    }
+    pthread_mutex_unlock(&network_lock);
+    return err;
+}
+
+int bfdb_network_set_option(int option, const uint8_t* value, size_t value_len) {
+    return fdb_network_set_option((FDBNetworkOption)option, value, as_len(value_len));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+// Copy the message of `code` into `out` and return its full length.
+size_t bfdb_error_message(int code, uint8_t* out, size_t cap) {
+    const char* msg = fdb_get_error(code);
+    size_t n = strlen(msg);
+    if (out != NULL && cap > 0) {
+        memcpy(out, msg, n < cap ? n : cap);
+    }
+    return n;
+}
+
+int bfdb_error_predicate(int predicate, int code) {
+    return fdb_error_predicate(predicate, code);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Database
+// ---------------------------------------------------------------------------------------------
+
+// Open the database of the cluster file at `path`, or of the default cluster file when `path`
+// is empty.
+int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db) {
+    char buf[4096];
+    const char* cpath = NULL;
+    FDBDatabase* db = NULL;
+    if (path_len > 0) {
+        if (path_len >= sizeof buf || memchr(path, 0, path_len) != NULL) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        memcpy(buf, path, path_len);
+        buf[path_len] = 0;
+        cpath = buf;
+    }
+    int err = fdb_create_database(cpath, &db);
+    *out_db = HANDLE(db);
+    return err;
+}
+
+void bfdb_database_destroy(uint64_t db) {
+    fdb_database_destroy(AS_DB(db));
+}
+
+int bfdb_database_set_option(uint64_t db, int option, const uint8_t* value, size_t value_len) {
+    return fdb_database_set_option(AS_DB(db), (FDBDatabaseOption)option, value, as_len(value_len));
+}
+
+int bfdb_database_create_transaction(uint64_t db, uint64_t* out_tr) {
+    FDBTransaction* tr = NULL;
+    int err = fdb_database_create_transaction(AS_DB(db), &tr);
+    *out_tr = HANDLE(tr);
+    return err;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transaction
+// ---------------------------------------------------------------------------------------------
+
+void bfdb_transaction_destroy(uint64_t tr) {
+    fdb_transaction_destroy(AS_TR(tr));
+}
+
+void bfdb_transaction_reset(uint64_t tr) {
+    fdb_transaction_reset(AS_TR(tr));
+}
+
+void bfdb_transaction_cancel(uint64_t tr) {
+    fdb_transaction_cancel(AS_TR(tr));
+}
+
+int bfdb_transaction_set_option(uint64_t tr, int option, const uint8_t* value, size_t value_len) {
+    return fdb_transaction_set_option(AS_TR(tr), (FDBTransactionOption)option, value, as_len(value_len));
+}
+
+void bfdb_transaction_set_read_version(uint64_t tr, int64_t version) {
+    fdb_transaction_set_read_version(AS_TR(tr), version);
+}
+
+uint64_t bfdb_transaction_get_read_version(uint64_t tr) {
+    return HANDLE(fdb_transaction_get_read_version(AS_TR(tr)));
+}
+
+uint64_t bfdb_transaction_get(uint64_t tr, const uint8_t* key, size_t key_len, int snapshot) {
+    return HANDLE(fdb_transaction_get(AS_TR(tr), key, as_len(key_len), snapshot));
+}
+
+uint64_t bfdb_transaction_get_key(uint64_t tr,
+                                  const uint8_t* key,
+                                  size_t key_len,
+                                  int or_equal,
+                                  int offset,
+                                  int snapshot) {
+    return HANDLE(fdb_transaction_get_key(AS_TR(tr), key, as_len(key_len), or_equal, offset, snapshot));
+}
+
+uint64_t bfdb_transaction_get_range(uint64_t tr,
+                                    const uint8_t* begin,
+                                    size_t begin_len,
+                                    int begin_or_equal,
+                                    int begin_offset,
+                                    const uint8_t* end,
+                                    size_t end_len,
+                                    int end_or_equal,
+                                    int end_offset,
+                                    int limit,
+                                    int target_bytes,
+                                    int mode,
+                                    int iteration,
+                                    int snapshot,
+                                    int reverse) {
+    return HANDLE(fdb_transaction_get_range(AS_TR(tr),
+                                            begin,
+                                            as_len(begin_len),
+                                            begin_or_equal,
+                                            begin_offset,
+                                            end,
+                                            as_len(end_len),
+                                            end_or_equal,
+                                            end_offset,
+                                            limit,
+                                            target_bytes,
+                                            (FDBStreamingMode)mode,
+                                            iteration,
+                                            snapshot,
+                                            reverse));
+}
+
+uint64_t bfdb_transaction_get_estimated_range_size_bytes(uint64_t tr,
+                                                         const uint8_t* begin,
+                                                         size_t begin_len,
+                                                         const uint8_t* end,
+                                                         size_t end_len) {
+    return HANDLE(fdb_transaction_get_estimated_range_size_bytes(
+        AS_TR(tr), begin, as_len(begin_len), end, as_len(end_len)));
+}
+
+void bfdb_transaction_set(uint64_t tr, const uint8_t* key, size_t key_len, const uint8_t* value, size_t value_len) {
+    fdb_transaction_set(AS_TR(tr), key, as_len(key_len), value, as_len(value_len));
+}
+
+void bfdb_transaction_clear(uint64_t tr, const uint8_t* key, size_t key_len) {
+    fdb_transaction_clear(AS_TR(tr), key, as_len(key_len));
+}
+
+void bfdb_transaction_clear_range(uint64_t tr, const uint8_t* begin, size_t begin_len, const uint8_t* end, size_t end_len) {
+    fdb_transaction_clear_range(AS_TR(tr), begin, as_len(begin_len), end, as_len(end_len));
+}
+
+void bfdb_transaction_atomic_op(uint64_t tr,
+                                const uint8_t* key,
+                                size_t key_len,
+                                const uint8_t* param,
+                                size_t param_len,
+                                int op) {
+    fdb_transaction_atomic_op(AS_TR(tr), key, as_len(key_len), param, as_len(param_len), (FDBMutationType)op);
+}
+
+uint64_t bfdb_transaction_commit(uint64_t tr) {
+    return HANDLE(fdb_transaction_commit(AS_TR(tr)));
+}
+
+int bfdb_transaction_get_committed_version(uint64_t tr, int64_t* out_version) {
+    return fdb_transaction_get_committed_version(AS_TR(tr), out_version);
+}
+
+uint64_t bfdb_transaction_get_versionstamp(uint64_t tr) {
+    return HANDLE(fdb_transaction_get_versionstamp(AS_TR(tr)));
+}
+
+uint64_t bfdb_transaction_get_approximate_size(uint64_t tr) {
+    return HANDLE(fdb_transaction_get_approximate_size(AS_TR(tr)));
+}
+
+uint64_t bfdb_transaction_watch(uint64_t tr, const uint8_t* key, size_t key_len) {
+    return HANDLE(fdb_transaction_watch(AS_TR(tr), key, as_len(key_len)));
+}
+
+uint64_t bfdb_transaction_on_error(uint64_t tr, int code) {
+    return HANDLE(fdb_transaction_on_error(AS_TR(tr), code));
+}
+
+int bfdb_transaction_add_conflict_range(uint64_t tr,
+                                        const uint8_t* begin,
+                                        size_t begin_len,
+                                        const uint8_t* end,
+                                        size_t end_len,
+                                        int type) {
+    return fdb_transaction_add_conflict_range(
+        AS_TR(tr), begin, as_len(begin_len), end, as_len(end_len), (FDBConflictRangeType)type);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Futures
+// ---------------------------------------------------------------------------------------------
+
+void bfdb_future_destroy(uint64_t f) {
+    fdb_future_destroy(AS_F(f));
+}
+
+void bfdb_future_cancel(uint64_t f) {
+    fdb_future_cancel(AS_F(f));
+}
+
+int bfdb_future_is_ready(uint64_t f) {
+    return fdb_future_is_ready(AS_F(f));
+}
+
+// Block the calling thread until the future is ready, then return its error (0 on success).
+int bfdb_future_wait(uint64_t f) {
+    int err = fdb_future_block_until_ready(AS_F(f));
+    if (err) {
+        return err;
+    }
+    return fdb_future_get_error(AS_F(f));
+}
+
+int bfdb_future_get_int64(uint64_t f, int64_t* out) {
+    return fdb_future_get_int64(AS_F(f), out);
+}
+
+// The value of a ready get: whether the key is present and the value's length.
+int bfdb_future_value_len(uint64_t f, int* out_present, size_t* out_len) {
+    fdb_bool_t present = 0;
+    const uint8_t* value = NULL;
+    int len = 0;
+    int err = fdb_future_get_value(AS_F(f), &present, &value, &len);
+    *out_present = present;
+    *out_len = (size_t)len;
+    return err;
+}
+
+int bfdb_future_value_copy(uint64_t f, uint8_t* out, size_t cap) {
+    fdb_bool_t present = 0;
+    const uint8_t* value = NULL;
+    int len = 0;
+    int err = fdb_future_get_value(AS_F(f), &present, &value, &len);
+    if (!err && present && len > 0) {
+        memcpy(out, value, (size_t)len < cap ? (size_t)len : cap);
+    }
+    return err;
+}
+
+int bfdb_future_key_len(uint64_t f, size_t* out_len) {
+    const uint8_t* key = NULL;
+    int len = 0;
+    int err = fdb_future_get_key(AS_F(f), &key, &len);
+    *out_len = (size_t)len;
+    return err;
+}
+
+int bfdb_future_key_copy(uint64_t f, uint8_t* out, size_t cap) {
+    const uint8_t* key = NULL;
+    int len = 0;
+    int err = fdb_future_get_key(AS_F(f), &key, &len);
+    if (!err && len > 0) {
+        memcpy(out, key, (size_t)len < cap ? (size_t)len : cap);
+    }
+    return err;
+}
+
+// The key-value array of a ready get_range: its count, whether more rows remain, and the size of
+// its encoding by bfdb_future_kv_copy.
+int bfdb_future_kv_size(uint64_t f, int* out_count, int* out_more, size_t* out_bytes) {
+    const FDBKeyValue* kv = NULL;
+    int count = 0;
+    fdb_bool_t more = 0;
+    int err = fdb_future_get_keyvalue_array(AS_F(f), &kv, &count, &more);
+    size_t bytes = 0;
+    if (!err) {
+        for (int i = 0; i < count; i++) {
+            bytes += 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+        }
+    }
+    *out_count = count;
+    *out_more = more;
+    *out_bytes = bytes;
+    return err;
+}
+
+static uint8_t* put_u32_le(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+    return p + 4;
+}
+
+// Encode the key-value array as, for each row, u32 LE key length, key, u32 LE value length,
+// value. `cap` must be at least the size bfdb_future_kv_size gave.
+int bfdb_future_kv_copy(uint64_t f, uint8_t* out, size_t cap) {
+    const FDBKeyValue* kv = NULL;
+    int count = 0;
+    fdb_bool_t more = 0;
+    int err = fdb_future_get_keyvalue_array(AS_F(f), &kv, &count, &more);
+    if (err) {
+        return err;
+    }
+    uint8_t* p = out;
+    uint8_t* end = out + cap;
+    for (int i = 0; i < count; i++) {
+        size_t need = 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+        if ((size_t)(end - p) < need) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        p = put_u32_le(p, (uint32_t)kv[i].key_length);
+        memcpy(p, kv[i].key, (size_t)kv[i].key_length);
+        p += kv[i].key_length;
+        p = put_u32_le(p, (uint32_t)kv[i].value_length);
+        memcpy(p, kv[i].value, (size_t)kv[i].value_length);
+        p += kv[i].value_length;
+    }
+    return 0;
+}

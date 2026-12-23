@@ -1,0 +1,11 @@
+/// Store rows under tuple keys and scan them.
+Package {
+    name: "scan"
+    version: "0.1.0"
+    src: "."
+    entry: "scan.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}

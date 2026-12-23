@@ -1,0 +1,137 @@
+namespace fdb
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// A subspace for one test, cleared before it starts.
+priv fn fresh(db: Database, name: str) -> fdb.tuple.Subspace needs { Sys } fails { Error } {
+    let s = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str(name)])
+    let (b, e) = s.range([])
+    db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
+    s
+}
+
+test "set then get in one transaction" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "set-get")?
+        let k = s.pack([fdb.tuple.Element.str("a")])
+        let got = db.run { mut tr =>
+            try {
+                tr.set(k.view_of(), bytes("1").view_of())
+                tr.get(k.view_of())?
+            }
+        }?
+        assert got == .Some(bytes("1"))
+        let absent = db.run { mut tr => try { tr.get(s.pack([.Int(404)]).view_of())? } }?
+        assert absent.is_none()
+    }
+}
+
+test "range reads page through every row in order" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "range")?
+        db.write { mut tr =>
+            for i in 0..500 {
+                let i64v: i64 = i.to_i64()
+                tr.set(s.pack([.Int(i64v)]).view_of(), bytes("v$i").view_of())
+            }
+        }?
+        let (b, e) = s.range([])
+        let rows = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions {})? } }?
+        assert rows.len() == 500
+        assert s.unpack(rows[499].key.view_of())? == [.Int(499)]
+        let last3 = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: 3, reverse: true })? } }?
+        assert last3.len() == 3
+        assert last3[0].value == bytes("v499")
+        assert last3[2].value == bytes("v497")
+    }
+}
+
+test "atomic add and clear" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "atomic")?
+        let k = s.pack([fdb.tuple.Element.str("counter")])
+        let one: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 0]
+        for _ in 0..5 {
+            db.write { mut tr => tr.atomic_op(k.view_of(), one.view_of(), .Add) }?
+        }
+        let v = db.run { mut tr => try { tr.get(k.view_of())? } }?
+        assert v == .Some([5u8, 0, 0, 0, 0, 0, 0, 0])
+        db.write { mut tr => tr.clear(k.view_of()) }?
+        assert db.run { mut tr => try { tr.get(k.view_of())? } }?.is_none()
+    }
+}
+
+test "a conflicting commit fails with not_committed and run retries it" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "conflict")?
+        let k = s.pack([fdb.tuple.Element.str("k")])
+        let a = db.create_transaction()?
+        defer a.close()
+        let b = db.create_transaction()?
+        defer b.close()
+        let _ = a.get(k.view_of())?
+        a.set(k.view_of(), bytes("a").view_of())
+        let _ = b.get(k.view_of())?
+        b.set(k.view_of(), bytes("b").view_of())
+        b.commit()?
+        let failed = try a.commit()
+        assert failed.err() == .Some(Error { code: NOT_COMMITTED })
+        assert Error { code: NOT_COMMITTED }.is_retryable()
+        assert Error { code: NOT_COMMITTED }.message() == "Transaction not committed due to conflict with another transaction"
+
+        let attempts: u64 = 0
+        let seen = db.run { mut tr =>
+            attempts += 1
+            try {
+                let v = tr.get(k.view_of())?
+                if attempts == 1 {
+                    // Another writer commits after this read: this attempt must conflict.
+                    db.write { mut other => other.set(k.view_of(), bytes("c").view_of()) }?
+                }
+                tr.set(k.view_of(), bytes("d").view_of())
+                v
+            }
+        }?
+        assert attempts == 2
+        assert seen == .Some(bytes("c"))
+    }
+}
+
+test "get_key and versionstamps" {
+    provide { Sys } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "keys")?
+        db.write { mut tr =>
+            tr.set(s.pack([.Int(1)]).view_of(), [])
+            tr.set(s.pack([.Int(2)]).view_of(), [])
+        }?
+        let k = db.run { mut tr => try { tr.get_key(KeySelector.first_greater_than(s.pack([.Int(1)]).view_of()), false)? } }?
+        assert k == s.pack([.Int(2)])
+
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let param = fdb.tuple.pack_with_versionstamp(s.prefix.view_of(), [fdb.tuple.Element.Versionstamp(fdb.tuple.Versionstamp.incomplete(0))]) catch {
+            fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION },
+        }
+        tr.atomic_op(param.view_of(), bytes("stamped").view_of(), .SetVersionstampedKey)
+        let stamp = tr.get_versionstamp()
+        let committed = try tr.commit()
+        if committed is .Err(e) {
+            // A linear future must be consumed on every path, failures included.
+            stamp.cancel()
+            fail e
+        }
+        let vs = stamp.wait()?
+        assert vs.len() == 10
+        assert tr.get_committed_version()? > 0
+    }
+}

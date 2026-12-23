@@ -1,0 +1,124 @@
+namespace fdb.tuple
+
+/// Lower-case hex of `b`.
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let s: str = ""
+    for c in b {
+        let hi = (c >> 4).to_u64()
+        let lo = (c & 0x0f).to_u64()
+        s.push(digits[hi..hi + 1])
+        s.push(digits[lo..lo + 1])
+    }
+    s
+}
+
+/// Packs `t` to `want` (hex, from the Python binding) and unpacks it back to `t`.
+priv fn round_trip(t: Vec<Element>, want: str) -> bool {
+    let b = pack(t.view_of())
+    if hex(b.view_of()) != want { return false }
+    let back = unpack(b.view_of()) catch { Error { .. } => return false }
+    back == t
+}
+
+test "packs like the Python binding" {
+    assert round_trip([], "")
+    assert round_trip([.Nil], "00")
+    assert round_trip([Element.bytes(std.bytes.of_str("foo\u{0}bar").view_of())], "01666f6f00ff62617200")
+    assert round_trip([Element.str("héllo")], "0268c3a96c6c6f00")
+    assert round_trip([.Bool(true), .Bool(false)], "2726")
+    assert round_trip([.Nested([.Int(1), .Nil, .Nested([Element.bytes([])])]), .Nil], "05150100ff050100000000")
+    assert round_trip([Element.str("a"), .Int(1), Element.bytes(std.bytes.of_str("b").view_of())], "0261001501016200")
+}
+
+test "packs integers like the Python binding" {
+    assert round_trip([.Int(0)], "14")
+    assert round_trip([.Int(1)], "1501")
+    assert round_trip([.Int(-1)], "13fe")
+    assert round_trip([.Int(255)], "15ff")
+    assert round_trip([.Int(256)], "160100")
+    assert round_trip([.Int(-255)], "1300")
+    assert round_trip([.Int(-256)], "12feff")
+    assert round_trip([.Int(std.i64.MAX)], "1c7fffffffffffffff")
+    assert round_trip([.Int(std.i64.MIN)], "0c7fffffffffffffff")
+    assert round_trip([.UInt(9223372036854775808)], "1c8000000000000000")
+    assert round_trip([.UInt(18446744073709551614)], "1cfffffffffffffffe")
+    assert round_trip([.UInt(std.u64.MAX)], "1d08ffffffffffffffff")
+    // -2^63 - 1, -(2^64 - 2), -(2^64 - 1), -2^64
+    assert round_trip([.NegInt(9223372036854775808)], "0c7ffffffffffffffe")
+    assert round_trip([.NegInt(18446744073709551613)], "0c0000000000000001")
+    assert round_trip([.NegInt(18446744073709551614)], "0bf70000000000000000")
+    assert round_trip([.NegInt(std.u64.MAX)], "0bf6feffffffffffffffff")
+}
+
+test "packs floats like the Python binding" {
+    assert round_trip([Element.float(1.5)], "20bfc00000")
+    assert round_trip([Element.double(-0.0)], "217fffffffffffffff")
+    assert round_trip([Element.double(3.25)], "21c00a000000000000")
+    assert round_trip([Element.double(-3.25)], "213ff5ffffffffffff")
+}
+
+test "packs uuids" {
+    let u: Vec<u8> = []
+    for i in 0..16 { u.push(i.to_u8()) }
+    assert round_trip([.Uuid(u)], "30000102030405060708090a0b0c0d0e0f")
+}
+
+test "rejects malformed tuples" {
+    let bad: Vec<u8> = [0x01, 0x61]
+    let r = try unpack(bad.view_of())
+    assert r.is_err()
+    let unknown: Vec<u8> = [0x99]
+    assert (try unpack(unknown.view_of())).is_err()
+}
+
+test "pack_with_versionstamp needs exactly one incomplete stamp" {
+    let none = try pack_with_versionstamp([], [.Int(1)])
+    assert none.is_err()
+    let two = try pack_with_versionstamp([], [.Versionstamp(Versionstamp.incomplete(0)), .Versionstamp(Versionstamp.incomplete(1))])
+    assert two.is_err()
+    let one = pack_with_versionstamp([0x41], [.Int(1), .Versionstamp(Versionstamp.incomplete(7))])?
+    // 'A', int 1, the stamp at offset 4, then the offset as u32 LE.
+    assert hex(one.view_of()) == "41150133ffffffffffffffffffff000704000000"
+}
+
+test "subspaces keep their prefix" {
+    let s = Subspace.from_tuple([Element.str("app")])
+    let k = s.pack([.Int(5)])
+    assert s.contains(k.view_of())
+    assert s.unpack(k.view_of())? == [.Int(5)]
+    let (b, e) = s.range([])
+    assert hex(b.view_of()) == "026170700000"
+    assert hex(e.view_of()) == "0261707000ff"
+}
+
+test "nested versionstamps count too" {
+    let nested = try pack_with_versionstamp([], [.Versionstamp(Versionstamp.incomplete(0)), .Nested([.Versionstamp(Versionstamp.incomplete(1))])])
+    assert nested.is_err()
+    let inner = pack_with_versionstamp([], [.Nested([.Int(1), .Versionstamp(Versionstamp.incomplete(2))])])?
+    // 05, int 1, 33, then the stamp at offset 4.
+    assert hex(inner.view_of()) == "05150133ffffffffffffffffffff00020004000000"
+}
+
+test "unpack refuses deep nesting instead of trapping" {
+    let deep: Vec<u8> = Vec.filled(200, 0x05u8)
+    assert (try unpack(deep.view_of())).is_err()
+}
+
+test "unpack(pack(t)) == t for generated tuples" (seed: u64, mut tape: std.Tape) {
+    let t: Vec<Element> = []
+    for _ in 0..tape.pick(8) {
+        let e: Element = match tape.pick(7) {
+            0 => .Nil,
+            1 => .Int(tape.draw<i64>()),
+            2 => .UInt(tape.draw<u64>() | 0x8000000000000000),
+            3 => .NegInt(tape.draw<u64>() | 0x8000000000000000),
+            4 => .Double(tape.draw<u64>()),
+            5 => .Bytes([tape.draw<u8>(), 0, tape.draw<u8>()]),
+            _ => .Nested([.Nil, .Bool(tape.pick(2) == 0)]),
+        }
+        t.push(e)
+    }
+    let back = unpack(pack(t.view_of()).view_of())?
+    assert back == t
+}

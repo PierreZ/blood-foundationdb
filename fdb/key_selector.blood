@@ -1,0 +1,34 @@
+/// Key selectors.
+namespace fdb
+
+/// A key selector: the key at `offset` from the last key `<` (or `<=`, with `or_equal`) `key`.
+pub struct KeySelector {
+    pub key: Vec<u8>
+    pub or_equal: bool = false
+    pub offset: i32 = 0
+}
+
+/// The last key less than `key`.
+pub fn KeySelector.last_less_than(key: [u8]) -> KeySelector {
+    KeySelector { key: key.to_vec(), or_equal: false, offset: 0 }
+}
+
+/// The last key less than or equal to `key`.
+pub fn KeySelector.last_less_or_equal(key: [u8]) -> KeySelector {
+    KeySelector { key: key.to_vec(), or_equal: true, offset: 0 }
+}
+
+/// The first key greater than `key`.
+pub fn KeySelector.first_greater_than(key: [u8]) -> KeySelector {
+    KeySelector { key: key.to_vec(), or_equal: true, offset: 1 }
+}
+
+/// The first key greater than or equal to `key`.
+pub fn KeySelector.first_greater_or_equal(key: [u8]) -> KeySelector {
+    KeySelector { key: key.to_vec(), or_equal: false, offset: 1 }
+}
+
+/// The same selector moved by `delta` keys.
+pub fn KeySelector.add(s: KeySelector, delta: i32) -> KeySelector {
+    KeySelector { key: s.key.clone(), or_equal: s.or_equal, offset: s.offset + delta }
+}

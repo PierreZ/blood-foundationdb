@@ -1,0 +1,69 @@
+/// Raw bindings to `libfdb_c`, through `c/fdb_blood.c`.
+///
+/// Handles are `u64`, byte slices travel as `(pointer, size_t)`. Every op is `priv`: the rest of
+/// the package wraps them in `Database`, `Transaction` and the future helpers.
+namespace fdb
+
+/// The C API. Wire `provide { fdb.Sys }` at a program's root or in a test.
+pub shareable extern service Sys {
+    priv fn get_max_api_version() -> i32 = "bfdb_get_max_api_version";
+    priv fn boot(api_version: i32) -> i32 = "bfdb_boot";
+    priv fn stop() -> i32 = "bfdb_stop";
+    priv fn network_set_option(option: i32, value: [u8]) -> i32 = "bfdb_network_set_option";
+
+    priv fn error_message(code: i32, mut out: [u8]) -> u64 = "bfdb_error_message";
+    priv fn error_predicate(predicate: i32, code: i32) -> i32 = "bfdb_error_predicate";
+
+    priv fn create_database(path: [u8], mut out_db: u64) -> i32 = "bfdb_create_database";
+    priv fn database_destroy(db: u64) = "bfdb_database_destroy";
+    priv fn database_set_option(db: u64, option: i32, value: [u8]) -> i32 = "bfdb_database_set_option";
+    priv fn database_create_transaction(db: u64, mut out_tr: u64) -> i32 = "bfdb_database_create_transaction";
+
+    priv fn transaction_destroy(tr: u64) = "bfdb_transaction_destroy";
+    priv fn transaction_reset(tr: u64) = "bfdb_transaction_reset";
+    priv fn transaction_cancel(tr: u64) = "bfdb_transaction_cancel";
+    priv fn transaction_set_option(tr: u64, option: i32, value: [u8]) -> i32 = "bfdb_transaction_set_option";
+    priv fn transaction_set_read_version(tr: u64, version: i64) = "bfdb_transaction_set_read_version";
+    priv fn transaction_get_read_version(tr: u64) -> u64 = "bfdb_transaction_get_read_version";
+    priv fn transaction_get(tr: u64, key: [u8], snapshot: i32) -> u64 = "bfdb_transaction_get";
+    priv fn transaction_get_key(tr: u64, key: [u8], or_equal: i32, offset: i32, snapshot: i32) -> u64 = "bfdb_transaction_get_key";
+    priv fn transaction_get_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: i32,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: i32,
+        end_offset: i32,
+        limit: i32,
+        target_bytes: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: i32,
+        reverse: i32,
+    ) -> u64 = "bfdb_transaction_get_range";
+    priv fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 = "bfdb_transaction_get_estimated_range_size_bytes";
+    priv fn transaction_set(tr: u64, key: [u8], value: [u8]) = "bfdb_transaction_set";
+    priv fn transaction_clear(tr: u64, key: [u8]) = "bfdb_transaction_clear";
+    priv fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) = "bfdb_transaction_clear_range";
+    priv fn transaction_atomic_op(tr: u64, key: [u8], param: [u8], op: i32) = "bfdb_transaction_atomic_op";
+    priv fn transaction_commit(tr: u64) -> u64 = "bfdb_transaction_commit";
+    priv fn transaction_get_committed_version(tr: u64, mut out_version: i64) -> i32 = "bfdb_transaction_get_committed_version";
+    priv fn transaction_get_versionstamp(tr: u64) -> u64 = "bfdb_transaction_get_versionstamp";
+    priv fn transaction_get_approximate_size(tr: u64) -> u64 = "bfdb_transaction_get_approximate_size";
+    priv fn transaction_watch(tr: u64, key: [u8]) -> u64 = "bfdb_transaction_watch";
+    priv fn transaction_on_error(tr: u64, code: i32) -> u64 = "bfdb_transaction_on_error";
+    priv fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) -> i32 = "bfdb_transaction_add_conflict_range";
+
+    priv fn future_destroy(f: u64) = "bfdb_future_destroy";
+    priv fn future_cancel(f: u64) = "bfdb_future_cancel";
+    priv fn future_is_ready(f: u64) -> i32 = "bfdb_future_is_ready";
+    priv fn future_wait(f: u64) -> i32 = "bfdb_future_wait";
+    priv fn future_get_int64(f: u64, mut out: i64) -> i32 = "bfdb_future_get_int64";
+    priv fn future_value_len(f: u64, mut out_present: i32, mut out_len: u64) -> i32 = "bfdb_future_value_len";
+    priv fn future_value_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_value_copy";
+    priv fn future_key_len(f: u64, mut out_len: u64) -> i32 = "bfdb_future_key_len";
+    priv fn future_key_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_key_copy";
+    priv fn future_kv_size(f: u64, mut out_count: i32, mut out_more: i32, mut out_bytes: u64) -> i32 = "bfdb_future_kv_size";
+    priv fn future_kv_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_kv_copy";
+}

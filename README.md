@@ -24,6 +24,62 @@ configuration) to use it.
 In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS) point at
 `libfdb_c`, so Blood can link it and the programs it builds can load it.
 
+## Layout
+
+| Path | Package | What |
+|---|---|---|
+| `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors. Links `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread. |
+| `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
+| `examples/` | `hello`, `counter`, `scan` | Small programs that show the client. |
+
+## A first program
+
+```rust
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys } {
+        let greeting = try { greet()? } catch { fdb.Error { code } => return 1 }
+        std.sys.Stdio.write_out("$greeting\n") ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
+    let db = fdb.Database.open_default()?
+    defer db.close()
+    let key = std.bytes.of_str("hello")
+    let value = db.run { mut tr =>
+        try {
+            tr.set(key.view_of(), std.bytes.of_str("world").view_of())
+            tr.get(key.view_of())?
+        }
+    }?
+    if value is .Some(v) { std.text.from_utf8_lossy(v.view_of()) } else { "no value" }
+}
+```
+
+`db.run` retries the closure and the commit on retryable errors. The closure returns a `Result`
+(`try { ... }`), because Blood cannot forward a callback's failures to a concrete `fails` row and
+`run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
+body that only writes.
+
+`Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
+closed, waited on or cancelled, on every path.
+
+## Running the tests and examples
+
+In the dev shell, start a throwaway cluster, then test and run:
+
+```sh
+eval "$(scripts/start-fdb.sh)"   # writes .fdb/fdb.cluster and exports FDB_CLUSTER_FILE
+blood test
+blood run hello.main
+blood run counter.main
+blood run scan.main
+```
+
+The tuple tests need no cluster.
+
 ## Roadmap
 
 See [the roadmap issue](https://github.com/PierreZ/blood-foundationdb/issues/10).
