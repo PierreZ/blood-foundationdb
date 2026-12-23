@@ -1,0 +1,356 @@
+/// The model of the callback handoff that `fdb/future.blood` describes ("Waiting through a
+/// callback"): a Blood task waits for a FoundationDB future through `fdb_future_set_callback`
+/// instead of `fdb_future_block_until_ready`, so a timeout or a lost `race` can cancel the wait.
+///
+/// Actors: one or two waiters (each with its own future and handoff), the network thread, which
+/// completes futures and runs their callbacks one at a time, and one canceller per waiter (its
+/// `CancelToken`). `verify.spec` explores every interleaving. Each hazard has a planted bug that
+/// the mutation gate must catch: a check that was never seen failing proves nothing.
+///
+/// What the model takes from libfdb_c (`ThreadSingleAssignmentVarBase` in
+/// `flow/include/flow/ThreadHelper.h`, `bindings/c/fdb_c.cpp`):
+/// - a callback runs at most once, when the future becomes ready (value or error);
+/// - `fdb_future_set_callback` on a ready future runs the callback at once, on the calling
+///   thread (the docs only say "may"; the model also explores the deferred case);
+/// - `fdb_future_cancel` and `fdb_future_destroy` of a future that is not ready do not make it
+///   ready: they post the cancellation to the network thread, which later sets
+///   `operation_cancelled` and runs the callback. On a ready future they change nothing;
+/// - a watch never becomes ready on its own in a model run: only its cancellation ends it.
+namespace fdb.future_model
+
+/// Where a waiter is in `wait` (see the steps in `fdb/future.blood`).
+@derive(Eq, Ord, Hash, Copy)
+priv enum Waiter { Check, Register, Park, Asleep, Read, Destroy, Release, Done }
+
+/// The planted bugs, one per hazard.
+@derive(Eq, Ord, Hash, Copy)
+priv enum Bug {
+    None,
+    /// The wake is lost when it comes before the park (an edge-triggered or predicate-less wake).
+    ForgetfulWake,
+    /// The waiter frees the handoff when it is cancelled, while the callback may still run.
+    FreeOnCancel,
+    /// The waiter reads the result once it has called `fdb_future_cancel`, as if that made the
+    /// future ready.
+    ReadOnCancel,
+    /// The waiter ignores its cancel token and parks again (a wait with a timeout but no token).
+    IgnoreCancel,
+    /// The shim keeps one global handoff slot instead of passing the handoff as the callback's
+    /// parameter.
+    SharedSlot,
+    /// The callback signals but never drops its reference.
+    LeakOnFire,
+    /// The callback frees the handoff instead of dropping its reference.
+    CallbackFrees,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Act { Waiter(u8), Abort(u8), Resolve(u8), Fire(u8), Cancel(u8), Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Pred { Cancelled(u8), Finished(u8), AllDone }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Law { Waiter0, Waiter1, Network }
+
+/// One waiter, its future and its handoff.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Side {
+    priv waiter: Waiter
+    /// The future has its value or its error (`operation_cancelled` included).
+    priv ready: bool
+    /// A callback is set on the future.
+    priv callback: bool
+    /// The callback has run.
+    priv fired: bool
+    /// A cancellation is posted to the network thread (`fdb_future_cancel` or `_destroy`).
+    priv cancel_posted: bool
+    /// The canceller has cancelled the waiter's token.
+    priv cancelled: bool
+    /// The waiter left the park because of its token.
+    priv aborted: bool
+    /// The handoff exists (allocated by `bfdb_future_wait_start`).
+    priv handoff: bool
+    /// References to the handoff: one for the waiter, one for the callback.
+    priv refs: u8
+    priv freed: bool
+    /// The wake signal is set (it stays set until the handoff is freed).
+    priv signaled: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct State {
+    priv a: Side
+    priv b: Side
+    /// The waiter that registered last (only `Bug.SharedSlot` reads it).
+    priv slot: u8
+    priv after_free: bool
+    priv double_free: bool
+}
+
+@derive(Copy)
+priv struct FutureModel {
+    priv bug: Bug
+    /// Waiters, 1 or 2.
+    priv waiters: u8
+    /// The canceller may cancel each waiter.
+    priv cancels: bool
+    /// The futures are watches: ready only once cancelled.
+    priv watch: bool
+    /// `fdb_future_set_callback` runs the callback at once on a ready future.
+    priv inline: bool
+}
+
+priv fn side(s: State, i: u8) -> Side { if i == 0 { s.a } else { s.b } }
+
+priv fn with_side(s: State, i: u8, v: Side) -> State {
+    let n = s
+    if i == 0 { n.a = v } else { n.b = v }
+    n
+}
+
+priv fn fresh_side(waiter: Waiter) -> Side {
+    Side { waiter, ready: false, callback: false, fired: false, cancel_posted: false, cancelled: false, aborted: false, handoff: false, refs: 0, freed: false, signaled: false }
+}
+
+/// Drop one reference to handoff `j`; the last one frees it.
+priv fn release(s: State, j: u8) -> State {
+    let h = side(s, j)
+    if h.freed || h.refs == 0 {
+        let n = s
+        n.double_free = true
+        return n
+    }
+    h.refs = h.refs - 1
+    if h.refs == 0 { h.freed = true }
+    with_side(s, j, h)
+}
+
+/// The callback of future `i` runs (on the network thread, or inline in `set_callback`).
+priv fn fire(m: FutureModel, s: State, i: u8) -> State {
+    let f = side(s, i)
+    f.fired = true
+    let n = with_side(s, i, f)
+    let t = if m.bug is .SharedSlot { s.slot } else { i }
+    let h = side(n, t)
+    if h.freed {
+        n.after_free = true
+        return n
+    }
+    if !(m.bug is .ForgetfulWake) || h.waiter is .Asleep { h.signaled = true }
+    if m.bug is .CallbackFrees {
+        h.freed = true
+        return with_side(n, t, h)
+    }
+    n = with_side(n, t, h)
+    if m.bug is .LeakOnFire { return n }
+    release(n, t)
+}
+
+priv fn step_waiter(m: FutureModel, s: State, i: u8) -> Option<State> {
+    let w = side(s, i)
+    match w.waiter {
+        // `fdb_future_is_ready`: a ready future is read at once, with no handoff.
+        .Check => w.waiter = if w.ready { .Read } else { .Register },
+        .Register => {
+            w.handoff = true
+            w.refs = 2
+            w.callback = true
+            let n = with_side(s, i, w)
+            n.slot = i
+            // The inline callback runs inside `set_callback`, before the waiter parks.
+            if w.ready && m.inline { n = fire(m, n, i) }
+            let p = side(n, i)
+            p.waiter = .Park
+            return .Some(with_side(n, i, p))
+        },
+        // The wait checks the signal, then sleeps until it is set.
+        .Park => w.waiter = if w.signaled { .Read } else { .Asleep },
+        .Asleep => {
+            if !w.signaled { return .None }
+            w.waiter = .Read
+        },
+        .Read => w.waiter = .Destroy,
+        .Destroy => {
+            if !w.ready { w.cancel_posted = true }
+            w.waiter = if w.handoff { .Release } else { .Done }
+        },
+        .Release => {
+            if m.bug is .FreeOnCancel && w.aborted {
+                w.freed = true
+                w.waiter = .Done
+                return .Some(with_side(s, i, w))
+            }
+            w.waiter = .Done
+            return .Some(release(with_side(s, i, w), i))
+        },
+        .Done => return .None,
+    }
+    .Some(with_side(s, i, w))
+}
+
+/// The park returns because the waiter's token was cancelled.
+priv fn step_abort(m: FutureModel, s: State, i: u8) -> Option<State> {
+    let w = side(s, i)
+    if !(w.waiter is .Park || w.waiter is .Asleep) || !w.cancelled { return .None }
+    match m.bug {
+        .IgnoreCancel => return .Some(s),
+        .ReadOnCancel => {
+            w.cancel_posted = true
+            w.waiter = .Read
+        },
+        _ => w.waiter = .Destroy,
+    }
+    w.aborted = true
+    .Some(with_side(s, i, w))
+}
+
+/// The network thread completes future `i`: with its value, or with `operation_cancelled` once a
+/// cancellation is posted.
+priv fn step_resolve(m: FutureModel, s: State, i: u8) -> Option<State> {
+    let f = side(s, i)
+    if f.ready || !(f.cancel_posted || !m.watch) { return .None }
+    f.ready = true
+    .Some(with_side(s, i, f))
+}
+
+priv fn step_fire(m: FutureModel, s: State, i: u8) -> Option<State> {
+    let f = side(s, i)
+    if !f.ready || !f.callback || f.fired { return .None }
+    .Some(fire(m, s, i))
+}
+
+priv fn step_cancel(m: FutureModel, s: State, i: u8) -> Option<State> {
+    let w = side(s, i)
+    if !m.cancels || w.cancelled || w.waiter is .Done { return .None }
+    w.cancelled = true
+    .Some(with_side(s, i, w))
+}
+
+priv fn all_done(s: State) -> bool { s.a.waiter is .Done && s.b.waiter is .Done }
+
+/// Nothing is left for the network thread.
+priv fn quiet(m: FutureModel, s: State) -> bool {
+    for i in 0..2 {
+        if step_resolve(m, s, i.to_u8()) is .Some(_) || step_fire(m, s, i.to_u8()) is .Some(_) { return false }
+    }
+    true
+}
+
+priv fn step(m: FutureModel, s: State, a: Act) -> Option<State> {
+    match a {
+        .Waiter(i) => step_waiter(m, s, i),
+        .Abort(i) => step_abort(m, s, i),
+        .Resolve(i) => step_resolve(m, s, i),
+        .Fire(i) => step_fire(m, s, i),
+        .Cancel(i) => step_cancel(m, s, i),
+        .Idle => if all_done(s) && quiet(m, s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<State, Act> for FutureModel {
+    fn init(m: Self, mut out: Vec<State>) {
+        let b = if m.waiters == 2 { fresh_side(.Check) } else { fresh_side(.Done) }
+        out.push(State { a: fresh_side(.Check), b, slot: 0, after_free: false, double_free: false })
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for k in 0..2 {
+            let i = k.to_u8()
+            for a in [Act.Waiter(i), Act.Abort(i), Act.Resolve(i), Act.Fire(i), Act.Cancel(i)] {
+                if step(m, s, a) is .Some(_) { out.push(a) }
+            }
+        }
+        if out.len() == 0 && all_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { step(m, s, a) }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.after_free { broken.push(verify.FailureId.invariant("callback", verify.FailureKind.Custom("after-free"))) }
+        if s.double_free { broken.push(verify.FailureId.invariant("release", verify.FailureKind.Custom("double-free"))) }
+        for k in 0..2 {
+            let w = side(s, k.to_u8())
+            if w.waiter is .Read && !w.ready { broken.push(verify.FailureId.invariant("read", verify.FailureKind.Custom("not-ready"))) }
+            if all_done(s) && quiet(m, s) && w.handoff && !w.freed {
+                broken.push(verify.FailureId.invariant("handoff", verify.FailureKind.Custom("leak")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<State, Act, Pred, Law> for FutureModel {
+    fn holds(_m: Self, p: Pred, s: State) -> bool {
+        match p {
+            .Cancelled(i) => side(s, i).cancelled,
+            .Finished(i) => side(s, i).waiter is .Done,
+            .AllDone => all_done(s),
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Waiter(i) => if i == 0 { .Some(.Waiter0) } else { .Some(.Waiter1) },
+            .Abort(i) => if i == 0 { .Some(.Waiter0) } else { .Some(.Waiter1) },
+            .Resolve(_) => .Some(.Network),
+            .Fire(_) => .Some(.Network),
+            .Cancel(_) => .None,
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            .Waiter0 => 0,
+            .Waiter1 => 1,
+            .Network => 2,
+        }
+    }
+    fn properties(m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        // A cancelled waiter always finishes, even when its future never fires (a watch).
+        for k in 0..m.waiters.to_u64() {
+            let i = k.to_u8()
+            props.push(.LeadsTo { trigger: .Cancelled(i), response: .Finished(i) })
+        }
+        if !m.watch { props.push(.Eventually { pred: .AllDone }) }
+        fair.push(.Weak { law: .Waiter0 })
+        fair.push(.Weak { law: .Waiter1 })
+        fair.push(.Weak { law: .Network })
+    }
+}
+
+priv fn model(bug: Bug, waiters: u8, cancels: bool, watch: bool, inline: bool) -> FutureModel {
+    FutureModel { bug, waiters, cancels, watch, inline }
+}
+
+priv fn spec(m: FutureModel) -> verify.Spec<FutureModel, State, Act, verify.Exact<FutureModel, State>> {
+    verify.spec<FutureModel, State, Act>(m)
+}
+
+/// Explore `m` (safety and deadlocks), then check its liveness properties.
+priv fn try_prove(m: FutureModel) -> verify.Proof<Act> {
+    let found = spec(m).try_explore(.{ name: "future", deadlock: true })
+    if !(found.verdict is .Proved { .. }) { return found.verdict }
+    spec(m).try_liveness(found.space, .{ name: "future" })
+}
+
+test "every interleaving of the handoff is safe, live and leak-free" {
+    for waiters in [1u8, 2u8] {
+        for inline in [false, true] {
+            for (cancels, watch) in [(false, false), (true, false), (true, true)] {
+                let m = model(.None, waiters, cancels, watch, inline)
+                let found = spec(m).explore(.{ name: "future", deadlock: true })
+                assert found.states_len() > 5
+                spec(m).liveness(found, .{ name: "future" })
+            }
+        }
+    }
+}
+
+test "the model catches one planted bug per hazard" {
+    verify.assert_all_break([
+        verify.breaks("lost wakeup (inline callback)", try_prove(model(.ForgetfulWake, 1, false, false, true)), op: .Some("state"), kind: .Some(.Deadlock)),
+        verify.breaks("lost wakeup (callback before park)", try_prove(model(.ForgetfulWake, 1, false, false, false)), op: .Some("state"), kind: .Some(.Deadlock)),
+        verify.breaks("callback after free", try_prove(model(.FreeOnCancel, 1, true, false, false)), op: .Some("callback"), kind: .Some(.Custom("after-free"))),
+        verify.breaks("read after cancel", try_prove(model(.ReadOnCancel, 1, true, false, false)), op: .Some("read"), kind: .Some(.Custom("not-ready"))),
+        verify.breaks("cancelled watch hangs", try_prove(model(.IgnoreCancel, 1, true, true, false)), op: .Some("~>"), kind: .Some(.Liveness)),
+        verify.breaks("shared callback slot", try_prove(model(.SharedSlot, 2, false, false, false)), op: .Some("read"), kind: .Some(.Custom("not-ready"))),
+        verify.breaks("callback leaks the handoff", try_prove(model(.LeakOnFire, 1, false, false, false)), op: .Some("handoff"), kind: .Some(.Custom("leak"))),
+        verify.breaks("callback frees the handoff", try_prove(model(.CallbackFrees, 1, false, false, false)), op: .Some("release"), kind: .Some(.Custom("double-free"))),
+    ])
+}
