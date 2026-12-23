@@ -30,8 +30,8 @@ In the shell, `LIBRARY_PATH` and `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS
 |---|---|---|
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors. Links `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
-| `directory/` | `fdb.directory` | The directory layer, in progress: the high contention allocator that picks directory prefixes. |
-| `examples/` | `hello`, `counter`, `scan` | Small programs that show the client. |
+| `directory/` | `fdb.directory` | The directory layer, in progress: `DirectoryLayer` with `create_or_open`, `create`, `open`, `exists` and `list`, `DirectorySubspace`, and the high contention allocator that picks directory prefixes. |
+| `examples/` | `hello`, `counter`, `scan`, `directories` | Small programs that show the client. |
 
 ## A first program
 
@@ -77,6 +77,7 @@ blood test
 blood run hello.main
 blood run counter.main
 blood run scan.main
+blood run directories.main
 ```
 
 The tuple tests need no cluster.
