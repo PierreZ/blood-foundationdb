@@ -412,3 +412,51 @@ int bfdb_future_kv_copy(uint64_t f, uint8_t* out, size_t cap) {
     }
     return 0;
 }
+
+uint64_t bfdb_transaction_get_range_split_points(uint64_t tr,
+                                                 const uint8_t* begin,
+                                                 size_t begin_len,
+                                                 const uint8_t* end,
+                                                 size_t end_len,
+                                                 int64_t chunk_size) {
+    return HANDLE(fdb_transaction_get_range_split_points(
+        AS_TR(tr), begin, as_len(begin_len), end, as_len(end_len), chunk_size));
+}
+
+// The key array of a ready future: its count and the size of its encoding by
+// bfdb_future_key_array_copy (u32 LE length then the key, for each key).
+int bfdb_future_key_array_size(uint64_t f, int* out_count, size_t* out_bytes) {
+    const FDBKey* keys = NULL;
+    int count = 0;
+    int err = fdb_future_get_key_array(AS_F(f), &keys, &count);
+    size_t bytes = 0;
+    if (!err) {
+        for (int i = 0; i < count; i++) {
+            bytes += 4 + (size_t)keys[i].key_length;
+        }
+    }
+    *out_count = count;
+    *out_bytes = bytes;
+    return err;
+}
+
+int bfdb_future_key_array_copy(uint64_t f, uint8_t* out, size_t cap) {
+    const FDBKey* keys = NULL;
+    int count = 0;
+    int err = fdb_future_get_key_array(AS_F(f), &keys, &count);
+    if (err) {
+        return err;
+    }
+    uint8_t* p = out;
+    uint8_t* end = out + cap;
+    for (int i = 0; i < count; i++) {
+        size_t need = 4 + (size_t)keys[i].key_length;
+        if ((size_t)(end - p) < need) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        p = put_u32_le(p, (uint32_t)keys[i].key_length);
+        memcpy(p, keys[i].key, (size_t)keys[i].key_length);
+        p += keys[i].key_length;
+    }
+    return 0;
+}

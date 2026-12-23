@@ -511,3 +511,14 @@ pub fn Subspace.range(s: Subspace, t: [Element]) -> (Vec<u8>, Vec<u8>) {
     end.push(0xff)
     (begin, end)
 }
+
+/// The first key that does not start with `prefix`: `prefix` without its trailing `0xff`
+/// bytes, last byte plus one. Fails on an empty or all-`0xff` prefix, which has no such key.
+pub fn strinc(prefix: [u8]) -> Vec<u8> fails { Error } {
+    let n = prefix.len()
+    while n > 0 && prefix[n - 1] == 0xff { n -= 1 }
+    if n == 0 { fail Error { msg: "key must contain at least one byte other than 0xff" } }
+    let out = prefix[0..n].to_vec()
+    out[n - 1] = out[n - 1] + 1
+    out
+}

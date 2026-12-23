@@ -1,0 +1,40 @@
+/// Entry point: `bindingtester PREFIX API_VERSION [CLUSTER_FILE]`.
+namespace bindingtester
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, fdb.Sys } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: bindingtester PREFIX API_VERSION [CLUSTER_FILE]")
+            return 2
+        }
+        let code = try { run(args)? } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                1u8
+            }
+            Fatal { msg } => {
+                std.sys.Stdio.eprintln("bindingtester: $msg")
+                1u8
+            }
+        }
+        // Stop and join the network thread before exiting.
+        fdb.stop() ?? ()
+        code
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    let version = std.num.parse_i64(args[1]) catch {
+        std.Malformed { .. } => fail Fatal { msg: "API version is not a number" },
+        std.Overflow { .. } => fail Fatal { msg: "API version is not a number" },
+    }
+    fdb.boot_with_version(version.to_i32())?
+    let cluster: str = if args.len() > 2 { args[2].clone() } else { "" }
+    let db = fdb.Database.open(cluster)?
+    defer db.close()
+    let trs = TrMap.new()
+    defer trs.close()
+    run_machine(db, std.bytes.of_str(args[0]).view_of(), mut trs)?
+    0
+}

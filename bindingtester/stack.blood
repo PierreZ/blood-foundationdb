@@ -1,0 +1,107 @@
+/// The stack of a stack machine and the values on it.
+namespace bindingtester
+
+/// A tuple element on the stack, with the number of the instruction that pushed it.
+pub struct Item {
+    pub value: fdb.tuple.Element
+    pub num: u64
+}
+
+/// A failure of the tester itself (a malformed instruction, a bad stack), as opposed to a
+/// FoundationDB error, which goes on the stack.
+pub struct Fatal {
+    pub msg: str
+}
+
+/// The stack. Index 0 of `items` is the bottom.
+pub struct Stack {
+    pub items: Vec<Item> = []
+}
+
+pub fn Stack.push(mut s: Stack, num: u64, move value: fdb.tuple.Element) {
+    s.items.push(Item { value, num })
+}
+
+pub fn Stack.push_bytes(mut s: Stack, num: u64, b: [u8]) {
+    s.items.push(Item { value: .Bytes(b.to_vec()), num })
+}
+
+pub fn Stack.push_str_bytes(mut s: Stack, num: u64, text: str) {
+    s.items.push(Item { value: .Bytes(std.bytes.of_str(text)), num })
+}
+
+pub fn Stack.pop(mut s: Stack) -> Item fails { Fatal } {
+    s.items.pop() catch { NotFound { .. } => fail Fatal { msg: "pop from an empty stack" } }
+}
+
+pub fn Stack.pop_bytes(mut s: Stack) -> Vec<u8> fails { Fatal } {
+    let it = s.pop()?
+    match it.value {
+        .Bytes(b) => b.clone(),
+        .String(t) => std.bytes.of_str(t),
+        _ => fail Fatal { msg: "expected bytes on the stack" },
+    }
+}
+
+pub fn Stack.pop_str(mut s: Stack) -> str fails { Fatal } {
+    let it = s.pop()?
+    match it.value {
+        .String(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => fail Fatal { msg: "expected a string on the stack" },
+    }
+}
+
+/// An integer that fits in `i64` (counts, offsets, limits, error codes).
+pub fn Stack.pop_int(mut s: Stack) -> i64 fails { Fatal } {
+    let it = s.pop()?
+    match it.value {
+        .Int(n) => n,
+        _ => fail Fatal { msg: "expected a small integer on the stack" },
+    }
+}
+
+pub fn Stack.pop_count(mut s: Stack) -> u64 fails { Fatal } {
+    let n = s.pop_int()?
+    if n < 0 { fail Fatal { msg: "negative count" } }
+    n.to_u64()
+}
+
+pub fn Stack.pop_bool(mut s: Stack) -> bool fails { Fatal } {
+    s.pop_int()? != 0
+}
+
+/// Pop `n` items: the first one popped (the top) comes first.
+pub fn Stack.pop_n(mut s: Stack, n: u64) -> Vec<fdb.tuple.Element> fails { Fatal } {
+    let out: Vec<fdb.tuple.Element> = []
+    for _ in 0..n {
+        let it = s.pop()?
+        out.push(it.value.clone())
+    }
+    out
+}
+
+/// A tuple integer as a big integer.
+pub fn to_big(e: fdb.tuple.Element) -> std.bigint.BigInt fails { Fatal } {
+    match e {
+        .Int(n) => std.bigint.BigInt.from_i64(n),
+        .UInt(n) => std.bigint.BigInt.from_u64(n),
+        // -1 - m
+        .NegInt(m) => std.bigint.BigInt.from_u64(m).add(std.bigint.BigInt.one()).neg(),
+        _ => fail Fatal { msg: "expected an integer on the stack" },
+    }
+}
+
+/// A big integer as a tuple integer, if it fits the tuple layer's range.
+pub fn from_big(x: std.bigint.BigInt) -> fdb.tuple.Element fails { Fatal } {
+    if (try x.to_i64_checked()) is .Ok(n) { return .Int(n) }
+    if !x.is_neg() {
+        let n = x.to_u64_checked() catch { std.Overflow { .. } => fail Fatal { msg: "integer above 2^64 - 1" } }
+        return .UInt(n)
+    }
+    // x = -1 - m, so m = -x - 1.
+    let m = x.neg().sub(std.bigint.BigInt.one()).to_u64_checked() catch {
+        std.Overflow { .. } => fail Fatal { msg: "integer below -2^64" }
+    }
+    .NegInt(m)
+}

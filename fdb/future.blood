@@ -12,6 +12,8 @@ pub linear struct ValueFuture { priv raw: u64 }
 pub linear struct KeyFuture { priv raw: u64 }
 /// A future of an integer (read version, sizes).
 pub linear struct I64Future { priv raw: u64 }
+/// A future of a list of keys (range split points).
+pub linear struct KeyArrayFuture { priv raw: u64 }
 /// A future of one page of a range read.
 pub linear struct RangeFuture { priv raw: u64 }
 
@@ -138,5 +140,32 @@ pub fn I64Future.cancel(move f: I64Future) needs { Sys } {
 /// Cancel `f` and destroy it.
 pub fn RangeFuture.cancel(move f: RangeFuture) needs { Sys } {
     let RangeFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Block until `f` is ready: the keys.
+pub fn KeyArrayFuture.wait(move f: KeyArrayFuture) -> Vec<Vec<u8>> needs { Sys } fails { Error } {
+    let KeyArrayFuture { raw } = f
+    defer Sys.future_destroy(raw)
+    check(Sys.future_wait(raw))?
+    let count: i32 = 0
+    let bytes: u64 = 0
+    check(Sys.future_key_array_size(raw, mut count, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Sys.future_key_array_copy(raw, mut buf.items.slice_mut(0, bytes)))?
+    let b = buf.view_of()
+    let keys: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for _ in 0..count.to_u64() {
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        keys.push(b[at + 4..at + 4 + len].to_vec())
+        at += 4 + len
+    }
+    keys
+}
+
+/// Cancel `f` and destroy it.
+pub fn KeyArrayFuture.cancel(move f: KeyArrayFuture) needs { Sys } {
+    let KeyArrayFuture { raw } = f
     cancel_raw(raw)
 }

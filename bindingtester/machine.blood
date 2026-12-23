@@ -1,0 +1,535 @@
+/// One stack machine: reads its instructions under a prefix and runs them.
+namespace bindingtester
+
+/// The transactions of the tester, by name. Shared by every machine of the process.
+pub linear struct TrMap {
+    priv names: Vec<Vec<u8>>
+    priv trs: Vec<fdb.Transaction>
+}
+
+pub fn TrMap.new() -> TrMap {
+    TrMap { names: [], trs: Vec.new_linear() }
+}
+
+/// Close every transaction.
+pub fn TrMap.close(move m: TrMap) needs { fdb.Sys } {
+    let TrMap { names, trs } = m
+    let _ = names
+    trs.drain_with { move tr => tr.close() }
+}
+
+priv fn TrMap.index(m: TrMap, name: [u8]) -> Option<u64> {
+    for i in 0..m.names.len() {
+        if m.names[i].view_of().eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Store a new transaction under `name`, replacing (and closing) the one there.
+pub fn TrMap.replace(mut m: TrMap, name: [u8], move tr: fdb.Transaction) needs { fdb.Sys } {
+    if m.index(name) is .Some(i) {
+        let old = m.trs.remove(i) catch { NotFound { .. } => { tr.close(); return } }
+        old.close()
+        let _ = m.names.remove(i) ?? []
+    }
+    m.names.push(name.to_vec())
+    m.trs.push_linear(move tr)
+}
+
+/// Make sure `name` has a transaction.
+pub fn TrMap.ensure(mut m: TrMap, db: fdb.Database, name: [u8]) needs { fdb.Sys } fails { fdb.Error } {
+    if m.index(name).is_none() {
+        let tr = db.create_transaction()?
+        m.names.push(name.to_vec())
+        m.trs.push_linear(move tr)
+    }
+}
+
+/// The state of one stack machine.
+pub struct Machine {
+    pub prefix: Vec<u8>
+    pub stack: Stack = Stack {}
+    pub tr_name: Vec<u8>
+    pub last_version: i64 = 0
+}
+
+/// Values the spec pushes as byte strings.
+priv const RESULT_NOT_PRESENT: str = "RESULT_NOT_PRESENT"
+
+/// Run the machine of `prefix` to the end of its instructions.
+pub fn run_machine(db: fdb.Database, prefix: [u8], mut trs: TrMap) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    let (begin, end) = fdb.tuple.range([.Bytes(prefix.to_vec())])
+    let instructions = db.run { mut tr => try { tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})? } }?
+    let m = Machine { prefix: prefix.to_vec(), tr_name: prefix.to_vec() }
+    for idx in 0..instructions.len() {
+        let op_tuple = fdb.tuple.unpack(instructions[idx].value.view_of()) catch {
+            fdb.tuple.Error { msg } => fail Fatal { msg: "instruction $idx: $msg" }
+        }
+        let outcome = try { step(db, mut m, mut trs, idx, op_tuple)? } catch {
+            fdb.Error { code } => .Some(code),
+            _ => ?,
+        }
+        if outcome is .Some(code) {
+            let err = fdb.tuple.pack([fdb.tuple.Element.bytes(std.bytes.of_str("ERROR").view_of()), .Bytes(std.bytes.of_str("$code"))])
+            m.stack.push_bytes(idx, err.view_of())
+        }
+    }
+}
+
+/// The operation of an instruction, and its `_SNAPSHOT` / `_DATABASE` suffix.
+priv struct Op {
+    name: str
+    snapshot: bool
+    database: bool
+}
+
+priv fn parse_op(t: [fdb.tuple.Element]) -> Op fails { Fatal } {
+    if t.len() == 0 { fail Fatal { msg: "empty instruction" } }
+    let raw = match t[0] {
+        .String(s) => s.clone(),
+        _ => fail Fatal { msg: "instruction name is not a string" },
+    }
+    if raw.ends_with("_SNAPSHOT") {
+        return Op { name: raw[0..raw.len() - 9].clone(), snapshot: true, database: false }
+    }
+    if raw.ends_with("_DATABASE") {
+        return Op { name: raw[0..raw.len() - 9].clone(), snapshot: false, database: true }
+    }
+    Op { name: raw, snapshot: false, database: false }
+}
+
+/// Run one instruction. Returns `.None`; FoundationDB errors fail, and `run_machine` pushes them.
+priv fn step(db: fdb.Database, mut m: Machine, mut trs: TrMap, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    let op = parse_op(t.view_of())?
+    let n = op.name
+    if data_op(mut m, idx, n, t.view_of())? { return .None }
+    if tuple_op(mut m, idx, n)? { return .None }
+
+    if n == "NEW_TRANSACTION" {
+        let tr = db.create_transaction()?
+        trs.replace(m.tr_name.view_of(), move tr)
+        return .None
+    }
+    if n == "USE_TRANSACTION" {
+        m.tr_name = m.stack.pop_bytes()?
+        trs.ensure(db, m.tr_name.view_of())?
+        return .None
+    }
+    if n == "LOG_STACK" {
+        let prefix = m.stack.pop_bytes()?
+        log_stack(db, prefix.view_of(), mut m.stack)?
+        return .None
+    }
+    if n == "WAIT_EMPTY" {
+        let prefix = m.stack.pop_bytes()?
+        let end = strinc(prefix.view_of())?
+        db.run { mut tr =>
+            try {
+                let rows = tr.get_range_keys(prefix.view_of(), end.view_of(), fdb.RangeOptions { limit: 1 })?
+                if rows.len() > 0 { fail fdb.Error { code: fdb.NOT_COMMITTED } }
+            }
+        }?
+        m.stack.push_str_bytes(idx, "WAITED_FOR_EMPTY")
+        return .None
+    }
+    if n == "START_THREAD" || n == "UNIT_TESTS" || n.starts_with("DIRECTORY_") || n == "GET_VERSIONSTAMP" {
+        fail Fatal { msg: "instruction $n is not supported yet" }
+    }
+
+    if op.database {
+        database_op(db, mut m, idx, n)?
+        return .None
+    }
+    trs.ensure(db, m.tr_name.view_of())?
+    let i = trs.index(m.tr_name.view_of()) ?? 0
+    transaction_op(trs.trs[i], mut m, idx, n, op.snapshot)?
+    .None
+}
+
+/// Stack-only instructions. Whether `n` was one.
+priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> bool fails { Fatal } {
+    if n == "PUSH" {
+        if t.len() < 2 { fail Fatal { msg: "PUSH without an item" } }
+        m.stack.push(idx, t[1].clone())
+    } else if n == "DUP" {
+        let len = m.stack.items.len()
+        if len == 0 { fail Fatal { msg: "DUP on an empty stack" } }
+        let top = Item { value: m.stack.items[len - 1].value.clone(), num: m.stack.items[len - 1].num }
+        m.stack.items.push(top)
+    } else if n == "EMPTY_STACK" {
+        m.stack.items.clear()
+    } else if n == "SWAP" {
+        let depth = m.stack.pop_count()?
+        let len = m.stack.items.len()
+        if depth >= len { fail Fatal { msg: "SWAP past the bottom of the stack" } }
+        if depth > 0 {
+            let top = m.stack.items[len - 1].value.clone()
+            let other = m.stack.items[len - 1 - depth].value.clone()
+            m.stack.items[len - 1].value = other
+            m.stack.items[len - 1 - depth].value = top
+            let top_num = m.stack.items[len - 1].num
+            m.stack.items[len - 1].num = m.stack.items[len - 1 - depth].num
+            m.stack.items[len - 1 - depth].num = top_num
+        }
+    } else if n == "POP" {
+        let _ = m.stack.pop()?
+    } else if n == "SUB" {
+        let a = to_big(m.stack.pop()?.value)?
+        let b = to_big(m.stack.pop()?.value)?
+        m.stack.push(idx, from_big(a.sub(b))?)
+    } else if n == "CONCAT" {
+        let a = m.stack.pop()?
+        let b = m.stack.pop()?
+        let joined: fdb.tuple.Element = match (a.value, b.value) {
+            (.Bytes(x), .Bytes(y)) => {
+                let out = x.clone()
+                out.append_copy(y.clone())
+                .Bytes(out)
+            }
+            (.String(x), .String(y)) => .String("${x}${y}"),
+            _ => fail Fatal { msg: "CONCAT of different types" },
+        }
+        m.stack.push(idx, joined)
+    } else if n == "WAIT_FUTURE" {
+        // Every result is already waited for: the item stays as it is.
+        let it = m.stack.pop()?
+        m.stack.items.push(it)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Tuple instructions. Whether `n` was one.
+priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool fails { Fatal } {
+    if n == "TUPLE_PACK" {
+        let count = m.stack.pop_count()?
+        let items = m.stack.pop_n(count)?
+        m.stack.push_bytes(idx, fdb.tuple.pack(items.view_of()).view_of())
+    } else if n == "TUPLE_PACK_WITH_VERSIONSTAMP" {
+        let prefix = m.stack.pop_bytes()?
+        let count = m.stack.pop_count()?
+        let items = m.stack.pop_n(count)?
+        if !fdb.tuple.has_incomplete_versionstamp(items.view_of()) {
+            m.stack.push_str_bytes(idx, "ERROR: NONE")
+        } else {
+            let packed = try fdb.tuple.pack_with_versionstamp(prefix.view_of(), items.view_of())
+            match packed {
+                .Ok(p) => {
+                    m.stack.push_str_bytes(idx, "OK")
+                    m.stack.push_bytes(idx, p.view_of())
+                }
+                .Err(e) => m.stack.push_str_bytes(idx, "ERROR: MULTIPLE"),
+            }
+        }
+    } else if n == "TUPLE_UNPACK" {
+        let packed = m.stack.pop_bytes()?
+        let items = unpack_or_fatal(packed.view_of())?
+        for e in items {
+            m.stack.push_bytes(idx, fdb.tuple.pack([e.clone()]).view_of())
+        }
+    } else if n == "TUPLE_RANGE" {
+        let count = m.stack.pop_count()?
+        let items = m.stack.pop_n(count)?
+        let (b, e) = fdb.tuple.range(items.view_of())
+        m.stack.push_bytes(idx, b.view_of())
+        m.stack.push_bytes(idx, e.view_of())
+    } else if n == "TUPLE_SORT" {
+        let count = m.stack.pop_count()?
+        let packed: Vec<Vec<u8>> = []
+        for _ in 0..count {
+            let b = m.stack.pop_bytes()?
+            // Sorting the encodings sorts the tuples: the encoding preserves order.
+            packed.push(fdb.tuple.pack(unpack_or_fatal(b.view_of())?.view_of()))
+        }
+        packed.sort_by { a, b => compare_bytes(a.view_of(), b.view_of()) }
+        for p in packed { m.stack.push_bytes(idx, p.view_of()) }
+    } else if n == "ENCODE_FLOAT" {
+        let b = m.stack.pop_bytes()?
+        if b.len() != 4 { fail Fatal { msg: "ENCODE_FLOAT needs 4 bytes" } }
+        m.stack.push(idx, .Float(std.bytes.load_u32_be(b.view_of(), 0)))
+    } else if n == "ENCODE_DOUBLE" {
+        let b = m.stack.pop_bytes()?
+        if b.len() != 8 { fail Fatal { msg: "ENCODE_DOUBLE needs 8 bytes" } }
+        m.stack.push(idx, .Double(std.bytes.load_u64_be(b.view_of(), 0)))
+    } else if n == "DECODE_FLOAT" {
+        let it = m.stack.pop()?
+        let .Float(bits) = it.value else { fail Fatal { msg: "DECODE_FLOAT needs a float" } }
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(bits)
+        m.stack.push_bytes(idx, out.view_of())
+    } else if n == "DECODE_DOUBLE" {
+        let it = m.stack.pop()?
+        let .Double(bits) = it.value else { fail Fatal { msg: "DECODE_DOUBLE needs a double" } }
+        let out = std.bytes.Bytes.new()
+        out.push_u64_be(bits)
+        m.stack.push_bytes(idx, out.view_of())
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn unpack_or_fatal(b: [u8]) -> Vec<fdb.tuple.Element> fails { Fatal } {
+    fdb.tuple.unpack(b) catch { fdb.tuple.Error { msg } => fail Fatal { msg } }
+}
+
+priv fn strinc(b: [u8]) -> Vec<u8> fails { Fatal } {
+    fdb.tuple.strinc(b) catch { fdb.tuple.Error { msg } => fail Fatal { msg } }
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn mode_of(code: i64) -> fdb.StreamingMode fails { Fatal } {
+    match code {
+        -2 => .WantAll,
+        -1 => .Iterator,
+        0 => .Exact,
+        1 => .Small,
+        2 => .Medium,
+        3 => .Large,
+        4 => .Serial,
+        _ => fail Fatal { msg: "unknown streaming mode $code" },
+    }
+}
+
+priv fn limit_of(n: i64) -> u64 { if n <= 0 { 0 } else { n.to_u64() } }
+
+/// Rows as the packed tuple `(k1, v1, k2, v2, ...)`, keeping only keys that start with `prefix`.
+priv fn pack_rows(rows: [fdb.KeyValue], prefix: [u8]) -> Vec<u8> {
+    let items: Vec<fdb.tuple.Element> = []
+    for r in rows {
+        if r.key.len() >= prefix.len() && r.key.view_of()[0..prefix.len()].eq(prefix) {
+            items.push(.Bytes(r.key.clone()))
+            items.push(.Bytes(r.value.clone()))
+        }
+    }
+    fdb.tuple.pack(items.view_of())
+}
+
+/// GET_KEY's rule: the key if it starts with `prefix`, else `prefix` or `strinc(prefix)`.
+priv fn clamp_key(key: [u8], prefix: [u8]) -> Vec<u8> fails { Fatal } {
+    if key.len() >= prefix.len() && key[0..prefix.len()].eq(prefix) { return key.to_vec() }
+    if compare_bytes(key, prefix) is .Less { return prefix.to_vec() }
+    strinc(prefix)?
+}
+
+/// The arguments of a read, popped before the read runs.
+priv enum Read {
+    Get(Vec<u8>)
+    GetKey(fdb.KeySelector, Vec<u8>)
+    Range(fdb.KeySelector, fdb.KeySelector, fdb.RangeOptions, Vec<u8>)
+}
+
+/// Pop the arguments of read instruction `n`, or `.None` if `n` is not a read.
+priv fn pop_read(mut m: Machine, n: str, snapshot: bool) -> Option<Read> fails { Fatal } {
+    if n == "GET" { return .Some(.Get(m.stack.pop_bytes()?)) }
+    if n == "GET_KEY" {
+        let key = m.stack.pop_bytes()?
+        let or_equal = m.stack.pop_bool()?
+        let offset = m.stack.pop_int()?
+        let prefix = m.stack.pop_bytes()?
+        return .Some(.GetKey(fdb.KeySelector { key, or_equal, offset: offset.to_i32() }, prefix))
+    }
+    if n == "GET_RANGE" {
+        let b = m.stack.pop_bytes()?
+        let e = m.stack.pop_bytes()?
+        let opts = pop_range_opts(mut m, snapshot)?
+        return .Some(.Range(fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), opts, []))
+    }
+    if n == "GET_RANGE_STARTS_WITH" {
+        let prefix = m.stack.pop_bytes()?
+        let opts = pop_range_opts(mut m, snapshot)?
+        let end = strinc(prefix.view_of())?
+        return .Some(.Range(fdb.KeySelector.first_greater_or_equal(prefix.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), opts, []))
+    }
+    if n == "GET_RANGE_SELECTOR" {
+        let bk = m.stack.pop_bytes()?
+        let bo = m.stack.pop_bool()?
+        let boff = m.stack.pop_int()?
+        let ek = m.stack.pop_bytes()?
+        let eo = m.stack.pop_bool()?
+        let eoff = m.stack.pop_int()?
+        let opts = pop_range_opts(mut m, snapshot)?
+        let prefix = m.stack.pop_bytes()?
+        let b = fdb.KeySelector { key: bk, or_equal: bo, offset: boff.to_i32() }
+        let e = fdb.KeySelector { key: ek, or_equal: eo, offset: eoff.to_i32() }
+        return .Some(.Range(b, e, opts, prefix))
+    }
+    .None
+}
+
+priv fn pop_range_opts(mut m: Machine, snapshot: bool) -> fdb.RangeOptions fails { Fatal } {
+    let limit = m.stack.pop_int()?
+    let reverse = m.stack.pop_bool()?
+    let mode = mode_of(m.stack.pop_int()?)?
+    fdb.RangeOptions { limit: limit_of(limit), reverse, mode, snapshot }
+}
+
+/// Run a read in `tr` and push its result.
+priv fn do_read(tr: fdb.Transaction, mut m: Machine, idx: u64, r: Read, snapshot: bool) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    match r {
+        .Get(key) => {
+            let v = tr.get_future(key.view_of(), snapshot).wait()?
+            match v {
+                .Some(b) => m.stack.push_bytes(idx, b.view_of()),
+                .None => m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT),
+            }
+        }
+        .GetKey(sel, prefix) => {
+            let k = tr.get_key(sel, snapshot)?
+            m.stack.push_bytes(idx, clamp_key(k.view_of(), prefix.view_of())?.view_of())
+        }
+        .Range(b, e, opts, prefix) => {
+            let rows = tr.get_range(b, e, opts)?
+            m.stack.push_bytes(idx, pack_rows(rows.view_of(), prefix.view_of()).view_of())
+        }
+    }
+}
+
+/// Run a write in `tr`. Whether `n` was a write.
+priv fn do_write(tr: fdb.Transaction, mut m: Machine, n: str) -> bool needs { fdb.Sys } fails { Fatal } {
+    if n == "SET" {
+        let k = m.stack.pop_bytes()?
+        let v = m.stack.pop_bytes()?
+        tr.set(k.view_of(), v.view_of())
+    } else if n == "CLEAR" {
+        let k = m.stack.pop_bytes()?
+        tr.clear(k.view_of())
+    } else if n == "CLEAR_RANGE" {
+        let b = m.stack.pop_bytes()?
+        let e = m.stack.pop_bytes()?
+        tr.clear_range(b.view_of(), e.view_of())
+    } else if n == "CLEAR_RANGE_STARTS_WITH" {
+        let p = m.stack.pop_bytes()?
+        let e = strinc(p.view_of())?
+        tr.clear_range(p.view_of(), e.view_of())
+    } else if n == "ATOMIC_OP" {
+        let name = m.stack.pop_str()?
+        let k = m.stack.pop_bytes()?
+        let v = m.stack.pop_bytes()?
+        let .Some(op) = fdb.MutationType.from_name(name) else { fail Fatal { msg: "unknown atomic op $name" } }
+        tr.atomic_op(k.view_of(), v.view_of(), op)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Instructions with the `_DATABASE` suffix: one retried transaction each.
+priv fn database_op(db: fdb.Database, mut m: Machine, idx: u64, n: str) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    if pop_read(mut m, n, false)? is .Some(r) {
+        let tr = db.create_transaction()?
+        defer tr.close()
+        loop {
+            let attempt: Option<i32> = try {
+                do_read(tr, mut m, idx, r, false)?
+                .None
+            } catch {
+                fdb.Error { code } => .Some(code),
+                _ => ?,
+            }
+            let .Some(code) = attempt else { return }
+            tr.on_error(fdb.Error { code })?
+        }
+    }
+    // A write pops its arguments on each attempt, so each attempt starts from the same stack.
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let snapshot = m.stack.items.clone()
+    loop {
+        m.stack.items = snapshot.clone()
+        if !do_write(tr, mut m, n)? { fail Fatal { msg: "unknown instruction ${n}_DATABASE" } }
+        let committed = try tr.commit()
+        let .Err(e) = committed else { break }
+        tr.on_error(e)?
+    }
+    m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT)
+}
+
+/// Instructions on the current transaction.
+priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, snapshot: bool) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    if pop_read(mut m, n, snapshot)? is .Some(r) {
+        do_read(tr, mut m, idx, r, snapshot)?
+        return
+    }
+    if do_write(tr, mut m, n)? { return }
+    if n == "ON_ERROR" {
+        let code = m.stack.pop_int()?
+        tr.on_error(fdb.Error { code: code.to_i32() })?
+        m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT)
+    } else if n == "GET_READ_VERSION" {
+        m.last_version = tr.get_read_version()?
+        m.stack.push_str_bytes(idx, "GOT_READ_VERSION")
+    } else if n == "SET_READ_VERSION" {
+        tr.set_read_version(m.last_version)
+    } else if n == "GET_ESTIMATED_RANGE_SIZE" {
+        let b = m.stack.pop_bytes()?
+        let e = m.stack.pop_bytes()?
+        let _ = tr.get_estimated_range_size_future(b.view_of(), e.view_of()).wait()?
+        m.stack.push_str_bytes(idx, "GOT_ESTIMATED_RANGE_SIZE")
+    } else if n == "GET_RANGE_SPLIT_POINTS" {
+        let b = m.stack.pop_bytes()?
+        let e = m.stack.pop_bytes()?
+        let chunk = m.stack.pop_int()?
+        let _ = tr.get_range_split_points_future(b.view_of(), e.view_of(), chunk).wait()?
+        m.stack.push_str_bytes(idx, "GOT_RANGE_SPLIT_POINTS")
+    } else if n == "READ_CONFLICT_RANGE" || n == "WRITE_CONFLICT_RANGE" {
+        let b = m.stack.pop_bytes()?
+        let e = m.stack.pop_bytes()?
+        let kind: fdb.ConflictRangeType = if n == "READ_CONFLICT_RANGE" { .Read } else { .Write }
+        tr.add_conflict_range(b.view_of(), e.view_of(), kind)?
+        m.stack.push_str_bytes(idx, "SET_CONFLICT_RANGE")
+    } else if n == "READ_CONFLICT_KEY" || n == "WRITE_CONFLICT_KEY" {
+        let k = m.stack.pop_bytes()?
+        let e = k.clone()
+        e.push(0x00)
+        let kind: fdb.ConflictRangeType = if n == "READ_CONFLICT_KEY" { .Read } else { .Write }
+        tr.add_conflict_range(k.view_of(), e.view_of(), kind)?
+        m.stack.push_str_bytes(idx, "SET_CONFLICT_KEY")
+    } else if n == "DISABLE_WRITE_CONFLICT" {
+        tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+    } else if n == "COMMIT" {
+        tr.commit()?
+        m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT)
+    } else if n == "RESET" {
+        tr.reset()
+    } else if n == "CANCEL" {
+        tr.cancel()
+    } else if n == "GET_COMMITTED_VERSION" {
+        m.last_version = tr.get_committed_version()?
+        m.stack.push_str_bytes(idx, "GOT_COMMITTED_VERSION")
+    } else if n == "GET_APPROXIMATE_SIZE" {
+        let _ = tr.get_approximate_size_future().wait()?
+        m.stack.push_str_bytes(idx, "GOT_APPROXIMATE_SIZE")
+    } else {
+        fail Fatal { msg: "unknown instruction $n" }
+    }
+}
+
+/// LOG_STACK: write every item under `prefix`, 100 per transaction, and empty the stack.
+priv fn log_stack(db: fdb.Database, prefix: [u8], mut stack: Stack) needs { fdb.Sys } fails { fdb.Error } {
+    let total = stack.items.len()
+    let start: u64 = 0
+    while start < total {
+        let stop = std.num.min(start + 100, total)
+        db.write { mut tr =>
+            for i in start..stop {
+                let it = stack.items[i]
+                let key = fdb.tuple.pack_with_prefix(prefix, [.Int(i.to_i64()), .Int(it.num.to_i64())])
+                let value = fdb.tuple.pack([it.value.clone()])
+                let cut = std.num.min(value.len(), 40000)
+                tr.set(key.view_of(), value.view_of()[0..cut])
+            }
+        }?
+        start = stop
+    }
+    stack.items.clear()
+}

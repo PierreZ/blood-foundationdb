@@ -1,0 +1,14 @@
+/// `bindingtester`: the stack machine of FoundationDB's bindingtester
+/// (`bindings/bindingtester/spec/bindingApiTester.md`), driving the Blood client.
+///
+/// Invoked by the harness as `bindingtester PREFIX API_VERSION [CLUSTER_FILE]`.
+Package {
+    name: "bindingtester"
+    version: "0.1.0"
+    src: "."
+    entry: "bindingtester.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}
