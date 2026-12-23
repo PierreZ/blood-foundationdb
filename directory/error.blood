@@ -1,0 +1,46 @@
+/// Failures of the directory layer.
+namespace fdb.directory
+
+/// Why a directory operation failed.
+@derive(Copy, Eq)
+pub enum Error {
+    /// A FoundationDB error. `run` retries the retryable ones.
+    Fdb(fdb.Error)
+    /// The directory layer's keys hold something it did not write.
+    InvalidMetadata
+    /// `std.sys.Random` failed with this `errno`.
+    Random(i32)
+}
+
+/// Run `body` in a transaction and commit it, retrying FoundationDB errors as `fdb.Database.run`
+/// does. Directory operations fail with `Error`, which `fdb.Database.run` cannot see through, so
+/// code that calls them in a retry loop uses this one: `fdb.directory.run(db) { mut tr => try {
+/// hca.allocate(tr)? } }`.
+pub fn run<T>(db: fdb.Database, body: (mut fdb.Transaction) -> Result<T, Error>) -> T needs { fdb.Sys } fails { Error } {
+    let tr = lift_create(db)?
+    defer tr.close()
+    loop {
+        match body(mut tr) {
+            .Ok(v) => {
+                let committed: Result<(), fdb.Error> = try tr.commit()
+                if committed is .Err(e) { retry(tr, e)? } else { return v }
+            }
+            .Err(e) => retry_directory(tr, e)?,
+        }
+    }
+}
+
+priv fn lift_create(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails { Error } {
+    db.create_transaction() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// `retry` for a FoundationDB error; other errors fail as they are.
+priv fn retry_directory(tr: fdb.Transaction, e: Error) needs { fdb.Sys } fails { Error } {
+    let .Fdb(f) = e else { fail e }
+    retry(tr, f)?
+}
+
+/// Wait the backoff of `e`, or fail with it when it is not retryable.
+priv fn retry(tr: fdb.Transaction, e: fdb.Error) needs { fdb.Sys } fails { Error } {
+    tr.on_error(e) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}

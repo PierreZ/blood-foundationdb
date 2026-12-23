@@ -1,0 +1,115 @@
+/// The high contention allocator, a port of `HighContentionAllocator` in the Python bindings
+/// (`fdb/directory_impl.py`). The directory layer uses it to give each new directory a short
+/// prefix that no other directory has, without making concurrent creations conflict.
+///
+/// Layout under the allocator's subspace, the same in every binding:
+///
+/// - `[0][start]`: how many prefixes the window starting at `start` gave out, as a little-endian
+///   `i64` that only grows through the atomic `Add` mutation;
+/// - `[1][candidate]`: empty, marks `candidate` as given out recently.
+///
+/// Candidates are drawn at random in the newest window, which advances once it is half full.
+/// Randomness comes from the `std.sys.Random` service, so a test can provide a fixed source.
+namespace fdb.directory
+
+/// Gives out integers that no other allocation on the same subspace ever gets, and that stay
+/// close to the smallest such integers.
+pub struct HighContentionAllocator {
+    priv counters: fdb.tuple.Subspace
+    priv recent: fdb.tuple.Subspace
+}
+
+/// An allocator storing its state in `subspace`, which nothing else may use.
+pub fn HighContentionAllocator.new(subspace: fdb.tuple.Subspace) -> HighContentionAllocator {
+    HighContentionAllocator { counters: subspace.sub([.Int(0)]), recent: subspace.sub([.Int(1)]) }
+}
+
+/// A new prefix, the packed tuple `(n,)` of a fresh `allocate_int`.
+pub fn HighContentionAllocator.allocate(hca: HighContentionAllocator, tr: fdb.Transaction) -> Vec<u8> needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let n = hca.allocate_int(tr)?
+    fdb.tuple.pack([.Int(n)])
+}
+
+/// A new integer. It is reserved once `tr` commits: two transactions that would get the same one
+/// conflict, so one of them retries.
+pub fn HighContentionAllocator.allocate_int(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys, std.sys.Random } fails { Error } {
+    // One draw of entropy per call seeds the stream of candidates, so a fixed `Random` gives a
+    // fixed sequence that still moves on when a candidate is taken.
+    let seed = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail .Random(code) }
+    if seed.len() != 8 { fail .Random(std.os.EIO) }
+    let rng = std.rand.seeded(std.bytes.load_u64_le(seed.view_of(), 0))
+    try { allocate_with(hca, tr, mut rng)? } catch {
+        fdb.Error { code } => fail .Fdb(fdb.Error { code }),
+        _ => ?
+    }
+}
+
+/// How many integers the window starting at `start` holds. Larger windows suit high contention,
+/// smaller ones keep the prefixes short; they grow with the allocation count, and stay small
+/// enough that the recent markers of half a window are cheap to keep.
+priv fn window_size(start: i64) -> i64 {
+    if start < 255 { 64 } else if start < 65535 { 1024 } else { 8192 }
+}
+
+priv fn allocate_with(hca: HighContentionAllocator, tr: fdb.Transaction, mut rng: std.rand.Rng) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
+    loop {
+        let start: i64 = latest_window(hca, tr)?
+        let window: i64 = 0
+        let advanced = false
+        loop {
+            if advanced {
+                // Forget the older windows. Clearing the older markers needs no write conflict:
+                // only transactions that already saw the newer window touch them.
+                tr.clear_range(hca.counters.prefix.view_of(), hca.counters.pack([.Int(start)]).view_of())
+                tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+                tr.clear_range(hca.recent.prefix.view_of(), hca.recent.pack([.Int(start)]).view_of())
+            }
+            let counter = hca.counters.pack([.Int(start)])
+            tr.atomic_op(counter.view_of(), ONE, .Add)
+            let count = decode_count(tr.snapshot_get(counter.view_of())?)?
+            window = window_size(start)
+            if count * 2 < window { break }
+            start += window
+            advanced = true
+        }
+        // As of the snapshot read, the window is less than half full, so this should take about
+        // two tries. Under contention, and when the window advances, the transaction may still
+        // conflict later.
+        loop {
+            let candidate = rng.range_i64(start, start + window)
+            let marker = hca.recent.pack([.Int(candidate)])
+            let latest = latest_window(hca, tr)?
+            let taken = tr.get(marker.view_of())?
+            tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
+            tr.set(marker.view_of(), [])
+            // Another transaction advanced the window: start over in the new one.
+            if latest > start { break }
+            if taken.is_none() {
+                let end = marker.clone()
+                end.push(0)
+                tr.add_conflict_range(marker.view_of(), end.view_of(), .Write)?
+                return candidate
+            }
+        }
+    }
+}
+
+priv const ONE: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+
+/// The start of the newest window, read at snapshot isolation: 0 before the first allocation.
+priv fn latest_window(hca: HighContentionAllocator, tr: fdb.Transaction) -> i64 needs { fdb.Sys } fails { fdb.Error, Error } {
+    let (b, e) = hca.counters.range([])
+    let rows = tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions { limit: 1, reverse: true, snapshot: true })?
+    if rows.is_empty() { return 0 }
+    let t = hca.counters.unpack(rows[0].key.view_of()) catch { fdb.tuple.Error { .. } => fail .InvalidMetadata }
+    let .Some(.Int(start)) = t.get_cloned(0) else { fail .InvalidMetadata }
+    if t.len() != 1 { fail .InvalidMetadata }
+    start
+}
+
+/// A window counter, as the `Add` mutation stores it.
+priv fn decode_count(v: Option<Vec<u8>>) -> i64 fails { Error } {
+    let .Some(b) = v else { return 0 }
+    if b.len() != 8 { fail .InvalidMetadata }
+    std.bytes.load_u64_le(b.view_of(), 0).to_i64()
+}

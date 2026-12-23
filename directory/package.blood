@@ -1,0 +1,13 @@
+/// `fdb.directory`: the FoundationDB directory layer (`namespace fdb.directory`).
+///
+/// Stores its metadata with the same layout as the other bindings, so a directory made by one of
+/// them opens here. For now it holds the high contention allocator that picks directory prefixes.
+Package {
+    name: "fdb.directory"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+    ]
+}
