@@ -14,7 +14,19 @@
 --num-ops 1000 --api-version 740 --test-name api --concurrency 5 --seed 129109544
 --num-ops 2000 --api-version 740 --test-name api --concurrency 10 --seed 2867207481
 
-# Directory seeds come with the directory instructions of the tester (#26), for example:
-# --num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed SEED
-# --num-ops 300 --api-version 740 --test-name directory --compare python --seed SEED
-# --num-ops 100 --api-version 740 --test-name directory_hca --concurrency 5 --seed SEED
+# Directory seeds, taken from foundationdb-rs, where each one found a bug. They run without
+# snapshot operations, so they still generate the tests they were added for.
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 2095856910
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 2483220251
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 241550211
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 1508488514
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 4203526853
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 4142326254
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 4275610547
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 1951034301
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 1700644945
+--num-ops 1000 --api-version 740 --test-name directory --no-directory-snapshot-ops --compare python --seed 584458794
+# The snapshot variants of DIRECTORY_OPEN, DIRECTORY_EXISTS and DIRECTORY_LIST.
+--num-ops 300 --api-version 740 --test-name directory --compare python --seed 777
+# Database-level directory operations must retry the commit conflicts of the other machines.
+--num-ops 100 --api-version 740 --test-name directory_hca --concurrency 5 --seed 3179331380

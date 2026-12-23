@@ -1,0 +1,346 @@
+/// The directory instructions of the bindingtester
+/// (`bindings/bindingtester/spec/directoryLayerTester.md`), ported from the Python tester
+/// (`bindings/python/tests/directory_extension.py`).
+///
+/// Each machine keeps a list of directories: subspaces, directory layers, directories and
+/// directory partitions, or a null entry where an instruction that adds one failed. Every failed
+/// directory instruction pushes `DIRECTORY_ERROR`, whatever the reason (a FoundationDB error
+/// too), as the Python tester does.
+namespace bindingtester
+
+/// An entry of a machine's directory list.
+pub enum DirEntry {
+    /// Where an instruction that adds an entry failed.
+    Null
+    Subspace(fdb.tuple.Subspace)
+    Layer(fdb.directory.DirectoryLayer)
+    Dir(fdb.directory.DirectoryOutput)
+}
+
+/// The directory list of a machine, the current entry and the one to fall back to when
+/// `DIRECTORY_CHANGE` picks a null entry.
+pub struct Dirs {
+    pub list: Vec<DirEntry>
+    pub index: u64 = 0
+    pub error_index: u64 = 0
+}
+
+/// The list every machine starts with: the default directory layer.
+pub fn Dirs.new() -> Dirs {
+    Dirs { list: [.Layer(fdb.directory.DirectoryLayer.default())] }
+}
+
+/// A directory instruction that needs a transaction, with its arguments popped.
+priv enum Call {
+    CreateOrOpen(Vec<str>, Vec<u8>)
+    Create(Vec<str>, Vec<u8>, Option<Vec<u8>>)
+    Open(Vec<str>, Vec<u8>)
+    Move(Vec<str>, Vec<str>)
+    MoveTo(Vec<str>)
+    Remove(Vec<str>)
+    RemoveIfExists(Vec<str>)
+    List(Vec<str>)
+    Exists(Vec<str>)
+    LogSubspace(Vec<u8>)
+    LogDirectory(Vec<u8>)
+}
+
+/// What a `Call` gives back.
+priv enum Outcome {
+    Nothing
+    Dir(fdb.directory.DirectoryOutput)
+    Flag(bool)
+    Names(Vec<str>)
+}
+
+/// Instructions that add an entry to the list: a null one when they fail.
+priv fn adds_entry(n: str) -> bool {
+    n == "DIRECTORY_CREATE_SUBSPACE" || n == "DIRECTORY_CREATE_LAYER" || n == "DIRECTORY_CREATE_OR_OPEN"
+        || n == "DIRECTORY_CREATE" || n == "DIRECTORY_OPEN" || n == "DIRECTORY_MOVE"
+        || n == "DIRECTORY_MOVE_TO" || n == "DIRECTORY_OPEN_SUBSPACE"
+}
+
+priv fn dir_error(mut m: Machine, idx: u64, n: str) {
+    if adds_entry(n) { m.dirs.list.push(.Null) }
+    m.stack.push_str_bytes(idx, "DIRECTORY_ERROR")
+}
+
+/// Run directory instruction `n` (its `_DATABASE` or `_SNAPSHOT` suffix in `op`).
+priv fn directory_op(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, n: str, op: Op) needs { fdb.Sys, std.sys.Random } fails { fdb.Error } {
+    let popped: Result<Option<Call>, Fatal> = try dir_args(mut m, idx, n)
+    let call = match popped {
+        .Ok(.Some(c)) => c,
+        .Ok(.None) => return,
+        .Err(_) => {
+            dir_error(mut m, idx, n)
+            return
+        }
+    }
+    let e = m.dirs.list.get_cloned(m.dirs.index) ?? .Null
+    let at = m.dirs.index
+    let r: Result<Outcome, fdb.directory.Error> = if op.database {
+        try fdb.directory.run(db) { mut tr => try perform(e, tr, call, false, at) }
+    } else {
+        let tr = ms.tr(db, m.tr_name.view_of())?
+        defer release_tr(tr)
+        Shared.with_mutex(tr) { t => try perform(e, t, call, op.snapshot, at) }
+    }
+    match r {
+        .Ok(.Dir(o)) => m.dirs.list.push(.Dir(o)),
+        .Ok(.Flag(b)) => m.stack.push(idx, .Int(if b { 1 } else { 0 })),
+        .Ok(.Names(names)) => m.stack.push_bytes(idx, pack_names(names.view_of()).view_of()),
+        .Ok(.Nothing) => {}
+        .Err(_) => dir_error(mut m, idx, n),
+    }
+}
+
+priv fn pack_names(names: [str]) -> Vec<u8> {
+    let items: Vec<fdb.tuple.Element> = []
+    for name in names { items.push(.String(name.clone())) }
+    fdb.tuple.pack(items.view_of())
+}
+
+/// Pop the arguments of `n`, and run it if it needs no transaction. Returns the call to make in
+/// a transaction, if any. A failure here is a directory error.
+priv fn dir_args(mut m: Machine, idx: u64, n: str) -> Option<Call> needs { fdb.Sys } fails { Fatal } {
+    // Like the Python tester, look the current entry up before popping anything.
+    let .Some(e) = m.dirs.list.get_cloned(m.dirs.index) else { fail Fatal { msg: "no directory at the current index" } }
+    if n == "DIRECTORY_CREATE_SUBSPACE" {
+        let path = pop_tuple(mut m)?
+        let raw = m.stack.pop_bytes()?
+        m.dirs.list.push(.Subspace(fdb.tuple.Subspace.from_bytes(raw.view_of()).sub(path.view_of())))
+    } else if n == "DIRECTORY_CREATE_LAYER" {
+        let i1 = m.stack.pop_count()?
+        let i2 = m.stack.pop_count()?
+        let allow = m.stack.pop_int()?
+        let .Some(a) = m.dirs.list.get_cloned(i1) else { fail Fatal { msg: "no directory at index $i1" } }
+        let .Some(b) = m.dirs.list.get_cloned(i2) else { fail Fatal { msg: "no directory at index $i2" } }
+        if a is .Null || b is .Null {
+            m.dirs.list.push(.Null)
+        } else {
+            let layer = fdb.directory.DirectoryLayer.new(subspace_of(a)?, subspace_of(b)?, allow == 1)
+            m.dirs.list.push(.Layer(layer))
+        }
+    } else if n == "DIRECTORY_CHANGE" {
+        let i = m.stack.pop_count()?
+        m.dirs.index = i
+        let .Some(next) = m.dirs.list.get_cloned(i) else { fail Fatal { msg: "no directory at index $i" } }
+        if next is .Null { m.dirs.index = m.dirs.error_index }
+    } else if n == "DIRECTORY_SET_ERROR_INDEX" {
+        m.dirs.error_index = m.stack.pop_count()?
+    } else if n == "DIRECTORY_CREATE_OR_OPEN" {
+        let path = pop_path(mut m)?
+        let layer = pop_layer(mut m)?
+        return .Some(.CreateOrOpen(path, layer))
+    } else if n == "DIRECTORY_CREATE" {
+        let path = pop_path(mut m)?
+        let layer = pop_layer(mut m)?
+        let it = m.stack.pop()?
+        let prefix: Option<Vec<u8>> = match it.value {
+            .Nil => .None,
+            .Bytes(b) => .Some(b.clone()),
+            _ => fail Fatal { msg: "the prefix is not bytes" },
+        }
+        return .Some(.Create(path, layer, prefix))
+    } else if n == "DIRECTORY_OPEN" {
+        let path = pop_path(mut m)?
+        let layer = pop_layer(mut m)?
+        return .Some(.Open(path, layer))
+    } else if n == "DIRECTORY_MOVE" {
+        let old = pop_path(mut m)?
+        let new = pop_path(mut m)?
+        return .Some(.Move(old, new))
+    } else if n == "DIRECTORY_MOVE_TO" {
+        return .Some(.MoveTo(pop_path(mut m)?))
+    } else if n == "DIRECTORY_REMOVE" {
+        return .Some(.Remove(pop_optional_path(mut m)?))
+    } else if n == "DIRECTORY_REMOVE_IF_EXISTS" {
+        return .Some(.RemoveIfExists(pop_optional_path(mut m)?))
+    } else if n == "DIRECTORY_LIST" {
+        return .Some(.List(pop_optional_path(mut m)?))
+    } else if n == "DIRECTORY_EXISTS" {
+        return .Some(.Exists(pop_optional_path(mut m)?))
+    } else if n == "DIRECTORY_PACK_KEY" {
+        let t = pop_tuple(mut m)?
+        m.stack.push_bytes(idx, subspace_of(e)?.pack(t.view_of()).view_of())
+    } else if n == "DIRECTORY_UNPACK_KEY" {
+        let key = m.stack.pop_bytes()?
+        let s = subspace_of(e)?
+        let items = s.unpack(key.view_of()) catch { fdb.tuple.Error { msg } => fail Fatal { msg } }
+        for item in items { m.stack.push(idx, item.clone()) }
+    } else if n == "DIRECTORY_RANGE" {
+        let t = pop_tuple(mut m)?
+        let (b, end) = subspace_of(e)?.range(t.view_of())
+        m.stack.push_bytes(idx, b.view_of())
+        m.stack.push_bytes(idx, end.view_of())
+    } else if n == "DIRECTORY_CONTAINS" {
+        let key = m.stack.pop_bytes()?
+        let inside = subspace_of(e)?.contains(key.view_of())
+        m.stack.push(idx, .Int(if inside { 1 } else { 0 }))
+    } else if n == "DIRECTORY_OPEN_SUBSPACE" {
+        let t = pop_tuple(mut m)?
+        m.dirs.list.push(.Subspace(subspace_of(e)?.sub(t.view_of())))
+    } else if n == "DIRECTORY_LOG_SUBSPACE" {
+        return .Some(.LogSubspace(m.stack.pop_bytes()?))
+    } else if n == "DIRECTORY_LOG_DIRECTORY" {
+        return .Some(.LogDirectory(m.stack.pop_bytes()?))
+    } else if n == "DIRECTORY_STRIP_PREFIX" {
+        let s = m.stack.pop_bytes()?
+        let key = subspace_of(e)?.prefix
+        if s.len() < key.len() || !s.view_of()[0..key.len()].eq(key.view_of()) {
+            fail Fatal { msg: "the string does not start with the prefix of the directory" }
+        }
+        m.stack.push_bytes(idx, s.view_of()[key.len()..s.len()])
+    } else {
+        fail Fatal { msg: "unknown instruction $n" }
+    }
+    .None
+}
+
+/// The subspace of an entry: a subspace, or a directory that is not a partition.
+priv fn subspace_of(e: DirEntry) -> fdb.tuple.Subspace fails { Fatal } {
+    match e {
+        .Subspace(s) => s.clone(),
+        .Dir(o) => o.subspace() catch { _ => fail Fatal { msg: "a directory partition has no subspace" } },
+        _ => fail Fatal { msg: "the entry has no subspace" },
+    }
+}
+
+/// A tuple: its length, then its items, the first one on top.
+priv fn pop_tuple(mut m: Machine) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Fatal } {
+    let count = m.stack.pop_count()?
+    m.stack.pop_n(count)?
+}
+
+/// A path: a tuple of strings (or of UTF-8 bytes, which the Python tester decodes).
+priv fn pop_path(mut m: Machine) -> Vec<str> needs { fdb.Sys } fails { Fatal } {
+    let t = pop_tuple(mut m)?
+    let path: Vec<str> = []
+    for e in t {
+        match e {
+            .String(s) => path.push(s.clone()),
+            .Bytes(b) => path.push(std.text.from_utf8_slice(b.view_of()) catch { _ => fail Fatal { msg: "a path name is not UTF-8" } }),
+            _ => fail Fatal { msg: "a path name is not a string" },
+        }
+    }
+    path
+}
+
+/// A count, then a path if it is not 0: the empty path otherwise.
+priv fn pop_optional_path(mut m: Machine) -> Vec<str> needs { fdb.Sys } fails { Fatal } {
+    if m.stack.pop_int()? == 0 { return [] }
+    pop_path(mut m)?
+}
+
+/// A layer: bytes, or null for none.
+priv fn pop_layer(mut m: Machine) -> Vec<u8> needs { fdb.Sys } fails { Fatal } {
+    let it = m.stack.pop()?
+    match it.value {
+        .Nil => [],
+        .Bytes(b) => b.clone(),
+        _ => fail Fatal { msg: "the layer is not bytes" },
+    }
+}
+
+/// Make `call` on entry `e` in `tr`. `at` is the index of `e`, which the logs record.
+priv fn perform(e: DirEntry, tr: fdb.Transaction, call: Call, snapshot: bool, at: u64) -> Outcome needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Error } {
+    if call is .LogSubspace(prefix) {
+        let key = entry_key(e)?
+        tr.set(fdb.tuple.pack_with_prefix(prefix.view_of(), [.Int(at.to_i64())]).view_of(), key.view_of())
+        return .Nothing
+    }
+    match e {
+        .Layer(dl) => on_layer(dl, tr, call, snapshot, at)?,
+        .Dir(o) => on_dir(o, tr, call, snapshot, at)?,
+        // A subspace has no directory operations.
+        _ => fail .InvalidMetadata,
+    }
+}
+
+priv fn entry_key(e: DirEntry) -> Vec<u8> fails { fdb.directory.Error } {
+    match e {
+        .Subspace(s) => s.prefix.clone(),
+        .Dir(o) => o.key()?,
+        _ => fail .InvalidMetadata,
+    }
+}
+
+priv fn on_layer(dl: fdb.directory.DirectoryLayer, tr: fdb.Transaction, call: Call, snapshot: bool, at: u64) -> Outcome needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Error } {
+    match call {
+        .CreateOrOpen(path, layer) => .Dir(dl.create_or_open(tr, path.view_of(), layer.view_of())?),
+        .Create(path, layer, .None) => .Dir(dl.create(tr, path.view_of(), layer.view_of())?),
+        .Create(path, layer, .Some(prefix)) => .Dir(dl.create_with_prefix(tr, path.view_of(), layer.view_of(), prefix.view_of())?),
+        .Open(path, layer) => {
+            if snapshot { .Dir(dl.open_snapshot(tr, path.view_of(), layer.view_of())?) } else { .Dir(dl.open(tr, path.view_of(), layer.view_of())?) }
+        }
+        .Move(old, new) => .Dir(dl.move_directory(tr, old.view_of(), new.view_of())?),
+        .MoveTo(new) => .Dir(dl.move_to(tr, new.view_of())?),
+        .Remove(path) => {
+            dl.remove(tr, path.view_of())?
+            .Nothing
+        }
+        .RemoveIfExists(path) => {
+            let _ = dl.remove_if_exists(tr, path.view_of())?
+            .Nothing
+        }
+        .List(path) => {
+            if snapshot { .Names(dl.list_snapshot(tr, path.view_of())?) } else { .Names(dl.list(tr, path.view_of())?) }
+        }
+        .Exists(path) => {
+            if snapshot { .Flag(dl.exists_snapshot(tr, path.view_of())?) } else { .Flag(dl.exists(tr, path.view_of())?) }
+        }
+        .LogDirectory(prefix) => {
+            // The root of a layer always exists. The tester only makes layers outside
+            // partitions, whose path is empty, and a layer has no layer name.
+            let exists = dl.exists(tr, [])?
+            let children: Vec<str> = if exists { dl.list(tr, [])? } else { [] }
+            log_directory(tr, prefix.view_of(), at, [], [], exists, children.view_of())
+            .Nothing
+        }
+        .LogSubspace(_) => fail .InvalidMetadata,
+    }
+}
+
+priv fn on_dir(o: fdb.directory.DirectoryOutput, tr: fdb.Transaction, call: Call, snapshot: bool, at: u64) -> Outcome needs { fdb.Sys, std.sys.Random } fails { fdb.directory.Error } {
+    match call {
+        .CreateOrOpen(path, layer) => .Dir(o.create_or_open(tr, path.view_of(), layer.view_of())?),
+        .Create(path, layer, .None) => .Dir(o.create(tr, path.view_of(), layer.view_of())?),
+        .Create(path, layer, .Some(prefix)) => .Dir(o.create_with_prefix(tr, path.view_of(), layer.view_of(), prefix.view_of())?),
+        .Open(path, layer) => {
+            if snapshot { .Dir(o.open_snapshot(tr, path.view_of(), layer.view_of())?) } else { .Dir(o.open(tr, path.view_of(), layer.view_of())?) }
+        }
+        .Move(old, new) => .Dir(o.move_directory(tr, old.view_of(), new.view_of())?),
+        .MoveTo(new) => .Dir(o.move_to(tr, new.view_of())?),
+        .Remove(path) => {
+            o.remove(tr, path.view_of())?
+            .Nothing
+        }
+        .RemoveIfExists(path) => {
+            let _ = o.remove_if_exists(tr, path.view_of())?
+            .Nothing
+        }
+        .List(path) => {
+            if snapshot { .Names(o.list_snapshot(tr, path.view_of())?) } else { .Names(o.list(tr, path.view_of())?) }
+        }
+        .Exists(path) => {
+            if snapshot { .Flag(o.exists_snapshot(tr, path.view_of())?) } else { .Flag(o.exists(tr, path.view_of())?) }
+        }
+        .LogDirectory(prefix) => {
+            let exists = o.exists(tr, [])?
+            let children: Vec<str> = if exists { o.list(tr, [])? } else { [] }
+            log_directory(tr, prefix.view_of(), at, o.path().view_of(), o.layer().view_of(), exists, children.view_of())
+            .Nothing
+        }
+        .LogSubspace(_) => fail .InvalidMetadata,
+    }
+}
+
+/// `DIRECTORY_LOG_DIRECTORY`: the path, layer, existence and children of a directory, under
+/// `prefix + (at,)`.
+priv fn log_directory(tr: fdb.Transaction, prefix: [u8], at: u64, path: [str], layer: [u8], exists: bool, children: [str]) needs { fdb.Sys } {
+    let entry = fdb.tuple.Subspace.from_bytes(prefix).sub([.Int(at.to_i64())])
+    tr.set(entry.pack([fdb.tuple.Element.str("path")]).view_of(), pack_names(path).view_of())
+    tr.set(entry.pack([fdb.tuple.Element.str("layer")]).view_of(), fdb.tuple.pack([.Bytes(layer.to_vec())]).view_of())
+    tr.set(entry.pack([fdb.tuple.Element.str("exists")]).view_of(), fdb.tuple.pack([.Int(if exists { 1 } else { 0 })]).view_of())
+    tr.set(entry.pack([fdb.tuple.Element.str("children")]).view_of(), pack_names(children).view_of())
+}

@@ -51,7 +51,7 @@ turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
 |---|---|---|
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors, over the `fdb.Sys` service. `Sys.Live` loads `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread; `Sys.Memory` is FoundationDB in memory, for tests. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
-| `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
+| `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list` (the last three also with snapshot reads), `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
 | `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
@@ -166,7 +166,10 @@ fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs 
 The client is checked against FoundationDB's
 [bindingtester](https://github.com/apple/foundationdb/tree/main/bindings/bindingtester), which
 runs random instruction streams through the Blood tester (`bindingtester/`) and compares the
-results with the Python bindings. With the cluster running:
+results with the Python bindings. A round runs every test of the harness: `tuple`, `api` (alone
+and with up to ten machines at once; both also at an older API version), `directory` (with and
+without the snapshot variants of its reads) and `directory_hca` (up to ten machines creating
+directories at once). With the cluster running:
 
 ```sh
 scripts/setup_bindingtester.sh   # builds the tester, pins the harness, makes a Python venv

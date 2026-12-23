@@ -10,5 +10,6 @@ Package {
     deps: [
         Dep { name: "fdb", allow_ffi: true }
         Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.directory" }
     ]
 }

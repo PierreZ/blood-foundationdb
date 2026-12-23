@@ -61,11 +61,13 @@ pub linear struct Machine {
     pub stack: Stack
     pub tr_name: Vec<u8>
     pub last_version: i64 = 0
+    /// The directory list of the directory instructions.
+    pub dirs: Dirs
 }
 
 pub fn Machine.close(move m: Machine) needs { fdb.Sys } {
-    let Machine { prefix, stack, tr_name, last_version } = m
-    let _ = (prefix, tr_name, last_version)
+    let Machine { prefix, stack, tr_name, last_version, dirs } = m
+    let _ = (prefix, tr_name, last_version, dirs)
     stack.close()
 }
 
@@ -73,10 +75,10 @@ pub fn Machine.close(move m: Machine) needs { fdb.Sys } {
 priv const RESULT_NOT_PRESENT: str = "RESULT_NOT_PRESENT"
 
 /// Run the machine of `prefix` to the end of its instructions.
-pub fn run_machine(db: fdb.Database, prefix: [u8], ms: Machines) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+pub fn run_machine(db: fdb.Database, prefix: [u8], ms: Machines) needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Fatal } {
     let (begin, end) = fdb.tuple.range([.Bytes(prefix.to_vec())])
     let instructions = db.run { mut tr => try { tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})? } }?
-    let m = Machine { prefix: prefix.to_vec(), stack: Stack.new(), tr_name: prefix.to_vec() }
+    let m = Machine { prefix: prefix.to_vec(), stack: Stack.new(), tr_name: prefix.to_vec(), dirs: Dirs.new() }
     defer m.close()
     for idx in 0..instructions.len() {
         if ms.failed() { return }
@@ -116,7 +118,7 @@ priv fn parse_op(t: [fdb.tuple.Element]) -> Op fails { Fatal } {
 }
 
 /// Run one instruction. Returns `.None`; FoundationDB errors fail, and `run_machine` pushes them.
-priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys } fails { fdb.Error, Fatal } {
+priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fdb.tuple.Element>) -> Option<i32> needs { fdb.Sys, std.sys.Random } fails { fdb.Error, Fatal } {
     let op = parse_op(t.view_of())?
     let n = op.name
     if data_op(mut m, idx, n, t.view_of())? { return .None }
@@ -161,7 +163,8 @@ priv fn step(db: fdb.Database, mut m: Machine, ms: Machines, idx: u64, t: Vec<fd
         return .None
     }
     if n.starts_with("DIRECTORY_") {
-        fail Fatal { msg: "instruction $n is not supported yet" }
+        directory_op(db, mut m, ms, idx, n, op)?
+        return .None
     }
 
     if op.database {

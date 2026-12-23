@@ -123,6 +123,21 @@ pub fn DirectorySubspace.list(d: DirectorySubspace, tr: fdb.Transaction, path: [
     d.directory_layer.list(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
 }
 
+/// `open` with snapshot reads (`DirectoryLayer.open_snapshot`).
+pub fn DirectorySubspace.open_snapshot(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.open_snapshot(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer)?
+}
+
+/// `exists` with snapshot reads.
+pub fn DirectorySubspace.exists_snapshot(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    d.directory_layer.exists_snapshot(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
+}
+
+/// `list` with snapshot reads.
+pub fn DirectorySubspace.list_snapshot(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    d.directory_layer.list_snapshot(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
+}
+
 /// `DirectoryLayer.create_with_prefix` of `path` under this directory.
 pub fn DirectorySubspace.create_with_prefix(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
     d.directory_layer.create_with_prefix(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer, prefix)?
@@ -186,6 +201,22 @@ pub fn DirectoryPartition.exists(p: DirectoryPartition, tr: fdb.Transaction, pat
 /// at its root.
 pub fn DirectoryPartition.list(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
     p.directory_layer.list(tr, path)?
+}
+
+/// `open` with snapshot reads (`DirectoryLayer.open_snapshot`).
+pub fn DirectoryPartition.open_snapshot(p: DirectoryPartition, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    p.directory_layer.open_snapshot(tr, path, layer)?
+}
+
+/// `exists` with snapshot reads.
+pub fn DirectoryPartition.exists_snapshot(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    let dl = layer_for(p, path)
+    dl.exists_snapshot(tr, subpath(p.path.view_of(), dl, path).view_of())?
+}
+
+/// `list` with snapshot reads.
+pub fn DirectoryPartition.list_snapshot(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    p.directory_layer.list_snapshot(tr, path)?
 }
 
 /// Always fails with `ManualPrefixInPartition`, after the checks of `create`: the layer of a
@@ -329,6 +360,30 @@ pub fn DirectoryOutput.list(o: DirectoryOutput, tr: fdb.Transaction, path: [str]
     match o {
         .DirectorySubspace(d) => d.list(tr, path)?,
         .DirectoryPartition(p) => p.list(tr, path)?,
+    }
+}
+
+/// `open` with snapshot reads (`DirectoryLayer.open_snapshot`).
+pub fn DirectoryOutput.open_snapshot(o: DirectoryOutput, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.open_snapshot(tr, path, layer)?,
+        .DirectoryPartition(p) => p.open_snapshot(tr, path, layer)?,
+    }
+}
+
+/// `exists` with snapshot reads.
+pub fn DirectoryOutput.exists_snapshot(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.exists_snapshot(tr, path)?,
+        .DirectoryPartition(p) => p.exists_snapshot(tr, path)?,
+    }
+}
+
+/// `list` with snapshot reads.
+pub fn DirectoryOutput.list_snapshot(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.list_snapshot(tr, path)?,
+        .DirectoryPartition(p) => p.list_snapshot(tr, path)?,
     }
 }
 
