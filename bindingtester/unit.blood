@@ -1058,8 +1058,15 @@ priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys } fails { fdb.E
             fdb.Error { code } => retry_on(code),
         }
     }?
-    // Only check that a meaningful report comes back. The C API tests cover the details.
-    let status = std.text.from_utf8_lossy(db.get_client_status().wait()?.view_of())
+    // Only check that a meaningful report comes back. The C API tests cover the details. A
+    // libfdb_c older than 7.2 has no client status: nothing to check then.
+    let f = try { db.get_client_status()? } catch {
+        fdb.Error { code } => {
+            if code == fdb.UNSUPPORTED_OPERATION { return }
+            fail fdb.Error { code }
+        }
+    }
+    let status = std.text.from_utf8_lossy(f.wait()?.view_of())
     let compact = status.replace(" ", "").replace("\n", "").replace("\t", "")
     check(compact.contains("\"Healthy\":true"), "unit test failed: client status is not healthy: $status")?
 }

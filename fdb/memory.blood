@@ -59,8 +59,6 @@ priv const NO_COMMIT_VERSION: i32 = 2021
 priv const TRANSACTION_TOO_LARGE: i32 = 2101
 priv const KEY_TOO_LARGE: i32 = 2102
 priv const VALUE_TOO_LARGE: i32 = 2103
-priv const UNSUPPORTED_OPERATION: i32 = 2108
-priv const API_VERSION_NOT_SUPPORTED: i32 = 2203
 priv const EXACT_MODE_WITHOUT_LIMITS: i32 = 2210
 
 priv const KEY_SIZE_LIMIT: u64 = 10000
@@ -425,7 +423,7 @@ priv fn mem_boot(mut m: Mem, api_version: i32) -> i32 {
     if m.stopped { return NETWORK_CANNOT_BE_RESTARTED }
     let v = if api_version == 0 && m.api_version != 0 { m.api_version } else if api_version == 0 { API_VERSION } else { api_version }
     if m.api_version != 0 { return if v == m.api_version { 0 } else { API_VERSION_ALREADY_SET } }
-    if v > API_VERSION || v < 510 { return API_VERSION_NOT_SUPPORTED }
+    if v > API_VERSION || v < MIN_API_VERSION { return API_VERSION_NOT_SUPPORTED }
     m.api_version = v
     0
 }
@@ -797,7 +795,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.databases[db - 1] = false })
     }
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {}
-    fn database_get_client_status(db: u64) -> u64 { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
+    fn database_get_client_status(db: u64) -> u64 fails { Error } { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
     fn database_create_transaction(db: u64) -> u64 fails { Error } {
         let out: u64 = 0
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.txs.push(tx_new()); out = m.txs.len() } })

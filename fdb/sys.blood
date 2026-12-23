@@ -29,7 +29,8 @@ pub shareable service Sys {
     priv fn create_database(path: [u8]) -> u64 fails { Error };
     priv fn database_destroy(db: u64);
     priv fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error };
-    priv fn database_get_client_status(db: u64) -> u64;
+    /// Fails with `unsupported_operation` on a libfdb_c older than 7.2.
+    priv fn database_get_client_status(db: u64) -> u64 fails { Error };
     priv fn database_create_transaction(db: u64) -> u64 fails { Error };
 
     priv fn transaction_destroy(tr: u64);
@@ -111,7 +112,11 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {
         check(Native.database_set_option(db, option, value))?
     }
-    fn database_get_client_status(db: u64) -> u64 { Native.database_get_client_status(db) }
+    fn database_get_client_status(db: u64) -> u64 fails { Error } {
+        let raw: u64 = 0
+        check(Native.database_get_client_status(db, mut raw))?
+        raw
+    }
     fn database_create_transaction(db: u64) -> u64 fails { Error } {
         let raw: u64 = 0
         check(Native.database_create_transaction(db, mut raw))?

@@ -61,7 +61,7 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
     fn create_database(path: [u8]) -> u64 fails { Error } { Sys.create_database(path)? }
     fn database_destroy(db: u64) { Sys.database_destroy(db) }
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } { Sys.database_set_option(db, option, value)? }
-    fn database_get_client_status(db: u64) -> u64 { Sys.database_get_client_status(db) }
+    fn database_get_client_status(db: u64) -> u64 fails { Error } { Sys.database_get_client_status(db)? }
     fn database_create_transaction(db: u64) -> u64 fails { Error } { Sys.database_create_transaction(db)? }
     fn transaction_destroy(tr: u64) { Sys.transaction_destroy(tr) }
     fn transaction_reset(tr: u64) { Sys.transaction_reset(tr) }

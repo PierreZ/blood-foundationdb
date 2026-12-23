@@ -53,6 +53,38 @@ jobs:
           nix develop -c blood run table.main
           nix develop -c blood run documents.main
 
+  # The client against older client libraries, each with a cluster of its release (#73). The
+  # test job covers 7.4, the release of the embedded headers; 7.1 is the oldest supported.
+  older-libfdb:
+    name: older libfdb_c (${{ matrix.shell }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [fdb73, fdb71]
+    runs-on: ubuntu-latest
+    env:
+      DEV: nix develop .#${{ matrix.shell }} -c
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Fetch Blood dependencies
+        run: $DEV blood pkg fetch
+      - name: Start FoundationDB
+        run: |
+          $DEV scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
+      - name: Test
+        run: $DEV blood test
+      - name: Exit without stop
+        run: $DEV scripts/exit_check.sh 20
+      - name: Boot and stop
+        run: $DEV scripts/boot_check.sh
+      - name: Example
+        run: $DEV blood run hello.main
+
   bindingtester:
     runs-on: ubuntu-latest
     steps:

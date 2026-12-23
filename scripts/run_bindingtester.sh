@@ -9,6 +9,9 @@
 set -uo pipefail
 
 api=740
+# Older API versions the client supports (#73), one per iteration in turn: the oldest, 520, and
+# the first of each release line since.
+older=(520 610 620 630 700 710 720 730)
 root=$(pwd)
 fdb_dir="$root/target/foundationdb"
 python="$root/target/bt-venv/bin/python"
@@ -55,6 +58,9 @@ for i in $(seq "$START" "$END"); do
   run_test --num-ops 1000 --api-version $api --test-name api --compare python blood
   # Five machines at once on one database: no comparison, the harness checks they all finish.
   run_test --num-ops 1000 --api-version $api --test-name api --concurrency 5 blood
+  old=${older[$(((i - 1) % ${#older[@]}))]}
+  run_test --num-ops 1000 --api-version "$old" --test-name tuple --compare python blood
+  run_test --num-ops 1000 --api-version "$old" --test-name api --compare python blood
 done
 
 echo

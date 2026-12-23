@@ -33,6 +33,13 @@ test "a boot that failed can be tried again" {
     }
 }
 
+test "a boot below MIN_API_VERSION fails" {
+    provide { Sys.Memory } {
+        expect_code(boot_code(510), 2203, "boot at 510")?
+        expect_code(boot_code(MIN_API_VERSION), 0, "boot at MIN_API_VERSION")?
+    }
+}
+
 test "the process keeps the API version of its first boot" {
     provide { Sys.Memory } {
         expect_code(boot_code(630), 0, "first boot at 630")?

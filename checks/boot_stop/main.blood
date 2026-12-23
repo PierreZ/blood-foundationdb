@@ -5,6 +5,9 @@
 ///   cause (2022), not with `api_version_already_set` (2201) from the second one on.
 /// - `other-version`: a boot at another version than the one selected fails with 2201, and
 ///   `boot()` keeps the selected version.
+/// - `unsupported-version`: boots at 510 (older than `MIN_API_VERSION`) and past the library's
+///   maximum fail with `api_version_not_supported` (2203); then `boot()` selects the library's
+///   maximum when it is older than `API_VERSION` (#73), and a write goes through.
 /// - `restart`: a boot after `stop` fails with `network_cannot_be_restarted` (2025).
 /// - `wait-after-stop`: a wait on a pending future (a watch) fails with `shutdown_in_progress`
 ///   (1043) once the network is stopped, whether it started before the stop or after.
@@ -24,6 +27,7 @@ pub fn main() -> u8 {
         let problems = match case {
             "failed-boot" => failed_boot(),
             "other-version" => other_version(),
+            "unsupported-version" => unsupported_version(),
             "restart" => restart(),
             "wait-after-stop" => wait_after_stop(),
             _ => {
@@ -63,10 +67,20 @@ priv fn failed_boot() -> u64 needs { fdb.Sys, std.sys.Stdio } {
 }
 
 priv fn other_version() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let v = fdb.default_api_version()
     let p = expect("boot", boot_code(0), 0)
-    p += expect("boot at 630 after a boot at ${fdb.API_VERSION}", boot_code(630), fdb.API_VERSION_ALREADY_SET)
+    p += expect("boot at 630 after a boot at $v", boot_code(630), fdb.API_VERSION_ALREADY_SET)
     p += expect("boot() again", boot_code(0), 0)
-    p += expect("boot at ${fdb.API_VERSION} again", boot_code(fdb.API_VERSION), 0)
+    p += expect("boot at $v again", boot_code(v), 0)
+    p + expect("write after the boots", write_code(), 0)
+}
+
+priv fn unsupported_version() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let max = fdb.max_api_version()
+    let p = expect("boot at 510", boot_code(510), fdb.API_VERSION_NOT_SUPPORTED)
+    p += expect("boot at ${max + 1}", boot_code(max + 1), fdb.API_VERSION_NOT_SUPPORTED)
+    p += expect("boot()", boot_code(0), 0)
+    p += expect("boot at the default ${fdb.default_api_version()}", boot_code(fdb.default_api_version()), 0)
     p + expect("write after the boots", write_code(), 0)
 }
 
