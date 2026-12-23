@@ -33,7 +33,7 @@ pub fn Database.get_client_status(db: Database) -> KeyFuture needs { Sys } {
 
 /// A new transaction, for callers that drive it themselves. Most code wants `run`.
 pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fails { Error } {
-    Transaction { raw: Sys.database_create_transaction(db.raw)? }
+    Transaction { raw: Sys.database_create_transaction(db.raw)?, lock: std.sync.Mutex.new(()) }
 }
 
 /// Run `body` in a transaction and commit it, retrying both on retryable errors as
