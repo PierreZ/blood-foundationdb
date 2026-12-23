@@ -1,0 +1,8 @@
+/// The boot and stop rules on a real cluster, one case per process: run by `scripts/boot_check.sh`.
+Package {
+    name: "boot_stop"
+    version: "0.1.0"
+    src: "."
+    entry: "boot_stop.main"
+    deps: [Dep { name: "fdb", allow_ffi: true }]
+}
