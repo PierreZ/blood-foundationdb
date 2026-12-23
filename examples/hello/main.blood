@@ -13,7 +13,7 @@ pub fn main() -> u8 {
             }
         }
         std.sys.Stdio.write_out("$outcome\n") ?? ()
-        // The network thread must be stopped before the process exits.
+        // Optional: the client also stops the network when `main` returns.
         fdb.stop() ?? ()
     }
     0

@@ -208,14 +208,68 @@ static void* run_network(void* arg) {
 
 int bfdb_stop(void);
 
-// At exit, stop the network and join its thread before libfdb_c's static destructors run:
-// exiting while the network thread still runs can crash the process (SIGSEGV or SIGABRT in the
-// network thread). Registered after libfdb_c is loaded, so it runs before its destructors.
+// Stopping the network at process exit
+//
+// The C API wants fdb_stop_network() and a join of the network thread before the process exits.
+// Programs often skip fdb.stop(), so the shim does it at exit. When it does so matters.
+//
+// libfdb_c is C++. Its function-local statics are built by whichever thread reaches them first,
+// and their destructors are registered with __cxa_atexit at that moment. exit() runs everything
+// registered with atexit and __cxa_atexit as one list, newest first. Some of these statics are
+// first reached by the network thread after the network started, and the network thread uses
+// them again while it shuts down: with client tracing on, `statState` in systemMonitor() is
+// built when a database connects, and runNetwork() calls systemMonitor() once more after its
+// event loop returns. An atexit hook registered at boot is older than those destructors, so it
+// runs after them, and the network thread then shuts down on destroyed state: SIGSEGV with
+// tracing on, a silent heap-use-after-free without (seen with AddressSanitizer).
+//
+// exit() runs the thread-local destructors of the calling thread before that list: glibc's
+// __run_exit_handlers calls __call_tls_dtors first, and Apple's exit() runs the _tlv_atexit
+// destructors first. So a load-time constructor registers a thread-local destructor of the main
+// thread that stops the network. It runs before every libfdb_c destructor, whenever those were
+// registered and whichever thread booted the network. The Rust client does the same
+// (foundationdb-rs, foundationdb/src/api.rs, "Stopping the network at process exit"); Python and
+// Java stop from their own shutdown hooks, which run before exit() starts.
+//
+// The atexit hook registered at boot stays as the fallback (both go through the idempotent
+// bfdb_stop): it is what runs where the thread-local destructor cannot be registered (musl,
+// other systems) and when exit() is called from another thread, which runs that thread's
+// destructors, not the main thread's. With tracing on, that case still crashes: call fdb.stop()
+// before such an exit. If the main thread ends with pthread_exit while other threads go on, the
+// network stops then. Neither hook does anything when this client did not start the network.
+//
+// None of this replaces fdb.stop() at the end of a program that cares about a clean shutdown.
+
 static void stop_at_exit(void) {
     if (!pthread_equal(pthread_self(), network_thread)) {
         bfdb_stop();
     }
 }
+
+static void stop_at_main_thread_exit(void* arg) {
+    (void)arg;
+    stop_at_exit();
+}
+
+#if defined(__APPLE__)
+extern void _tlv_atexit(void (*func)(void*), void* arg);
+
+__attribute__((constructor)) static void arm_main_thread_exit(void) {
+    _tlv_atexit(stop_at_main_thread_exit, NULL);
+}
+#elif defined(__linux__)
+// Weak: musl has no __cxa_thread_atexit_impl, and the atexit fallback then does the work.
+extern int __cxa_thread_atexit_impl(void (*func)(void*), void* arg, void* dso_handle)
+    __attribute__((weak));
+extern void* __dso_handle;
+
+// Load-time constructors run on the main thread, before main, in an executable.
+__attribute__((constructor)) static void arm_main_thread_exit(void) {
+    if (__cxa_thread_atexit_impl != NULL) {
+        __cxa_thread_atexit_impl(stop_at_main_thread_exit, NULL, &__dso_handle);
+    }
+}
+#endif
 
 // 0 when libfdb_c cannot be loaded (`boot` then says why).
 int bfdb_get_max_api_version(void) {
@@ -254,6 +308,7 @@ int bfdb_boot(int api_version) {
         goto out;
     }
     network_state = 1;
+    // The fallback, see "Stopping the network at process exit".
     atexit(stop_at_exit);
 out:
     pthread_mutex_unlock(&network_lock);
