@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -671,11 +672,20 @@ int bfdb_future_error(uint64_t f) {
 // signals them once the network thread is gone. The callback's part (signal, then drop its
 // reference) is done exactly once, by whichever of the callback and the stop claims it first. A
 // waiter that wakes to a future that is not ready knows that the network stopped.
+//
+// When the process is out of descriptors, the handoff has no descriptor (`read_fd` -1): the
+// signal is `fired` with a condition variable, and the waiter blocks its thread on it in
+// bfdb_future_wait_blocking (#71). So does a waiter whose poller could not get a descriptor,
+// on the handoff's descriptor itself. Either way the wait needs no new descriptor and is still
+// woken by the callback or the stop, but it cannot be cancelled.
 typedef struct bfdb_handoff {
     atomic_int refs;
     atomic_int fired;
     int read_fd;
     int write_fd;
+    // Only when `read_fd` is -1.
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
     // In `waiters` from bfdb_future_wait_start until bfdb_future_wait_release, under
     // waiters_lock. Listed implies that the waiter's reference is held.
     struct bfdb_handoff* prev;
@@ -691,9 +701,14 @@ static void handoff_release(bfdb_handoff* h) {
     if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) {
         return;
     }
-    close(h->read_fd);
-    if (h->write_fd != h->read_fd) {
-        close(h->write_fd);
+    if (h->read_fd < 0) {
+        pthread_cond_destroy(&h->cond);
+        pthread_mutex_destroy(&h->lock);
+    } else {
+        close(h->read_fd);
+        if (h->write_fd != h->read_fd) {
+            close(h->write_fd);
+        }
     }
     free(h);
 }
@@ -716,11 +731,18 @@ static void handoff_signal_once(bfdb_handoff* h) {
     if (atomic_exchange_explicit(&h->fired, 1, memory_order_acq_rel) != 0) {
         return;
     }
-    uint64_t one = 1;
-    ssize_t n;
-    do {
-        n = write(h->write_fd, &one, sizeof one);
-    } while (n < 0 && errno == EINTR);
+    if (h->read_fd < 0) {
+        // The waiter checks `fired` under the lock, so it cannot miss this broadcast.
+        pthread_mutex_lock(&h->lock);
+        pthread_cond_broadcast(&h->cond);
+        pthread_mutex_unlock(&h->lock);
+    } else {
+        uint64_t one = 1;
+        ssize_t n;
+        do {
+            n = write(h->write_fd, &one, sizeof one);
+        } while (n < 0 && errno == EINTR);
+    }
     handoff_release(h);
 }
 
@@ -753,13 +775,20 @@ static int handoff_signal(bfdb_handoff* h) {
     h->read_fd = fd;
     h->write_fd = fd;
 #else
+    // macOS has no pipe2, so a concurrent exec may inherit these two descriptors before
+    // FD_CLOEXEC is set. They only carry a wake, so the leak is harmless.
     int fds[2];
     if (pipe(fds) != 0) {
         return -1;
     }
     for (int i = 0; i < 2; i++) {
-        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+        int flags = fcntl(fds[i], F_GETFL);
+        if (fcntl(fds[i], F_SETFD, FD_CLOEXEC) != 0 || flags < 0 ||
+            fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) != 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
     }
     h->read_fd = fds[0];
     h->write_fd = fds[1];
@@ -771,6 +800,7 @@ static int handoff_signal(bfdb_handoff* h) {
 // it as the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops
 // its reference with bfdb_future_wait_release(*out_handoff). The callback (or the stop) may
 // already have signalled. Fails with shutdown_in_progress (1043) once the network is stopped.
+// Out of descriptors, `*out_fd` is -1: the waiter blocks in bfdb_future_wait_blocking instead.
 int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
     *out_handoff = 0;
     *out_fd = -1;
@@ -779,8 +809,17 @@ int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
         return ERR_INTERNAL;
     }
     if (handoff_signal(h) != 0) {
-        free(h);
-        return ERR_INTERNAL;
+        h->read_fd = -1;
+        h->write_fd = -1;
+        if (pthread_mutex_init(&h->lock, NULL) != 0) {
+            free(h);
+            return ERR_INTERNAL;
+        }
+        if (pthread_cond_init(&h->cond, NULL) != 0) {
+            pthread_mutex_destroy(&h->lock);
+            free(h);
+            return ERR_INTERNAL;
+        }
     }
     atomic_init(&h->refs, 2);
     atomic_init(&h->fired, 0);
@@ -811,6 +850,23 @@ int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
     *out_handoff = HANDLE(h);
     *out_fd = h->read_fd;
     return 0;
+}
+
+// The park of a waiter that cannot poll (step 3 without a poller): block the thread until the
+// callback or the stop signals the handoff. Needs no new descriptor and cannot be cancelled.
+void bfdb_future_wait_blocking(uint64_t handoff) {
+    bfdb_handoff* h = (bfdb_handoff*)(uintptr_t)handoff;
+    if (h->read_fd < 0) {
+        pthread_mutex_lock(&h->lock);
+        while (atomic_load_explicit(&h->fired, memory_order_acquire) == 0) {
+            pthread_cond_wait(&h->cond, &h->lock);
+        }
+        pthread_mutex_unlock(&h->lock);
+        return;
+    }
+    struct pollfd p = {.fd = h->read_fd, .events = POLLIN, .revents = 0};
+    while (poll(&p, 1, -1) < 0 && errno == EINTR) {
+    }
 }
 
 // Release (step 6): unlist the handoff and drop the waiter's reference. 0 is no handoff.

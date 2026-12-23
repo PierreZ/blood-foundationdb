@@ -41,26 +41,26 @@ test "a moved directory keeps its prefix and subdirectories" {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (_, dl) = fresh_layer(db, "move")?
-        let a = dl.create_db(db, ["a"], b"layer-a")?
+        let a = dl.create_db(db, ["a"], b"layer-a")?.as_subspace()?
         let child = dl.create_db(db, ["a", "child"], [])?
         dl.create_db(db, ["dest"], [])?
         db.write { mut tr => tr.set(a.pack([.Int(1)]).view_of(), b"one") }?
         let moved = dl.move_directory_db(db, ["a"], ["dest", "b"])?
-        assert moved.path == ["dest", "b"]
-        assert moved.key() == a.key()
-        assert moved.layer == std.bytes.of_str("layer-a")
+        assert moved.path() == ["dest", "b"]
+        assert moved.key()? == a.key()
+        assert moved.layer() == std.bytes.of_str("layer-a")
         assert !dl.exists_db(db, ["a"])?
         assert dl.list_db(db, [])? == ["dest"]
         assert dl.list_db(db, ["dest"])? == ["b"]
-        assert dl.open_db(db, ["dest", "b"], [])?.key() == a.key()
-        assert dl.open_db(db, ["dest", "b", "child"], [])?.key() == child.key()
+        assert dl.open_db(db, ["dest", "b"], [])?.key()? == a.key()
+        assert dl.open_db(db, ["dest", "b", "child"], [])?.key()? == child.key()?
         // The contents did not move.
         assert read(db, a.pack([.Int(1)]).view_of())? == .Some(std.bytes.of_str("one"))
         // A rename at the root.
         let renamed = dl.move_directory_db(db, ["dest"], ["top"])?
-        assert renamed.path == ["top"]
+        assert renamed.path() == ["top"]
         assert dl.list_db(db, [])? == ["top"]
-        assert dl.open_db(db, ["top", "b", "child"], [])?.key() == child.key()
+        assert dl.open_db(db, ["top", "b", "child"], [])?.key()? == child.key()?
     }
 }
 
@@ -94,11 +94,11 @@ test "a subspace moves itself and its subdirectories" {
         let app = dl.create_db(db, ["app"], [])?
         let users = run(db) { mut tr => try { app.create(tr, ["users"], [])? } }?
         let renamed = run(db) { mut tr => try { app.move_directory(tr, ["users"], ["people"])? } }?
-        assert renamed.path == ["app", "people"]
-        assert renamed.key() == users.key()
+        assert renamed.path() == ["app", "people"]
+        assert renamed.key()? == users.key()?
         let moved = run(db) { mut tr => try { app.move_to(tr, ["other"])? } }?
-        assert moved.path == ["other"]
-        assert moved.key() == app.key()
+        assert moved.path() == ["other"]
+        assert moved.key()? == app.key()?
         assert dl.list_db(db, [])? == ["other"]
         assert dl.list_db(db, ["other"])? == ["people"]
     }
@@ -109,10 +109,10 @@ test "remove clears the directory, its subdirectories and their contents" {
         let db = fdb.Database.open_default()?
         defer db.close()
         let (base, dl) = fresh_layer(db, "remove")?
-        let keep = dl.create_db(db, ["keep"], [])?
-        let a = dl.create_db(db, ["a"], [])?
-        let b = dl.create_db(db, ["a", "b"], [])?
-        let c = dl.create_db(db, ["a", "b", "c"], [])?
+        let keep = dl.create_db(db, ["keep"], [])?.as_subspace()?
+        let a = dl.create_db(db, ["a"], [])?.as_subspace()?
+        let b = dl.create_db(db, ["a", "b"], [])?.as_subspace()?
+        let c = dl.create_db(db, ["a", "b", "c"], [])?.as_subspace()?
         db.write { mut tr =>
             tr.set(keep.pack([.Int(0)]).view_of(), b"k")
             tr.set(a.pack([.Int(0)]).view_of(), b"a")
@@ -137,7 +137,7 @@ test "remove clears the directory, its subdirectories and their contents" {
         }
         // The path can be created again, with a new prefix.
         let again = dl.create_db(db, ["a"], [])?
-        assert again.key() != a.key()
+        assert again.key()? != a.key()
     }
 }
 
@@ -175,21 +175,6 @@ test "a subspace removes itself or a subdirectory" {
     }
 }
 
-test "a partition is removed whole" {
-    provide { fdb.Cluster, std.sys.Random.Live } {
-        let db = fdb.Database.open_default()?
-        defer db.close()
-        let (_, dl) = fresh_layer(db, "remove-partition")?
-        let p = dl.create_db(db, ["p"], b"partition")?
-        db.write { mut tr => tr.set(p.pack([.Int(0)]).view_of(), b"inside") }?
-        assert remove_error(dl, db, ["p", "inner"]) == .Some(.PartitionUnsupported)
-        assert move_error(dl, db, ["p", "inner"], ["q"]) == .Some(.PartitionUnsupported)
-        dl.remove_db(db, ["p"])?
-        assert !dl.exists_db(db, ["p"])?
-        assert count_under(db, p.key().view_of())? == 0
-    }
-}
-
 test "a manual prefix is used when it is free" {
     provide { fdb.Cluster, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
@@ -197,9 +182,9 @@ test "a manual prefix is used when it is free" {
         let (base, dl) = fresh_manual_layer(db, "manual")?
         let prefix = base.pack([fdb.tuple.Element.str("mine")])
         let d = dl.create_with_prefix_db(db, ["m"], b"lay", prefix.view_of())?
-        assert d.key() == prefix
-        assert d.layer == std.bytes.of_str("lay")
-        assert dl.open_db(db, ["m"], [])?.key() == prefix
+        assert d.key()? == prefix
+        assert d.layer() == std.bytes.of_str("lay")
+        assert dl.open_db(db, ["m"], [])?.key()? == prefix
         // Inside, around or equal to a directory's prefix: in use.
         let inside = prefix.clone()
         inside.push(1)
@@ -217,9 +202,9 @@ test "a manual prefix is used when it is free" {
         assert manual_error(dl, db, ["m"], other.view_of()) == .Some(.AlreadyExists)
         // A manual prefix and automatic ones side by side.
         let auto = dl.create_db(db, ["auto"], [])?
-        assert auto.key() != prefix
+        assert auto.key()? != prefix
         let nested = dl.create_with_prefix_db(db, ["m", "sub"], [], other.view_of())?
-        assert nested.key() == other
+        assert nested.key()? == other
         assert dl.list_db(db, ["m"])? == ["sub"]
     }
 }

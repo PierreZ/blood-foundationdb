@@ -1,0 +1,12 @@
+/// Keep a sparse row of theatre seats, with the vector design recipe.
+Package {
+    name: "vector"
+    version: "0.1.0"
+    src: "."
+    entry: "vector.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}

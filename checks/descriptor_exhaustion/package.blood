@@ -1,0 +1,8 @@
+/// A program that runs many concurrent transactions: run by `scripts/descriptor_check.sh`.
+Package {
+    name: "descriptor_exhaustion"
+    version: "0.1.0"
+    src: "."
+    entry: "descriptor_exhaustion.main"
+    deps: [Dep { name: "fdb", allow_ffi: true }]
+}

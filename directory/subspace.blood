@@ -1,4 +1,5 @@
-/// Directories as subspaces.
+/// Directories as subspaces, directory partitions, and `DirectoryOutput`, the result of every
+/// directory operation.
 namespace fdb.directory
 
 /// An open directory: the subspace of its contents, with the path it was opened at and its
@@ -7,11 +8,32 @@ pub struct DirectorySubspace {
     /// The contents of the directory: every key the application stores in it starts with
     /// `subspace.prefix`.
     pub subspace: fdb.tuple.Subspace
-    /// The path of the directory, from the root of its directory layer.
+    /// The path of the directory, from the root of the directory layer it was opened through
+    /// (partitions included).
     pub path: Vec<str>
     /// The layer the directory was created with, empty when it has none.
     pub layer: Vec<u8>
     priv directory_layer: DirectoryLayer
+}
+
+/// An open directory partition: a directory whose prefix holds a directory layer of its own.
+/// Its directory operations take paths relative to it and go to that layer, except the ones on
+/// the partition itself (`exists`, `remove` and `remove_if_exists` of the empty path, and
+/// `move_to`), which go to the layer that holds the partition. It has no subspace: application
+/// keys go in the directories inside it.
+pub struct DirectoryPartition {
+    /// The path of the partition, from the root of the directory layer it was opened through.
+    pub path: Vec<str>
+    priv prefix: Vec<u8>
+    priv directory_layer: DirectoryLayer
+    priv parent_directory_layer: DirectoryLayer
+}
+
+/// What a directory operation opens: a directory, or a directory partition (a directory created
+/// with the layer `b"partition"`).
+pub enum DirectoryOutput {
+    DirectorySubspace(DirectorySubspace)
+    DirectoryPartition(DirectoryPartition)
 }
 
 /// The prefix of the directory's contents.
@@ -39,69 +61,314 @@ pub fn DirectorySubspace.contains(d: DirectorySubspace, key: [u8]) -> bool {
     d.subspace.contains(key)
 }
 
-/// The directory layer the directory belongs to.
+/// The directory layer the directory belongs to: the layer of the partition it is in, if any.
 pub fn DirectorySubspace.directory_layer(d: DirectorySubspace) -> DirectoryLayer {
     d.directory_layer.clone()
 }
 
-/// `path` under this directory, as a path from the root.
-priv fn DirectorySubspace.absolute(d: DirectorySubspace, path: [str]) -> Vec<str> {
-    let out = d.path.clone()
+/// The layer of a partition, `b"partition"`.
+pub fn DirectoryPartition.layer(p: DirectoryPartition) -> Vec<u8> {
+    std.bytes.of_str("partition")
+}
+
+/// The partition's own directory layer, which holds the directories inside it. Its paths are
+/// relative to the partition.
+pub fn DirectoryPartition.directory_layer(p: DirectoryPartition) -> DirectoryLayer {
+    p.directory_layer.clone()
+}
+
+/// `path` under a directory at `dir_path`, as a path from the root of `dl`, the layer of that
+/// directory or of the partition that holds it.
+priv fn subpath(dir_path: [str], dl: DirectoryLayer, path: [str]) -> Vec<str> {
+    let out = dir_path[dl.path.len()..].to_vec()
     for name in path { out.push(name.clone()) }
     out
 }
 
+/// Move the directory at `dir_path` to `new_path`, both from the root of the outermost layer,
+/// with `dl`, the layer that holds the directory.
+priv fn move_to_in(dl: DirectoryLayer, tr: fdb.Transaction, dir_path: [str], new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    let n = dl.path.len()
+    if new_path.len() < n { fail .CannotMoveBetweenPartitions }
+    for i in 0..n {
+        if new_path[i] != dl.path[i] { fail .CannotMoveBetweenPartitions }
+    }
+    dl.move_directory(tr, dir_path[n..], new_path[n..])?
+}
+
 /// `DirectoryLayer.create_or_open` of `path` under this directory.
-pub fn DirectorySubspace.create_or_open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
-    d.directory_layer.create_or_open(tr, d.absolute(path).view_of(), layer)?
+pub fn DirectorySubspace.create_or_open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.create_or_open(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.open` of `path` under this directory.
-pub fn DirectorySubspace.open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
-    d.directory_layer.open(tr, d.absolute(path).view_of(), layer)?
+pub fn DirectorySubspace.open(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.open(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.create` of `path` under this directory.
-pub fn DirectorySubspace.create(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
-    d.directory_layer.create(tr, d.absolute(path).view_of(), layer)?
+pub fn DirectorySubspace.create(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.create(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer)?
 }
 
 /// `DirectoryLayer.exists` of `path` under this directory: the empty path is the directory
 /// itself.
 pub fn DirectorySubspace.exists(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
-    d.directory_layer.exists(tr, d.absolute(path).view_of())?
+    d.directory_layer.exists(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
 }
 
 /// `DirectoryLayer.list` of `path` under this directory: the empty path lists the directory
 /// itself.
 pub fn DirectorySubspace.list(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
-    d.directory_layer.list(tr, d.absolute(path).view_of())?
+    d.directory_layer.list(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
 }
 
 /// `DirectoryLayer.create_with_prefix` of `path` under this directory.
-pub fn DirectorySubspace.create_with_prefix(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
-    d.directory_layer.create_with_prefix(tr, d.absolute(path).view_of(), layer, prefix)?
+pub fn DirectorySubspace.create_with_prefix(d: DirectorySubspace, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    d.directory_layer.create_with_prefix(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of(), layer, prefix)?
 }
 
 /// `DirectoryLayer.move_directory` of `old_path` to `new_path`, both under this directory.
-pub fn DirectorySubspace.move_directory(d: DirectorySubspace, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectorySubspace needs { fdb.Sys } fails { Error } {
-    d.directory_layer.move_directory(tr, d.absolute(old_path).view_of(), d.absolute(new_path).view_of())?
+pub fn DirectorySubspace.move_directory(d: DirectorySubspace, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    let old = subpath(d.path.view_of(), d.directory_layer, old_path)
+    let new = subpath(d.path.view_of(), d.directory_layer, new_path)
+    d.directory_layer.move_directory(tr, old.view_of(), new.view_of())?
 }
 
-/// Move this directory to `new_path`, a path from the root of its directory layer. The
-/// returned directory has the same prefix and the new path.
-pub fn DirectorySubspace.move_to(d: DirectorySubspace, tr: fdb.Transaction, new_path: [str]) -> DirectorySubspace needs { fdb.Sys } fails { Error } {
-    d.directory_layer.move_directory(tr, d.path.view_of(), new_path)?
+/// Move this directory to `new_path`, a path from the root of the directory layer it was opened
+/// through, inside the same partition (`CannotMoveBetweenPartitions` otherwise). The returned
+/// directory has the same prefix and the new path.
+pub fn DirectorySubspace.move_to(d: DirectorySubspace, tr: fdb.Transaction, new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    move_to_in(d.directory_layer, tr, d.path.view_of(), new_path)?
 }
 
 /// `DirectoryLayer.remove` of `path` under this directory: the empty path removes the
 /// directory itself.
 pub fn DirectorySubspace.remove(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) needs { fdb.Sys } fails { Error } {
-    d.directory_layer.remove(tr, d.absolute(path).view_of())?
+    d.directory_layer.remove(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
 }
 
 /// `DirectoryLayer.remove_if_exists` of `path` under this directory: the empty path is the
 /// directory itself.
 pub fn DirectorySubspace.remove_if_exists(d: DirectorySubspace, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
-    d.directory_layer.remove_if_exists(tr, d.absolute(path).view_of())?
+    d.directory_layer.remove_if_exists(tr, subpath(d.path.view_of(), d.directory_layer, path).view_of())?
+}
+
+/// The layer that handles `path` under the partition: the one that holds the partition for
+/// the partition itself, the partition's own layer below it.
+priv fn layer_for(p: DirectoryPartition, path: [str]) -> DirectoryLayer {
+    if path.is_empty() { p.parent_directory_layer.clone() } else { p.directory_layer.clone() }
+}
+
+/// `DirectoryLayer.create_or_open` of `path` inside the partition.
+pub fn DirectoryPartition.create_or_open(p: DirectoryPartition, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    p.directory_layer.create_or_open(tr, path, layer)?
+}
+
+/// `DirectoryLayer.open` of `path` inside the partition.
+pub fn DirectoryPartition.open(p: DirectoryPartition, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    p.directory_layer.open(tr, path, layer)?
+}
+
+/// `DirectoryLayer.create` of `path` inside the partition.
+pub fn DirectoryPartition.create(p: DirectoryPartition, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    p.directory_layer.create(tr, path, layer)?
+}
+
+/// Whether there is a directory at `path` inside the partition: the empty path is the
+/// partition itself.
+pub fn DirectoryPartition.exists(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    let dl = layer_for(p, path)
+    dl.exists(tr, subpath(p.path.view_of(), dl, path).view_of())?
+}
+
+/// `DirectoryLayer.list` of `path` inside the partition: the empty path lists the directories
+/// at its root.
+pub fn DirectoryPartition.list(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    p.directory_layer.list(tr, path)?
+}
+
+/// Always fails with `ManualPrefixInPartition`, after the checks of `create`: the layer of a
+/// partition gives out every prefix itself.
+pub fn DirectoryPartition.create_with_prefix(p: DirectoryPartition, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    p.directory_layer.create_with_prefix(tr, path, layer, prefix)?
+}
+
+/// `DirectoryLayer.move_directory` of `old_path` to `new_path`, both inside the partition.
+pub fn DirectoryPartition.move_directory(p: DirectoryPartition, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    p.directory_layer.move_directory(tr, old_path, new_path)?
+}
+
+/// Move the partition, with everything inside it, to `new_path`, a path from the root of the
+/// directory layer it was opened through, inside the partition that holds it, if any.
+pub fn DirectoryPartition.move_to(p: DirectoryPartition, tr: fdb.Transaction, new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    move_to_in(p.parent_directory_layer, tr, p.path.view_of(), new_path)?
+}
+
+/// Remove the directory at `path` inside the partition; the empty path removes the partition
+/// itself, with everything inside it.
+pub fn DirectoryPartition.remove(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) needs { fdb.Sys } fails { Error } {
+    let dl = layer_for(p, path)
+    dl.remove(tr, subpath(p.path.view_of(), dl, path).view_of())?
+}
+
+/// `remove`, but a missing directory is not an error: whether there was one to remove.
+pub fn DirectoryPartition.remove_if_exists(p: DirectoryPartition, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    let dl = layer_for(p, path)
+    dl.remove_if_exists(tr, subpath(p.path.view_of(), dl, path).view_of())?
+}
+
+/// The path of the directory, from the root of the directory layer it was opened through.
+pub fn DirectoryOutput.path(o: DirectoryOutput) -> Vec<str> {
+    match o {
+        .DirectorySubspace(d) => d.path.clone(),
+        .DirectoryPartition(p) => p.path.clone(),
+    }
+}
+
+/// The layer of the directory: empty when it has none, `b"partition"` for a partition.
+pub fn DirectoryOutput.layer(o: DirectoryOutput) -> Vec<u8> {
+    match o {
+        .DirectorySubspace(d) => d.layer.clone(),
+        .DirectoryPartition(p) => p.layer(),
+    }
+}
+
+/// Whether it is a directory partition.
+pub fn DirectoryOutput.is_partition(o: DirectoryOutput) -> bool {
+    o is .DirectoryPartition(_)
+}
+
+/// The directory layer it belongs to; for a partition, the partition's own layer.
+pub fn DirectoryOutput.directory_layer(o: DirectoryOutput) -> DirectoryLayer {
+    match o {
+        .DirectorySubspace(d) => d.directory_layer(),
+        .DirectoryPartition(p) => p.directory_layer(),
+    }
+}
+
+/// The prefix the directory has in the database, a partition's too. The directory layer
+/// links a parent to it with this prefix.
+priv fn raw_prefix(o: DirectoryOutput) -> Vec<u8> {
+    match o {
+        .DirectorySubspace(d) => d.subspace.prefix.clone(),
+        .DirectoryPartition(p) => p.prefix.clone(),
+    }
+}
+
+/// The directory, or `CannotUsePartitionAsSubspace` for a partition.
+pub fn DirectoryOutput.as_subspace(o: DirectoryOutput) -> DirectorySubspace fails { Error } {
+    let .DirectorySubspace(d) = o else { fail .CannotUsePartitionAsSubspace }
+    d.clone()
+}
+
+/// The subspace of the directory's contents. A partition has none.
+pub fn DirectoryOutput.subspace(o: DirectoryOutput) -> fdb.tuple.Subspace fails { Error } {
+    o.as_subspace()?.subspace
+}
+
+/// The prefix of the directory's contents. A partition has none.
+pub fn DirectoryOutput.key(o: DirectoryOutput) -> Vec<u8> fails { Error } {
+    o.as_subspace()?.key()
+}
+
+/// The key of `t` in the directory. A partition has none.
+pub fn DirectoryOutput.pack(o: DirectoryOutput, t: [fdb.tuple.Element]) -> Vec<u8> fails { Error } {
+    o.as_subspace()?.pack(t)
+}
+
+/// The tuple of a key in the directory. A partition has none.
+pub fn DirectoryOutput.unpack(o: DirectoryOutput, key: [u8]) -> Vec<fdb.tuple.Element> fails { Error, fdb.tuple.Error } {
+    o.as_subspace()?.unpack(key)?
+}
+
+/// Every key of a tuple in the directory that starts with `t`. A partition has none.
+pub fn DirectoryOutput.range(o: DirectoryOutput, t: [fdb.tuple.Element]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    o.as_subspace()?.range(t)
+}
+
+/// Whether `key` belongs to the directory's contents. A partition has none.
+pub fn DirectoryOutput.contains(o: DirectoryOutput, key: [u8]) -> bool fails { Error } {
+    o.as_subspace()?.contains(key)
+}
+
+/// `create_or_open` of `path` under the directory.
+pub fn DirectoryOutput.create_or_open(o: DirectoryOutput, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.create_or_open(tr, path, layer)?,
+        .DirectoryPartition(p) => p.create_or_open(tr, path, layer)?,
+    }
+}
+
+/// `open` of `path` under the directory.
+pub fn DirectoryOutput.open(o: DirectoryOutput, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.open(tr, path, layer)?,
+        .DirectoryPartition(p) => p.open(tr, path, layer)?,
+    }
+}
+
+/// `create` of `path` under the directory.
+pub fn DirectoryOutput.create(o: DirectoryOutput, tr: fdb.Transaction, path: [str], layer: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.create(tr, path, layer)?,
+        .DirectoryPartition(p) => p.create(tr, path, layer)?,
+    }
+}
+
+/// `exists` of `path` under the directory: the empty path is the directory itself.
+pub fn DirectoryOutput.exists(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.exists(tr, path)?,
+        .DirectoryPartition(p) => p.exists(tr, path)?,
+    }
+}
+
+/// `list` of `path` under the directory: the empty path lists the directory itself.
+pub fn DirectoryOutput.list(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) -> Vec<str> needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.list(tr, path)?,
+        .DirectoryPartition(p) => p.list(tr, path)?,
+    }
+}
+
+/// `create_with_prefix` of `path` under the directory.
+pub fn DirectoryOutput.create_with_prefix(o: DirectoryOutput, tr: fdb.Transaction, path: [str], layer: [u8], prefix: [u8]) -> DirectoryOutput needs { fdb.Sys, std.sys.Random } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.create_with_prefix(tr, path, layer, prefix)?,
+        .DirectoryPartition(p) => p.create_with_prefix(tr, path, layer, prefix)?,
+    }
+}
+
+/// `move_directory` of `old_path` to `new_path`, both under the directory.
+pub fn DirectoryOutput.move_directory(o: DirectoryOutput, tr: fdb.Transaction, old_path: [str], new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.move_directory(tr, old_path, new_path)?,
+        .DirectoryPartition(p) => p.move_directory(tr, old_path, new_path)?,
+    }
+}
+
+/// Move the directory to `new_path`, a path from the root of the directory layer it was opened
+/// through.
+pub fn DirectoryOutput.move_to(o: DirectoryOutput, tr: fdb.Transaction, new_path: [str]) -> DirectoryOutput needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.move_to(tr, new_path)?,
+        .DirectoryPartition(p) => p.move_to(tr, new_path)?,
+    }
+}
+
+/// `remove` of `path` under the directory: the empty path removes the directory itself.
+pub fn DirectoryOutput.remove(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.remove(tr, path)?,
+        .DirectoryPartition(p) => p.remove(tr, path)?,
+    }
+}
+
+/// `remove_if_exists` of `path` under the directory: the empty path is the directory itself.
+pub fn DirectoryOutput.remove_if_exists(o: DirectoryOutput, tr: fdb.Transaction, path: [str]) -> bool needs { fdb.Sys } fails { Error } {
+    match o {
+        .DirectorySubspace(d) => d.remove_if_exists(tr, path)?,
+        .DirectoryPartition(p) => p.remove_if_exists(tr, path)?,
+    }
 }

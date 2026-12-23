@@ -39,6 +39,8 @@ jobs:
         run: nix develop -c scripts/exit_check.sh 20
       - name: Boot and stop
         run: nix develop -c scripts/boot_check.sh
+      - name: Out of descriptors
+        run: nix develop -c scripts/descriptor_check.sh 5
       - name: Examples
         run: |
           nix develop -c blood run hello.main
@@ -52,6 +54,7 @@ jobs:
           nix develop -c blood run multimap.main
           nix develop -c blood run table.main
           nix develop -c blood run documents.main
+          nix develop -c blood run vector.main
 
   # The client against older client libraries, each with a cluster of its release (#73). The
   # test job covers 7.4, the release of the embedded headers; 7.1 is the oldest supported.
