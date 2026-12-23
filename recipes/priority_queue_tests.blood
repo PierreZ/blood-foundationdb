@@ -55,7 +55,7 @@ priv fn pq_pop_until_empty(db: fdb.Database, q: PriorityQueue) -> Vec<Vec<u8>> n
     }
 }
 
-test "an empty priority queue has nothing to peek or pop" {
+test "priority queue: an empty queue has nothing to peek or pop" {
     provide { fdb.Sys } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -66,7 +66,7 @@ test "an empty priority queue has nothing to peek or pop" {
     }
 }
 
-test "pop_min returns items by increasing priority" {
+test "priority queue: pop_min returns items by increasing priority" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -85,7 +85,7 @@ test "pop_min returns items by increasing priority" {
     }
 }
 
-test "pop_max returns items by decreasing priority" {
+test "priority queue: pop_max returns items by decreasing priority" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -100,7 +100,7 @@ test "pop_max returns items by decreasing priority" {
     }
 }
 
-test "items of one priority keep their push order" {
+test "priority queue: items of one priority keep their push order" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -117,7 +117,7 @@ test "items of one priority keep their push order" {
     }
 }
 
-test "several pushes in one transaction get increasing counts" {
+test "priority queue: several pushes in one transaction get increasing counts" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -139,7 +139,7 @@ test "several pushes in one transaction get increasing counts" {
     }
 }
 
-test "the stored layout matches the other bindings" {
+test "priority queue: the stored layout matches the other bindings" {
     provide { fdb.Sys, std.sys.Random.Live } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -158,7 +158,7 @@ test "the stored layout matches the other bindings" {
     }
 }
 
-test "a key the queue did not write is invalid data" {
+test "priority queue: a key the queue did not write is invalid data" {
     provide { fdb.Sys } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -170,7 +170,7 @@ test "a key the queue did not write is invalid data" {
     }
 }
 
-test "concurrent pushers lose no item and keep each pusher's order" {
+test "priority queue: concurrent pushers lose no item and keep each pusher's order" {
     provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
@@ -203,7 +203,7 @@ test "concurrent pushers lose no item and keep each pusher's order" {
     }
 }
 
-test "concurrent poppers pop each item once" {
+test "priority queue: concurrent poppers pop each item once" {
     provide { fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let db = fdb.Database.open_default()?
         defer db.close()
