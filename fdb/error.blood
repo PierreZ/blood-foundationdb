@@ -22,6 +22,12 @@ pub const OPERATION_CANCELLED: i32 = 1101
 pub const CLIENT_INVALID_OPERATION: i32 = 2000
 pub const KEY_OUTSIDE_LEGAL_RANGE: i32 = 2004
 pub const INTERNAL_ERROR: i32 = 4100
+/// A wait on a future that can no longer become ready, because the network is stopped.
+pub const SHUTDOWN_IN_PROGRESS: i32 = 1043
+/// A boot that asks for another API version than the one already selected.
+pub const API_VERSION_ALREADY_SET: i32 = 2201
+/// A boot after `stop`.
+pub const NETWORK_CANNOT_BE_RESTARTED: i32 = 2025
 
 /// Fail with `Error { code }` when `code` is not zero.
 pub fn check(code: i32) fails { Error } {

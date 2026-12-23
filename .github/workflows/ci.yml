@@ -37,6 +37,8 @@ jobs:
           BLOOD_NO_VERDICT_CACHE=1 FDB_NETWORK_OPTION_TRACE_ENABLE=$PWD/.fdb/traces nix develop -c blood test fdb
       - name: Exit without stop
         run: nix develop -c scripts/exit_check.sh 20
+      - name: Boot and stop
+        run: nix develop -c scripts/boot_check.sh
       - name: Examples
         run: |
           nix develop -c blood run hello.main
@@ -50,6 +52,7 @@ jobs:
           nix develop -c blood run multimap.main
           nix develop -c blood run table.main
           nix develop -c blood run documents.main
+          nix develop -c blood run vector.main
           nix develop -c blood run transfer.main
 
   bindingtester:

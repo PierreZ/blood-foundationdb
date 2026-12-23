@@ -1,0 +1,235 @@
+/// The vector recipe: a sparse array, one key per element.
+///
+/// https://apple.github.io/foundationdb/vector.html. Element `i` is stored under
+/// `(space, i)`, its value packed as a one-element tuple. Tuple integers sort numerically, so the
+/// elements sit in index order: one element is one read, the whole vector is one range read, and
+/// truncating it is one range clear.
+///
+/// The vector is sparse: an element holding the vector's default value may have no key at all,
+/// and reads give the default for it. The size is the index of the last key plus one, so the last
+/// element always has a key, even when it holds the default. The operations follow the Python
+/// vector layer (`layers/containers/vector.py` in apple/foundationdb): get, set, push, pop, back,
+/// front, size, empty, resize, swap, clear, plus a range read.
+///
+/// Indices are tuple integers, so the largest is `VECTOR_MAX_INDEX` (`std.i64.MAX`). An
+/// operation that would need a larger index fails with `OutOfRange` instead of wrapping.
+namespace fdb.recipes
+
+/// The largest index an element can have: the largest tuple integer.
+pub const VECTOR_MAX_INDEX: u64 = 9_223_372_036_854_775_807
+
+/// A vector stored under `space`, which it owns: nothing else should write there.
+pub struct Vector {
+    space: fdb.tuple.Subspace
+    default: fdb.tuple.Element
+}
+
+/// A vector whose missing elements read as `default`.
+pub fn Vector.new(move space: fdb.tuple.Subspace, move default: fdb.tuple.Element) -> Vector {
+    Vector { space, default }
+}
+
+/// The value missing elements read as.
+pub fn Vector.default_value(v: Vector) -> fdb.tuple.Element {
+    v.default.clone()
+}
+
+/// The number of elements, sparse ones included: the index of the last key plus one. One reverse
+/// read of one key, bounded by the vector's subspace.
+pub fn Vector.size(v: Vector, tr: fdb.Transaction) -> u64 needs { fdb.Sys } fails { Error } {
+    let last = v.last(tr, 1)?
+    if last.len() == 0 { return 0 }
+    v.index_of(last[0].key.view_of())? + 1
+}
+
+/// Whether the vector has no elements.
+pub fn Vector.is_empty(v: Vector, tr: fdb.Transaction) -> bool needs { fdb.Sys } fails { Error } {
+    v.last(tr, 1)?.len() == 0
+}
+
+/// The element at `index`, or the default value when it has no key. Fails with `OutOfRange` when
+/// `index` is not below the size.
+pub fn Vector.get(v: Vector, tr: fdb.Transaction, index: u64) -> fdb.tuple.Element needs { fdb.Sys } fails { Error } {
+    if index > VECTOR_MAX_INDEX { fail .OutOfRange }
+    // The first key at or after `index`: it is `index` itself, or a later element, which tells
+    // that `index` is inside the vector but sparse. No key at all means past the end.
+    let (_, end) = v.space.range([])
+    let start = v.key(index)
+    let next = range(tr, fdb.KeySelector.first_greater_or_equal(start.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?
+    if next.len() == 0 { fail .OutOfRange }
+    let at = v.index_of(next[0].key.view_of())?
+    if at == index { vector_value_of(next[0].value.view_of())? } else { v.default.clone() }
+}
+
+/// The first element, or `None` when the vector is empty.
+pub fn Vector.front(v: Vector, tr: fdb.Transaction) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    let first = v.first(tr)?
+    if first.len() == 0 { return .None }
+    if v.index_of(first[0].key.view_of())? == 0 {
+        .Some(vector_value_of(first[0].value.view_of())?)
+    } else {
+        .Some(v.default.clone())
+    }
+}
+
+/// The last element, or `None` when the vector is empty. The last element always has a key.
+pub fn Vector.back(v: Vector, tr: fdb.Transaction) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    let last = v.last(tr, 1)?
+    if last.len() == 0 { return .None }
+    v.index_of(last[0].key.view_of())?
+    .Some(vector_value_of(last[0].value.view_of())?)
+}
+
+/// The elements at `[begin, end)`, defaults filled in, cut at the size: an `end` past it (such as
+/// `std.u64.MAX`) reads to the end. One range read.
+pub fn Vector.get_range(v: Vector, tr: fdb.Transaction, begin: u64, end: u64) -> Vec<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    let out: Vec<fdb.tuple.Element> = []
+    let size = v.size(tr)?
+    let stop = if end < size { end } else { size }
+    if begin >= stop { return out }
+    // Both are at most the size, so at most `VECTOR_MAX_INDEX + 1`; that one is the subspace end.
+    let (_, space_end) = v.space.range([])
+    let from = v.key(begin)
+    let to = if stop > VECTOR_MAX_INDEX { space_end } else { v.key(stop) }
+    let at = begin
+    for kv in range(tr, fdb.KeySelector.first_greater_or_equal(from.view_of()), fdb.KeySelector.first_greater_or_equal(to.view_of()), fdb.RangeOptions { mode: .WantAll })? {
+        let index = v.index_of(kv.key.view_of())?
+        while at < index {
+            out.push(v.default.clone())
+            at = at + 1
+        }
+        out.push(vector_value_of(kv.value.view_of())?)
+        at = at + 1
+    }
+    while at < stop {
+        out.push(v.default.clone())
+        at = at + 1
+    }
+    out
+}
+
+/// Set the element at `index`, growing the vector when `index` is at or past the size (the
+/// elements in between read as the default). Only writes, so it never conflicts with other
+/// writers. Fails with `OutOfRange` when `index` is above `VECTOR_MAX_INDEX`.
+pub fn Vector.set(v: Vector, tr: fdb.Transaction, index: u64, value: fdb.tuple.Element) needs { fdb.Sys } fails { Error } {
+    if index > VECTOR_MAX_INDEX { fail .OutOfRange }
+    tr.set(v.key(index).view_of(), fdb.tuple.pack([value.clone()]).view_of())
+}
+
+/// Add `value` at the end. Reads the size, so concurrent pushes conflict and `run` retries them.
+pub fn Vector.push(v: Vector, tr: fdb.Transaction, value: fdb.tuple.Element) needs { fdb.Sys } fails { Error } {
+    let size = v.size(tr)?
+    v.set(tr, size, value)?
+}
+
+/// Remove the last element and return it, or `None` when the vector is empty. When the element
+/// before it has no key, it gets one holding the default, so the size shrinks by exactly one.
+pub fn Vector.pop(v: Vector, tr: fdb.Transaction) -> Option<fdb.tuple.Element> needs { fdb.Sys } fails { Error } {
+    let last_two = v.last(tr, 2)?
+    if last_two.len() == 0 { return .None }
+    let last = v.index_of(last_two[0].key.view_of())?
+    let value = vector_value_of(last_two[0].value.view_of())?
+    if last > 0 {
+        let before_has_key = if last_two.len() == 2 { v.index_of(last_two[1].key.view_of())? == last - 1 } else { false }
+        if !before_has_key {
+            tr.set(v.key(last - 1).view_of(), v.packed_default().view_of())
+        }
+    }
+    tr.clear(last_two[0].key.view_of())
+    .Some(value)
+}
+
+/// Exchange the elements at `i` and `j`. Fails with `OutOfRange` when either is not below the
+/// size.
+///
+/// The Python layer lets an index equal to the size through, and when the last element moves to a
+/// sparse slot it leaves the old value at the end. Here the end keeps a key holding the default,
+/// so the size does not change.
+pub fn Vector.swap(v: Vector, tr: fdb.Transaction, i: u64, j: u64) needs { fdb.Sys } fails { Error } {
+    let size = v.size(tr)?
+    if i >= size || j >= size { fail .OutOfRange }
+    if i == j { return }
+    let ki = v.key(i)
+    let kj = v.key(j)
+    let vi = get(tr, ki.view_of())?
+    let vj = get(tr, kj.view_of())?
+    v.put_or_drop(tr, ki.view_of(), vj, i + 1 == size)
+    v.put_or_drop(tr, kj.view_of(), vi, j + 1 == size)
+}
+
+/// Grow or shrink the vector to `len` elements. New elements read as the default; growing writes
+/// one key, shrinking clears one range. Fails with `OutOfRange` when `len` is above
+/// `VECTOR_MAX_INDEX + 1`.
+pub fn Vector.resize(v: Vector, tr: fdb.Transaction, len: u64) needs { fdb.Sys } fails { Error } {
+    if len > VECTOR_MAX_INDEX && len - VECTOR_MAX_INDEX > 1 { fail .OutOfRange }
+    let size = v.size(tr)?
+    if len == size { return }
+    if len == 0 {
+        v.clear(tr)
+        return
+    }
+    let last_key = v.key(len - 1)
+    if len < size {
+        // Clear from the new end, then make sure the new last element has a key.
+        let (_, end) = v.space.range([])
+        tr.clear_range(v.key(len).view_of(), end.view_of())
+        if get(tr, last_key.view_of())?.is_none() {
+            tr.set(last_key.view_of(), v.packed_default().view_of())
+        }
+    } else {
+        tr.set(last_key.view_of(), v.packed_default().view_of())
+    }
+}
+
+/// Remove every element.
+pub fn Vector.clear(v: Vector, tr: fdb.Transaction) needs { fdb.Sys } {
+    let (begin, end) = v.space.range([])
+    tr.clear_range(begin.view_of(), end.view_of())
+}
+
+/// Write `value` at `key`. When there is none, the slot becomes sparse, unless it is the last
+/// element, which must keep a key: it then holds the default.
+priv fn Vector.put_or_drop(v: Vector, tr: fdb.Transaction, key: [u8], value: Option<Vec<u8>>, is_last: bool) needs { fdb.Sys } {
+    match value {
+        .Some(bytes) => tr.set(key, bytes.view_of()),
+        .None => if is_last { tr.set(key, v.packed_default().view_of()) } else { tr.clear(key) },
+    }
+}
+
+/// Up to `n` keys from the end of the vector, last first, bounded by its subspace.
+priv fn Vector.last(v: Vector, tr: fdb.Transaction, n: u64) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = v.space.range([])
+    range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: n, reverse: true })?
+}
+
+/// The first key of the vector, if any.
+priv fn Vector.first(v: Vector, tr: fdb.Transaction) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+    let (begin, end) = v.space.range([])
+    range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: 1 })?
+}
+
+priv fn Vector.packed_default(v: Vector) -> Vec<u8> {
+    fdb.tuple.pack([v.default.clone()])
+}
+
+/// The key of element `index`, which must be at most `VECTOR_MAX_INDEX`.
+priv fn Vector.key(v: Vector, index: u64) -> Vec<u8> {
+    v.space.pack([.Int(index.to_i64())])
+}
+
+/// The index of a key of the vector, failing with `InvalidData` when it is not `(space, i)` with
+/// `i` a non-negative integer.
+priv fn Vector.index_of(v: Vector, key: [u8]) -> u64 fails { Error } {
+    let t = unpack(v.space, key)?
+    if t.len() != 1 { fail .InvalidData }
+    let .Int(n) = t[0] else { fail .InvalidData }
+    if n < 0 { fail .InvalidData }
+    n.to_u64()
+}
+
+/// The element of a value packed as a one-element tuple.
+priv fn vector_value_of(bytes: [u8]) -> fdb.tuple.Element fails { Error } {
+    let t = fdb.tuple.unpack(bytes) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+    if t.len() != 1 { fail .InvalidData }
+    t[0].clone()
+}

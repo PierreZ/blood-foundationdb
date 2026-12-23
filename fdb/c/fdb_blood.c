@@ -40,6 +40,9 @@
 #define ERR_NETWORK_NOT_SETUP 2008
 // error_code_internal_error: the wake signal of a wait could not be created.
 #define ERR_INTERNAL 4100
+// error_code_shutdown_in_progress: a wait on a future that can no longer become ready, because
+// the network is stopped.
+#define ERR_SHUTDOWN_IN_PROGRESS 1043
 
 // ---------------------------------------------------------------------------------------------
 // Loading libfdb_c
@@ -194,8 +197,36 @@ static int as_len(size_t n) {
 // API version and network thread
 // ---------------------------------------------------------------------------------------------
 
+// Booting and stopping
+//
+// The C API steps are: select the API version (once per process), set up the network (once), run
+// it on a thread, stop it (final: it cannot start again). A step can fail without making the
+// earlier ones undone, so the shim remembers each step that succeeded and a later boot goes on
+// from there:
+//
+// - A failed setup (say a bad FDB_NETWORK_OPTION_* variable, 2022) keeps the selected version, and
+//   the next boot tries the setup again. When the C API cannot set up again (it got far enough to
+//   answer network_already_setup), the next boot returns the first error instead of that one.
+// - A boot asks for one version, or for 0, "the version already selected, else the default". A
+//   different version than the one selected fails with api_version_already_set (2201), like
+//   Python's "FDB API already loaded at version".
+// - A boot after `stop` fails with network_cannot_be_restarted (2025).
+//
+// Every boot and stop holds network_lock.
+
+// error_code_api_version_already_set, error_code_network_already_setup and
+// error_code_network_cannot_be_restarted.
+#define ERR_API_VERSION_ALREADY_SET 2201
+#define ERR_NETWORK_ALREADY_SETUP 2009
+#define ERR_NETWORK_CANNOT_BE_RESTARTED 2025
+
 static pthread_mutex_t network_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t network_thread;
+// The API version selected, 0 before the first selection that succeeds.
+static int selected_version = 0;
+// Whether fdb_setup_network succeeded, and the first error it returned until then.
+static int network_set_up = 0;
+static int setup_error = 0;
 // 0: not started, 1: running, 2: stopped (the C API cannot start the network again).
 static int network_state = 0;
 static int network_error = 0;
@@ -279,43 +310,76 @@ int bfdb_get_max_api_version(void) {
     return fdb_get_max_api_version();
 }
 
-// Select the API version, set up the network and run it on its own thread. Safe to call more
-// than once and from any thread: later calls return 0 once the network runs.
-int bfdb_boot(int api_version) {
-    int err = 0;
-    pthread_mutex_lock(&network_lock);
-    if (network_state == 1) {
-        goto out;
-    }
+// The API version a boot with `api_version` 0 selects: FDB_API_VERSION, or the library's maximum
+// when it is lower.
+static int default_api_version(void) {
+    int max = fdb_get_max_api_version();
+    return max < FDB_API_VERSION ? max : FDB_API_VERSION;
+}
+
+// The steps of a boot that have not succeeded yet (see "Booting and stopping"). Holds
+// network_lock.
+static int boot_locked(int api_version) {
     if (network_state == 2) {
-        err = ERR_NETWORK_NOT_SETUP;
-        goto out;
+        return ERR_NETWORK_CANNOT_BE_RESTARTED;
     }
-    err = load();
+    int err = load();
     if (err) {
-        goto out;
+        return err;
     }
-    err = fdb_select_api_version(api_version);
-    if (err) {
-        goto out;
+    if (api_version == 0) {
+        api_version = selected_version != 0 ? selected_version : default_api_version();
     }
-    err = fdb_setup_network();
-    if (err) {
-        goto out;
+    if (selected_version != 0) {
+        if (api_version != selected_version) {
+            return ERR_API_VERSION_ALREADY_SET;
+        }
+    } else {
+        err = fdb_select_api_version(api_version);
+        if (err) {
+            return err;
+        }
+        selected_version = api_version;
+    }
+    if (network_state == 1) {
+        return 0;
+    }
+    if (!network_set_up) {
+        err = fdb_setup_network();
+        if (err == ERR_NETWORK_ALREADY_SETUP && setup_error != 0) {
+            return setup_error;
+        }
+        if (err) {
+            if (setup_error == 0) {
+                setup_error = err;
+            }
+            return err;
+        }
+        network_set_up = 1;
     }
     if (pthread_create(&network_thread, NULL, run_network, NULL) != 0) {
-        err = ERR_CLIENT_INVALID_OPERATION;
-        goto out;
+        return ERR_CLIENT_INVALID_OPERATION;
     }
     network_state = 1;
     // The fallback, see "Stopping the network at process exit".
     atexit(stop_at_exit);
-out:
+    return 0;
+}
+
+// Select the API version (0: the one selected already, else the default), set up the network
+// and run it on its own thread. Safe to call more than once and from any thread: later calls
+// return 0 once the network runs, as long as they ask for the same version.
+int bfdb_boot(int api_version) {
+    pthread_mutex_lock(&network_lock);
+    int err = boot_locked(api_version);
     pthread_mutex_unlock(&network_lock);
     return err;
 }
 
-// Stop the network and wait for its thread. Final for the process.
+static void wake_waiters_after_stop(void);
+
+// Stop the network and wait for its thread, then wake every wait that is left (its future can
+// no longer become ready). Final for the process.
 int bfdb_stop(void) {
     int err = 0;
     pthread_mutex_lock(&network_lock);
@@ -326,6 +390,7 @@ int bfdb_stop(void) {
             err = network_error;
         }
         network_state = 2;
+        wake_waiters_after_stop();
     }
     pthread_mutex_unlock(&network_lock);
     return err;
@@ -563,13 +628,29 @@ int bfdb_future_error(uint64_t f) {
 // The handoff of one wait through a callback (steps in `fdb/future.blood`, model in
 // `fdb/future_model_tests.blood`). The waiter and the callback each hold a reference; whoever
 // drops the last one closes the signal and frees it. The signal is an eventfd (a pipe elsewhere)
-// that the callback writes once and nobody reads, so it stays readable: a wake that comes before
-// the waiter parks is not lost.
-typedef struct {
+// that is written once and nobody reads, so it stays readable: a wake that comes before the
+// waiter parks is not lost.
+//
+// A future that is still pending when the network stops never becomes ready, and its callback
+// never runs. So every handoff a waiter still holds is in the `waiters` list, and `bfdb_stop`
+// signals them once the network thread is gone. The callback's part (signal, then drop its
+// reference) is done exactly once, by whichever of the callback and the stop claims it first. A
+// waiter that wakes to a future that is not ready knows that the network stopped.
+typedef struct bfdb_handoff {
     atomic_int refs;
+    atomic_int fired;
     int read_fd;
     int write_fd;
+    // In `waiters` from bfdb_future_wait_start until bfdb_future_wait_release, under
+    // waiters_lock. Listed implies that the waiter's reference is held.
+    struct bfdb_handoff* prev;
+    struct bfdb_handoff* next;
 } bfdb_handoff;
+
+static pthread_mutex_t waiters_lock = PTHREAD_MUTEX_INITIALIZER;
+static bfdb_handoff* waiters = NULL;
+// Set by bfdb_stop, under waiters_lock: a wait that starts afterwards fails at once.
+static int waiters_stopped = 0;
 
 static void handoff_release(bfdb_handoff* h) {
     if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) {
@@ -582,11 +663,24 @@ static void handoff_release(bfdb_handoff* h) {
     free(h);
 }
 
-// Runs on the network thread (or inline in fdb_future_set_callback when the future is already
-// ready): signal, drop the callback's reference, never call back into FDB.
-static void handoff_fire(FDBFuture* f, void* param) {
-    (void)f;
-    bfdb_handoff* h = param;
+static void handoff_unlink(bfdb_handoff* h) {
+    if (h->prev != NULL) {
+        h->prev->next = h->next;
+    } else {
+        waiters = h->next;
+    }
+    if (h->next != NULL) {
+        h->next->prev = h->prev;
+    }
+    h->prev = NULL;
+    h->next = NULL;
+}
+
+// The callback's part: signal, then drop the callback's reference. Only the first call does it.
+static void handoff_signal_once(bfdb_handoff* h) {
+    if (atomic_exchange_explicit(&h->fired, 1, memory_order_acq_rel) != 0) {
+        return;
+    }
     uint64_t one = 1;
     ssize_t n;
     do {
@@ -594,6 +688,26 @@ static void handoff_fire(FDBFuture* f, void* param) {
     } while (n < 0 && errno == EINTR);
     handoff_release(h);
 }
+
+// Runs on the network thread (or inline in fdb_future_set_callback when the future is already
+// ready). Never calls back into FDB.
+static void handoff_fire(FDBFuture* f, void* param) {
+    (void)f;
+    handoff_signal_once(param);
+}
+
+// Called by bfdb_stop once the network thread has returned.
+static void wake_waiters_after_stop(void) {
+    pthread_mutex_lock(&waiters_lock);
+    waiters_stopped = 1;
+    // Signalling may drop the callback's reference, never the waiter's: the list stays valid.
+    for (bfdb_handoff* h = waiters; h != NULL; h = h->next) {
+        handoff_signal_once(h);
+    }
+    pthread_mutex_unlock(&waiters_lock);
+}
+
+void bfdb_future_wait_release(uint64_t handoff);
 
 static int handoff_signal(bfdb_handoff* h) {
 #ifdef __linux__
@@ -618,10 +732,13 @@ static int handoff_signal(bfdb_handoff* h) {
     return 0;
 }
 
-// Register (step 2): allocate the handoff with two references and set the callback with it as
-// the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops its
-// reference with bfdb_future_wait_release(*out_handoff). The callback may already have run.
+// Register (step 2): allocate the handoff with two references, list it and set the callback with
+// it as the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops
+// its reference with bfdb_future_wait_release(*out_handoff). The callback (or the stop) may
+// already have signalled. Fails with shutdown_in_progress (1043) once the network is stopped.
 int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
+    *out_handoff = 0;
+    *out_fd = -1;
     bfdb_handoff* h = malloc(sizeof *h);
     if (h == NULL) {
         return ERR_INTERNAL;
@@ -631,24 +748,46 @@ int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
         return ERR_INTERNAL;
     }
     atomic_init(&h->refs, 2);
-    *out_handoff = HANDLE(h);
-    *out_fd = h->read_fd;
+    atomic_init(&h->fired, 0);
+    h->prev = NULL;
+    h->next = NULL;
+    pthread_mutex_lock(&waiters_lock);
+    if (waiters_stopped) {
+        pthread_mutex_unlock(&waiters_lock);
+        atomic_store(&h->refs, 1);
+        handoff_release(h);
+        return ERR_SHUTDOWN_IN_PROGRESS;
+    }
+    h->next = waiters;
+    if (waiters != NULL) {
+        waiters->prev = h;
+    }
+    waiters = h;
+    pthread_mutex_unlock(&waiters_lock);
     int err = fdb_future_set_callback(AS_F(f), handoff_fire, h);
     if (err) {
-        // The callback will never run: drop its reference and the waiter's.
-        handoff_release(h);
-        handoff_release(h);
-        *out_handoff = 0;
-        *out_fd = -1;
+        // The callback will never run: drop its reference (unless the stop did) and the waiter's.
+        if (atomic_exchange_explicit(&h->fired, 1, memory_order_acq_rel) == 0) {
+            handoff_release(h);
+        }
+        bfdb_future_wait_release(HANDLE(h));
+        return err;
     }
-    return err;
+    *out_handoff = HANDLE(h);
+    *out_fd = h->read_fd;
+    return 0;
 }
 
-// Release (step 6): drop the waiter's reference. 0 is no handoff.
+// Release (step 6): unlist the handoff and drop the waiter's reference. 0 is no handoff.
 void bfdb_future_wait_release(uint64_t handoff) {
-    if (handoff != 0) {
-        handoff_release((bfdb_handoff*)(uintptr_t)handoff);
+    if (handoff == 0) {
+        return;
     }
+    bfdb_handoff* h = (bfdb_handoff*)(uintptr_t)handoff;
+    pthread_mutex_lock(&waiters_lock);
+    handoff_unlink(h);
+    pthread_mutex_unlock(&waiters_lock);
+    handoff_release(h);
 }
 
 int bfdb_future_get_int64(uint64_t f, int64_t* out) {
