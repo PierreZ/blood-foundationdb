@@ -1,0 +1,126 @@
+/// Share a FIFO queue of jobs between producers and consumers, with `fdb.recipes.Queue`.
+///
+/// The queue recipe stores each item under `("examples", "queue", index, random)`: the index
+/// gives the order, the random bytes keep apart two producers that picked the same index. The
+/// example has three producers enqueue jobs at the same time, shows the keys they wrote, then
+/// lets two consumers drain the queue at the same time: every job comes out once, and each
+/// producer's jobs come out in the order it enqueued them.
+///
+/// Run it in the dev shell, with a cluster up: `blood run queue.main`.
+namespace queue
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Sys, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/queue is not a queue item",
+        .Random(code) => "no randomness: errno $code",
+    }
+}
+
+priv const PRODUCERS: [str; 3] = ["alice", "bob", "carol"]
+priv const JOBS_EACH: u64 = 4
+
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("queue")])
+    let q = fdb.recipes.Queue.new(space.clone())
+    // `clear` only clears a range: it cannot fail and never conflicts.
+    fdb.recipes.run(db) { mut tr =>
+        q.clear(tr)
+        .Ok(())
+    }?
+
+    // Three producers at once, each enqueueing its jobs one transaction at a time. Their
+    // enqueues never conflict: the last index is read with a snapshot read.
+    let producers: Vec<u64> = [p for p in 0..PRODUCERS.len()]
+    let produced = std.tasks.par_map(producers.view_of()) { p => try produce(db, q, PRODUCERS[p]) }
+    for r in produced {
+        let .Ok(()) = r else { fail .InvalidData }
+    }
+
+    let out: str = ""
+    let (b, e) = space.range([])
+    let rows = fdb.recipes.run(db) { mut tr => try { rows(tr, b.view_of(), e.view_of())? } }?
+    out.push("${rows.len()} jobs enqueued by ${PRODUCERS.len()} producers at once; the queue's keys:\n")
+    for kv in rows {
+        let t = space.unpack(kv.key.view_of()) ?? []
+        if t.len() == 2 && t[0] is .Int(i) && t[1] is .Bytes(r) {
+            out.push("  index $i, random ${hex(r.view_of()[0..4])}..  ->  ${text(kv.value.view_of())}\n")
+        }
+    }
+
+    let first = fdb.recipes.run(db) { mut tr => try { q.peek(tr)? } }?
+    if first is .Some(v) { out.push("peek: ${text(v.view_of())}\n") }
+
+    // Two consumers at once. Taking the same first item makes them conflict, and the loser
+    // retries on the next item, so each job is taken exactly once.
+    let consumers: Vec<u64> = [0, 1]
+    let taken = std.tasks.par_map(consumers.view_of()) { _ => try consume(db, q) }
+    let total: u64 = 0
+    for c in 0..taken.len() {
+        let .Ok(jobs) = taken[c] else { fail .InvalidData }
+        total = total + jobs.len()
+        out.push("consumer $c took ${jobs.len()}:")
+        for j in jobs { out.push(" $j") }
+        out.push("\n")
+    }
+    let empty = fdb.recipes.run(db) { mut tr => try { q.is_empty(tr)? } }?
+    out.push("$total jobs taken, queue empty: $empty\n")
+    out
+}
+
+/// Enqueue `JOBS_EACH` jobs named after `who`.
+priv fn produce(db: fdb.Database, q: fdb.recipes.Queue, who: str) needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+    for n in 1..JOBS_EACH + 1 {
+        let job = std.bytes.of_str("$who-$n")
+        fdb.recipes.run(db) { mut tr => try { q.enqueue(tr, job.view_of())? } }?
+    }
+}
+
+/// Dequeue until the queue is empty.
+priv fn consume(db: fdb.Database, q: fdb.recipes.Queue) -> Vec<str> needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let jobs: Vec<str> = []
+    loop {
+        let next = fdb.recipes.run(db) { mut tr => try { q.dequeue(tr)? } }?
+        let .Some(job) = next else { return jobs }
+        jobs.push(text(job.view_of()))
+    }
+}
+
+priv fn text(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) ?? "?"
+}
+
+priv const DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+priv fn hex(b: [u8]) -> str {
+    let out: str = ""
+    for x in b {
+        out.push(DIGITS[(x / 16).to_u64()])
+        out.push(DIGITS[(x % 16).to_u64()])
+    }
+    out
+}
+
+/// The keys and values of `[begin, end)`, failing with `fdb.recipes.Error` like the recipe does.
+priv fn rows(tr: fdb.Transaction, begin: [u8], end: [u8]) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { fdb.recipes.Error } {
+    tr.get_range_keys(begin, end, fdb.RangeOptions {}) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}

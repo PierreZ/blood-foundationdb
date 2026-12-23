@@ -28,6 +28,7 @@ priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
     match e {
         .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
         .InvalidData => "a key under examples/multimap is not a basket entry",
+        .Random(code) => "no randomness: errno $code",
     }
 }
 

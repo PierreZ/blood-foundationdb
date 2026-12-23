@@ -36,7 +36,10 @@ jobs:
           nix develop -c blood run hello.main
           nix develop -c blood run counter.main
           nix develop -c blood run scan.main
+          nix develop -c blood run directories.main
           nix develop -c blood run blob.main
+          nix develop -c blood run queue.main
+          nix develop -c blood run priority_queue.main
           nix develop -c blood run multimap.main
 
   bindingtester:

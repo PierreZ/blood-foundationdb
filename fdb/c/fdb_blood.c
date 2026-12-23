@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define AS_DB(h) ((FDBDatabase*)(uintptr_t)(h))
@@ -43,6 +44,17 @@ static void* run_network(void* arg) {
     return NULL;
 }
 
+int bfdb_stop(void);
+
+// At exit, stop the network and join its thread before libfdb_c's static destructors run:
+// exiting while the network thread still runs can crash the process (SIGSEGV or SIGABRT in the
+// network thread). Registered after libfdb_c is loaded, so it runs before its destructors.
+static void stop_at_exit(void) {
+    if (!pthread_equal(pthread_self(), network_thread)) {
+        bfdb_stop();
+    }
+}
+
 int bfdb_get_max_api_version(void) {
     return fdb_get_max_api_version();
 }
@@ -72,6 +84,7 @@ int bfdb_boot(int api_version) {
         goto out;
     }
     network_state = 1;
+    atexit(stop_at_exit);
 out:
     pthread_mutex_unlock(&network_lock);
     return err;

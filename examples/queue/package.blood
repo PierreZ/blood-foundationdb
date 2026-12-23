@@ -1,0 +1,12 @@
+/// Share a FIFO queue between producers and consumers, with the queue design recipe.
+Package {
+    name: "queue"
+    version: "0.1.0"
+    src: "."
+    entry: "queue.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}

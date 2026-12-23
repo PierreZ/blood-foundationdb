@@ -1,0 +1,208 @@
+namespace fdb.tuple
+
+// Properties of the tuple layer, checked with `verify` over the generator of `gen_tests.blood`.
+// A failure prints a `bt1_` replay token: pin it with `regress: ["bt1_..."]` in the test's
+// options so it keeps running before the fresh trials. The Python reference vectors in
+// `tuple_tests.blood` stay: these properties check the laws, not the exact bytes.
+
+test "unpack(pack(t)) == t" {
+    verify.property(.{ seed: 1, trials: 500, name: "round-trip" }) { mut tape =>
+        let t = gen_tuple(mut tape)
+        let back = unpack(pack(t.view_of()).view_of()) catch { Error { .. } => return false }
+        back == t
+    }
+}
+
+/// Bytes that look like an encoding: type codes, escapes and terminators, a few random bytes.
+priv fn gen_raw(mut tape: std.Tape) -> Vec<u8> {
+    let codes: Vec<u8> = [
+        0x00, 0x01, 0x02, 0x05, 0x0b, 0x0c, 0x13, 0x14, 0x15, 0x1c, 0x1d,
+        0x20, 0x21, 0x26, 0x27, 0x30, 0x33, 0xff,
+    ]
+    let b: Vec<u8> = []
+    for _ in 0..tape.pick(16) {
+        if tape.pick(3) == 0 { b.push(tape.draw<u8>()) } else { b.push(codes[tape.pick(codes.len())]) }
+    }
+    b
+}
+
+/// A valid encoding with one byte changed, inserted or removed, or cut short.
+priv fn gen_mangled(mut tape: std.Tape) -> Vec<u8> {
+    let b = pack(gen_tuple(mut tape).view_of())
+    if b.len() == 0 { return b }
+    let at = tape.pick(b.len())
+    match tape.pick(4) {
+        0 => { b[at] = tape.draw<u8>() }
+        1 => {
+            let x: Vec<u8> = [tape.draw<u8>()]
+            return concat(concat(b[0..at], x.view_of()).view_of(), b[at..b.len()])
+        }
+        2 => return concat(b[0..at], b[at + 1..b.len()]),
+        _ => { b.truncate(at) }
+    }
+    b
+}
+
+test "unpack rejects or decodes arbitrary bytes, never longer than they were" {
+    verify.property(.{ seed: 2, trials: 2000, name: "unpack-total" }) { mut tape =>
+        let b = if tape.bool() { gen_raw(mut tape) } else { gen_mangled(mut tape) }
+        let r: Result<Vec<Element>, Error> = try unpack(b.view_of())
+        match r {
+            .Ok(t) => pack(t.view_of()).len() <= b.len(),
+            .Err(_) => true,
+        }
+    }
+}
+
+/// Two tuples, shown by their encodings when they order differently from their bytes.
+priv struct Pair {
+    a: Vec<Element>
+    b: Vec<Element>
+}
+
+impl std.Show for Pair {
+    fn show(p: Pair, mut out: str) {
+        out.push("${hex(pack(p.a.view_of()).view_of())} vs ${hex(pack(p.b.view_of()).view_of())}")
+    }
+}
+
+/// Two tuples; half the time the second extends or edits the first, so long common prefixes
+/// and ties are frequent.
+priv fn gen_pair(mut tape: std.Tape) -> Pair {
+    let a = gen_tuple(mut tape)
+    let b = match tape.pick(3) {
+        0 => a.clone(),
+        1 => {
+            let b = a.clone()
+            b.push(gen_element(mut tape, 0))
+            b
+        }
+        _ => gen_tuple(mut tape),
+    }
+    if b.len() > 0 && tape.pick(4) == 0 { b[tape.pick(b.len())] = gen_element(mut tape, 0) }
+    Pair { a, b }
+}
+
+test "tuples order like their packed bytes" {
+    verify.compare<Pair, std.Ordering>(
+        .{ seed: 3, trials: 1000, name: "order" },
+        |mut tape: std.Tape| -> Pair { gen_pair(mut tape) },
+        |p: Pair| -> std.Ordering { compare(p.a.view_of(), p.b.view_of()) },
+        |p: Pair| -> std.Ordering { std.bytes.cmp(pack(p.a.view_of()).view_of(), pack(p.b.view_of()).view_of()) },
+    )
+}
+
+test "element order agrees with Ord on single elements" {
+    verify.property(.{ seed: 4, trials: 1000, name: "element-order" }) { mut tape =>
+        let a = gen_element(mut tape, 0)
+        let b = if tape.pick(4) == 0 { a.clone() } else { gen_element(mut tape, 0) }
+        let want = std.bytes.cmp(pack([a.clone()]).view_of(), pack([b.clone()]).view_of())
+        a.cmp(b) == want && b.cmp(a) == want.reverse()
+    }
+}
+
+test "a tuple that extends t sorts inside range(t), and t outside" {
+    verify.property(.{ seed: 5, trials: 500, name: "range" }) { mut tape =>
+        let t = gen_tuple(mut tape)
+        let whole = t.clone()
+        whole.push(gen_element(mut tape, 0))
+        for _ in 0..tape.pick(3) { whole.push(gen_element(mut tape, 0)) }
+        let (begin, end) = range(t.view_of())
+        let k = pack(whole.view_of())
+        let own = pack(t.view_of())
+        !(std.bytes.cmp(begin.view_of(), k.view_of()) is .Greater)
+            && std.bytes.cmp(k.view_of(), end.view_of()) is .Less
+            && std.bytes.cmp(own.view_of(), begin.view_of()) is .Less
+    }
+}
+
+/// A subspace made from raw bytes or from a tuple.
+priv fn gen_subspace(mut tape: std.Tape) -> Subspace {
+    if tape.bool() { Subspace.from_bytes(gen_bytes(mut tape).view_of()) } else { Subspace.from_tuple(gen_tuple(mut tape).view_of()) }
+}
+
+test "a subspace unpacks what it packs and contains it" {
+    verify.property(.{ seed: 6, trials: 500, name: "subspace" }) { mut tape =>
+        let s = gen_subspace(mut tape)
+        let t = gen_tuple(mut tape)
+        let k = s.pack(t.view_of())
+        let back = s.unpack(k.view_of()) catch { Error { .. } => return false }
+        let (begin, end) = s.range([])
+        back == t
+            && s.contains(k.view_of())
+            && (t.len() == 0 || (!(std.bytes.cmp(begin.view_of(), k.view_of()) is .Greater)
+                && std.bytes.cmp(k.view_of(), end.view_of()) is .Less))
+    }
+}
+
+test "a subspace contains exactly the keys that start with its prefix" {
+    verify.property(.{ seed: 7, trials: 1000, name: "contains" }) { mut tape =>
+        let s = gen_subspace(mut tape)
+        let key = if tape.bool() { concat(s.prefix.view_of(), gen_bytes(mut tape).view_of()) } else { gen_bytes(mut tape) }
+        if tape.pick(4) == 0 && key.len() > 0 {
+            let at = tape.pick(key.len())
+            key[at] = gen_byte(mut tape)
+        }
+        s.contains(key.view_of()) == starts_with(key.view_of(), s.prefix.view_of())
+    }
+}
+
+test "strinc(p) sorts after every key that starts with p" {
+    verify.property(.{ seed: 8, trials: 1000, name: "strinc" }) { mut tape =>
+        let p = gen_bytes(mut tape)
+        let all_ff = true
+        for x in p { if x != 0xff { all_ff = false } }
+        let r: Result<Vec<u8>, Error> = try strinc(p.view_of())
+        match r {
+            .Err(_) => all_ff,
+            .Ok(next) => {
+                let k = concat(p.view_of(), gen_bytes(mut tape).view_of())
+                !all_ff
+                    && !starts_with(next.view_of(), p.view_of())
+                    && std.bytes.cmp(p.view_of(), next.view_of()) is .Less
+                    && std.bytes.cmp(k.view_of(), next.view_of()) is .Less
+            }
+        }
+    }
+}
+
+/// Whether `out` is `pack_with_prefix(prefix, t)` followed by the little-endian offset of an
+/// incomplete versionstamp inside it.
+priv fn stamped_ok(prefix: [u8], t: [Element], out: [u8]) -> bool {
+    let key = pack_with_prefix(prefix, t)
+    if out.len() != key.len() + 4 || !out[0..key.len()].eq(key.view_of()) { return false }
+    let n = key.len()
+    let pos = out[n].to_u64() | (out[n + 1].to_u64() << 8) | (out[n + 2].to_u64() << 16) | (out[n + 3].to_u64() << 24)
+    // The stamp is the 12 bytes after its type code, at or after the prefix.
+    if pos < prefix.len() + 1 || pos + 12 > n || key[pos - 1] != 0x33 { return false }
+    for i in 0..10 {
+        if key[pos + i] != 0xff { return false }
+    }
+    true
+}
+
+test "pack_with_versionstamp succeeds exactly on one incomplete stamp, and points at it" {
+    verify.property(.{ seed: 9, trials: 1000, name: "versionstamp" }) { mut tape =>
+        let prefix = gen_bytes(mut tape)
+        let t = gen_tuple(mut tape)
+        // Plant one more stamp half the time, so the one-stamp case is common.
+        if tape.bool() {
+            let at = tape.pick(t.len() + 1)
+            let planted: Vec<Element> = []
+            for i in 0..t.len() + 1 {
+                if i == at { planted.push(.Versionstamp(Versionstamp.incomplete(tape.draw<u16>()))) }
+                if i < t.len() { planted.push(t[i].clone()) }
+            }
+            t = planted
+        }
+        let one = count_incomplete(t.view_of()) == 1
+        let r: Result<Vec<u8>, Error> = try pack_with_versionstamp(prefix.view_of(), t.view_of())
+        let s = Subspace.from_bytes(prefix.view_of())
+        let rs: Result<Vec<u8>, Error> = try s.pack_with_versionstamp(t.view_of())
+        match (r, rs) {
+            (.Ok(out), .Ok(out_s)) => one && stamped_ok(prefix.view_of(), t.view_of(), out.view_of()) && out_s == out,
+            (.Err(_), .Err(_)) => !one,
+            _ => false,
+        }
+    }
+}
