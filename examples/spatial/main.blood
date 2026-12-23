@@ -1,0 +1,95 @@
+/// Put places on a small map with `fdb.recipes.SpatialIndex`, then find the ones inside a
+/// rectangle.
+///
+/// A place at `(x, y)` is stored under its position `z` on a Z-order curve, the bits of `x` and
+/// `y` interleaved: `("examples", "spatial", "Z", z, name)`. A second key, `(.., "L", name, z)`,
+/// finds where a place is. A rectangle lies between the `z` of its corners, so one range read over
+/// `z` finds every place in it, jumping over the parts of the curve that leave the rectangle.
+///
+/// Run it in the dev shell, with a cluster up: `blood run spatial.main`.
+namespace spatial
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/spatial is not a place",
+        // The variants of recipes this example does not use.
+        _ => "the recipe failed",
+    }
+}
+
+priv fn at(x: u32, y: u32) -> fdb.recipes.Point { fdb.recipes.Point { x, y } }
+
+/// Places as text: `name (x, y)`, separated by commas.
+priv fn show(places: [fdb.recipes.Located]) -> str {
+    if places.len() == 0 { return "nothing" }
+    let out: str = ""
+    for p in places {
+        if out.len() > 0 { out.push(", ") }
+        out.push("${p.label} (${p.point.x}, ${p.point.y})")
+    }
+    out
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    let space = fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("spatial")])
+    let map = fdb.recipes.SpatialIndex.new(space)
+    let out: str = ""
+
+    // The curve itself is plain arithmetic: no database involved.
+    let z = fdb.recipes.xy_to_z(at(3, 5))
+    let back = fdb.recipes.z_to_xy(z)
+    out.push("(3, 5) is z = $z on the curve, and z = $z is (${back.x}, ${back.y})\n")
+
+    // Several places in one transaction: they all appear together, or none does. The array of
+    // tuples is destructured in the `for`.
+    let places: Vec<(str, u32, u32)> = [("bakery", 2, 3), ("library", 5, 1), ("museum", 6, 6), ("park", 12, 9), ("station", 4, 14)]
+    fdb.recipes.run(db) { mut tr => try {
+        let (begin, end) = space.range([])
+        tr.clear_range(begin.view_of(), end.view_of())
+        for (name, x, y) in places.view_of() {
+            map.set_location(tr, name, at(x, y))?
+        }
+    } }?
+    let town = fdb.recipes.run(db) { mut tr => try { map.in_rect(tr, at(0, 0), at(15, 15))? } }?
+    out.push("the whole town, in z order: ${show(town.view_of())}\n")
+
+    let centre = fdb.recipes.run(db) { mut tr => try { map.in_rect(tr, at(1, 0), at(6, 6))? } }?
+    out.push("inside (1, 0) to (6, 6): ${show(centre.view_of())}\n")
+
+    // Moving reads the old position and clears it in the same transaction.
+    fdb.recipes.run(db) { mut tr => try { map.set_location(tr, "museum", at(10, 10))? } }?
+    let moved = fdb.recipes.run(db) { mut tr => try { map.in_rect(tr, at(1, 0), at(6, 6))? } }?
+    out.push("after the museum moved: ${show(moved.view_of())}\n")
+
+    let museum = fdb.recipes.run(db) { mut tr => try { map.location(tr, "museum")? } }?
+    let where = match museum {
+        .Some(p) => "(${p.x}, ${p.y})",
+        .None => "nowhere",
+    }
+    out.push("the museum is at $where\n")
+
+    fdb.recipes.run(db) { mut tr => try { map.remove(tr, "park")? } }?
+    let east = fdb.recipes.run(db) { mut tr => try { map.in_rect(tr, at(8, 0), at(15, 15))? } }?
+    out.push("east of x = 8, the park gone: ${show(east.view_of())}\n")
+    out
+}
