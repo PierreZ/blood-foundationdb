@@ -4,6 +4,12 @@
 ///   losers until every increment lands;
 /// - with the atomic `Add` mutation, which never conflicts.
 ///
+/// Neither body is idempotent. When a commit lands but reports `commit_unknown_result` (1021),
+/// say after a network hiccup, `run` and `write` retry it, like every FoundationDB binding does,
+/// and that increment counts twice. That is rare, and fine for this example; a counter that must
+/// be exact writes a marker key in the same transaction and skips the work when the marker is
+/// already there, as the documentation of `fdb.Database.run` shows.
+///
 /// Run it in the dev shell, with a cluster up: `blood run counter.main`.
 namespace counter
 
@@ -51,6 +57,7 @@ priv fn count() -> str needs { fdb.Sys, std.tasks.Tasks } fails { fdb.Error } {
 }
 
 /// Read the counter and write it back plus one. Concurrent increments conflict; `run` retries.
+/// Not idempotent: retried after a 1021 that landed, it adds one more.
 priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
     db.run { mut tr =>
         try {
@@ -60,7 +67,7 @@ priv fn increment(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Err
     }?
 }
 
-/// Add one with an atomic mutation: no read, so no conflict.
+/// Add one with an atomic mutation: no read, so no conflict. Not idempotent either.
 priv fn add_one(db: fdb.Database, key: [u8]) needs { fdb.Sys } fails { fdb.Error } {
     db.write { mut tr => tr.atomic_op(key, encode(1).view_of(), .Add) }?
 }
