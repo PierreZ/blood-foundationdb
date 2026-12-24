@@ -1,0 +1,378 @@
+namespace fdb
+
+// The retry loop (`Database.transact_with`, which `run`, `write` and `transact` call) under
+// scripted errors: errors the body returns, and commit errors that `Sys.Faulty` injects.
+//
+// Each deterministic body runs on `Sys.Memory`, where the test also checks that no transaction
+// and no future is left open, and on a cluster, where the real `fdb_transaction_on_error`
+// decides. The properties at the end draw the error scripts and run on `Sys.Memory` only.
+//
+// Commits interrupted by a cancelled task are the one fatal case that does not come back as it
+// is: they fail with `commit_unknown_result` (#70), tested in `database_tests.blood`.
+
+/// The errors `fdb_transaction_on_error` retries that the tests script, 1021 included.
+priv const RETRYABLE: [i32; 4] = [NOT_COMMITTED, TRANSACTION_TOO_OLD, FUTURE_VERSION, COMMIT_UNKNOWN_RESULT]
+
+/// Nothing the retry loop opened is still open.
+priv fn nothing_open() -> bool needs { MemoryControl } {
+    MemoryControl.live_transactions() == 0 && MemoryControl.live_futures() == 0
+}
+
+priv fn read_back(db: Database, k: [u8]) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    db.run { mut tr => try { tr.get(k)? } }?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic cases
+// ---------------------------------------------------------------------------------------------
+
+/// A retryable error returned by the body reruns it, and the attempt that succeeds commits.
+priv fn body_errors_rerun() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "retry-body")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let attempts: u64 = 0
+    let got = db.run { mut tr =>
+        attempts += 1
+        // Written before the error: a failed attempt must commit none of it.
+        tr.set(k.view_of(), bytes("partial").view_of())
+        if attempts <= 3 {
+            .Err(Error { code: RETRYABLE[attempts - 1] })
+        } else {
+            tr.set(k.view_of(), bytes("done").view_of())
+            .Ok(attempts)
+        }
+    }?
+    expect(attempts == 4, "three retryable errors from the body, then a fourth attempt")?
+    expect(got == 4, "run returns the value of the attempt that committed")?
+    expect(read_back(db, k.view_of())? == .Some(bytes("done")), "the last attempt committed")?
+}
+
+test "a retryable error from the body reruns it (memory)" {
+    provide { Sys.Memory } {
+        body_errors_rerun()?
+        assert nothing_open()
+    }
+}
+test "a retryable error from the body reruns it (cluster)" { provide { Cluster } { body_errors_rerun()? } }
+
+/// A retryable commit error reruns the body, through `run` and through `write`.
+priv fn commit_errors_rerun() needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "retry-commit")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+
+    Faults.fail_commits(RETRYABLE)
+    let attempts: u64 = 0
+    let got = db.run { mut tr =>
+        attempts += 1
+        tr.set(k.view_of(), bytes("run").view_of())
+        .Ok(attempts)
+    }?
+    expect(attempts == 5, "run: four commit errors, then a fifth attempt")?
+    expect(got == 5, "run returns the value of the attempt that committed")?
+    expect(Faults.injected() == 4, "every scripted error was used")?
+    expect(read_back(db, k.view_of())? == .Some(bytes("run")), "run committed")?
+
+    Faults.fail_commits(RETRYABLE)
+    let writes: u64 = 0
+    db.write { mut tr =>
+        writes += 1
+        tr.set(k.view_of(), bytes("write").view_of())
+    }?
+    expect(writes == 5, "write retries the same errors as run")?
+    expect(read_back(db, k.view_of())? == .Some(bytes("write")), "write committed")?
+}
+
+test "a retryable commit error reruns the body (memory)" {
+    provide { Sys.Memory, Sys.Faulty } {
+        commit_errors_rerun()?
+        assert nothing_open()
+    }
+}
+test "a retryable commit error reruns the body (cluster)" { provide { Cluster, Sys.Faulty } { commit_errors_rerun()? } }
+
+/// A fatal error, from the body or from the commit, comes back as it is after one attempt, and
+/// that attempt committed nothing.
+priv fn fatal_errors_return() needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "retry-fatal")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+
+    let from_body: u64 = 0
+    let r = try db.run { mut tr =>
+        from_body += 1
+        tr.set(k.view_of(), bytes("body").view_of())
+        let e: Result<(), Error> = .Err(Error { code: CLIENT_INVALID_OPERATION })
+        e
+    }
+    expect(r.err() == .Some(Error { code: CLIENT_INVALID_OPERATION }), "run fails with the body's fatal error")?
+    expect(from_body == 1, "a fatal error from the body is not retried")?
+
+    Faults.fail_commits([TRANSACTION_TOO_LARGE])
+    let from_commit: u64 = 0
+    let c = try db.run { mut tr =>
+        from_commit += 1
+        tr.set(k.view_of(), bytes("commit").view_of())
+        .Ok(())
+    }
+    expect(c.err() == .Some(Error { code: TRANSACTION_TOO_LARGE }), "run fails with the commit's fatal error")?
+    expect(from_commit == 1, "a fatal commit error is not retried")?
+
+    Faults.fail_commits([TRANSACTION_TOO_LARGE])
+    let writes: u64 = 0
+    let w = try db.write { mut tr =>
+        writes += 1
+        tr.set(k.view_of(), bytes("write").view_of())
+    }
+    expect(w.err() == .Some(Error { code: TRANSACTION_TOO_LARGE }), "write fails with the commit's fatal error")?
+    expect(writes == 1, "write does not retry it either")?
+
+    expect(read_back(db, k.view_of())?.is_none(), "no failed attempt committed")?
+}
+
+test "a fatal error comes back after one attempt (memory)" {
+    provide { Sys.Memory, Sys.Faulty } {
+        fatal_errors_return()?
+        assert nothing_open()
+    }
+}
+test "a fatal error comes back after one attempt (cluster)" { provide { Cluster, Sys.Faulty } { fatal_errors_return()? } }
+
+/// The `RETRY_LIMIT` option ends the loop with the last error once the retries are used up.
+priv fn retry_limit_ends_the_loop() needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "retry-limit")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    Faults.fail_commits([NOT_COMMITTED, TRANSACTION_TOO_OLD, NOT_COMMITTED, NOT_COMMITTED])
+    let attempts: u64 = 0
+    let r = try db.run { mut tr =>
+        attempts += 1
+        try {
+            tr.set_option(TR_OPTION_RETRY_LIMIT, option_int(2).view_of())?
+            tr.set(k.view_of(), bytes("v").view_of())
+        }
+    }
+    expect(r.err() == .Some(Error { code: NOT_COMMITTED }), "run fails with the error past the limit")?
+    expect(attempts == 3, "two retries, so three attempts")?
+    expect(read_back(db, k.view_of())?.is_none(), "nothing committed")?
+}
+
+test "the retry limit ends the loop (memory)" {
+    provide { Sys.Memory, Sys.Faulty } {
+        retry_limit_ends_the_loop()?
+        assert nothing_open()
+    }
+}
+test "the retry limit ends the loop (cluster)" { provide { Cluster, Sys.Faulty } { retry_limit_ends_the_loop()? } }
+
+// ---------------------------------------------------------------------------------------------
+// Properties
+// ---------------------------------------------------------------------------------------------
+
+/// A commit outcome drawn from the tape: 0 (commits), or a retryable error, 1021 only when
+/// `unknown` allows it.
+priv fn draw_commit(mut tape: std.Tape, unknown: bool) -> i32 {
+    let n = if unknown { 5 } else { 4 }
+    match tape.pick(n) {
+        0 => 0,
+        1 => NOT_COMMITTED,
+        2 => TRANSACTION_TOO_OLD,
+        3 => FUTURE_VERSION,
+        _ => COMMIT_UNKNOWN_RESULT,
+    }
+}
+
+/// Up to 8 commit outcomes, one per commit in order.
+priv fn draw_script(mut tape: std.Tape, unknown: bool) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for _ in 0..tape.pick(9) { out.push(draw_commit(mut tape, unknown)) }
+    out
+}
+
+/// The scripted outcomes that `commits` commits used: `commit_unknown_result`s and errors.
+priv fn used(script: [i32], commits: u64) -> (u64, u64) {
+    let unknown: u64 = 0
+    let errors: u64 = 0
+    let n = if commits < script.len() { commits } else { script.len() }
+    for i in 0..n {
+        if script[i] == COMMIT_UNKNOWN_RESULT { unknown += 1 }
+        if script[i] != 0 { errors += 1 }
+    }
+    (unknown, errors)
+}
+
+/// The counter as 8 little-endian bytes, the layout of the `Add` mutation.
+priv fn encode_count(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode_count(v: Option<Vec<u8>>) -> u64 {
+    let .Some(b) = v else { return 0 }
+    if b.len() != 8 { return 0 }
+    std.bytes.load_u64_le(b.view_of(), 0)
+}
+
+/// How each call changes the counter.
+@derive(Copy, Eq)
+priv enum Way {
+    /// `db.run`: read it, write it back plus one.
+    ReadModifyWrite
+    /// `db.write`: the atomic `Add` mutation.
+    AtomicAdd
+    /// `db.run`: read-modify-write that also writes a marker key of its own, and does nothing
+    /// when the marker is already there: the usual remedy for a commit that landed and failed.
+    Marked
+}
+
+/// What one run of `count_with` saw.
+@derive(Copy)
+priv struct Counted {
+    count: u64
+    attempts: u64
+    clean: bool
+}
+
+/// `calls` increments of one counter in `way`, with the commits failing as `script` says, and,
+/// when `body_errors` is set, every body failing once with `transaction_too_old` before it
+/// touches the database.
+priv fn count_with(script: [i32], calls: u64, way: Way, body_errors: bool) -> Counted needs { Sys, Faults, MemoryControl } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let counter = bytes("counter")
+    Faults.fail_commits(script)
+    let attempts: u64 = 0
+    for i in 0..calls {
+        let failed_once = !body_errors
+        let marker = bytes("done/$i")
+        match way {
+            .ReadModifyWrite => db.run { mut tr =>
+                attempts += 1
+                if !failed_once {
+                    failed_once = true
+                    .Err(Error { code: TRANSACTION_TOO_OLD })
+                } else {
+                    try {
+                        let n = decode_count(tr.get(counter.view_of())?)
+                        tr.set(counter.view_of(), encode_count(n + 1).view_of())
+                    }
+                }
+            }?,
+            .AtomicAdd => db.run { mut tr =>
+                attempts += 1
+                if !failed_once {
+                    failed_once = true
+                    .Err(Error { code: TRANSACTION_TOO_OLD })
+                } else {
+                    tr.atomic_op(counter.view_of(), encode_count(1).view_of(), .Add)
+                    .Ok(())
+                }
+            }?,
+            .Marked => db.run { mut tr =>
+                attempts += 1
+                if !failed_once {
+                    failed_once = true
+                    .Err(Error { code: TRANSACTION_TOO_OLD })
+                } else {
+                    try {
+                        if tr.get(marker.view_of())?.is_none() {
+                            let n = decode_count(tr.get(counter.view_of())?)
+                            tr.set(counter.view_of(), encode_count(n + 1).view_of())
+                            tr.set(marker.view_of(), [1u8])
+                        }
+                    }
+                }
+            }?,
+        }
+    }
+    // The scripted errors are for the increments only, not for the read.
+    Faults.fail_commits([])
+    let count = decode_count(read_back(db, counter.view_of())?)
+    Counted { count, attempts, clean: nothing_open() }
+}
+
+/// One trial of the counting properties, `.None` when the loop failed.
+priv fn trial(script: [i32], calls: u64, way: Way, body_errors: bool) -> Option<Counted> {
+    provide { Sys.Memory, Sys.Faulty } {
+        let c = count_with(script, calls, way, body_errors) catch { Error { .. } => return .None }
+        .Some(c)
+    }
+}
+
+/// Attempts: one per call, one more per body error, and one more per scripted commit error the
+/// commits used. Every attempt but those that failed in the body commits once.
+priv fn attempts_add_up(script: [i32], calls: u64, body_errors: bool, c: Counted) -> bool {
+    let body = if body_errors { calls } else { 0 }
+    let (_, errors) = used(script, c.attempts - body)
+    c.attempts == calls + body + errors
+}
+
+/// A blind `set` of `k` over an older value, with the commits failing as `script` says and, when
+/// `body_error` is set, the first attempt failing in the body. The value read back afterwards.
+priv fn blind_set(script: [i32], body_error: bool) -> Option<Vec<u8>> needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    db.write { mut tr => tr.set(bytes("k").view_of(), bytes("old").view_of()) }?
+    Faults.fail_commits(script)
+    let attempts: u64 = 0
+    db.run { mut tr =>
+        attempts += 1
+        if body_error && attempts == 1 {
+            .Err(Error { code: FUTURE_VERSION })
+        } else {
+            tr.set(bytes("k").view_of(), bytes("new").view_of())
+            .Ok(())
+        }
+    }?
+    Faults.fail_commits([])
+    read_back(db, bytes("k").view_of())?
+}
+
+test "an idempotent body ends in the same state under any retryable errors" {
+    verify.property(.{ seed: 1, trials: 300, name: "blind-set" }) { mut tape =>
+        let script = draw_script(mut tape, true)
+        let body_error = tape.pick(2) == 1
+        provide { Sys.Memory, Sys.Faulty } {
+            let v = blind_set(script.view_of(), body_error) catch { Error { .. } => return false }
+            v == .Some(bytes("new")) && nothing_open()
+        }
+    }
+}
+
+test "n increments count to n under any retryable errors but commit_unknown_result" {
+    verify.property(.{ seed: 2, trials: 300, name: "count-to-n" }) { mut tape =>
+        let script = draw_script(mut tape, false)
+        let calls = 1 + tape.pick(4)
+        let way: Way = match tape.pick(3) { 0 => .ReadModifyWrite, 1 => .AtomicAdd, _ => .Marked }
+        let body_errors = tape.pick(2) == 1
+        let .Some(c) = trial(script.view_of(), calls, way, body_errors) else { return false }
+        c.count == calls && c.clean && attempts_add_up(script.view_of(), calls, body_errors, c)
+    }
+}
+
+// FoundationDB's rule, the same in every binding: a commit that fails with
+// `commit_unknown_result` (1021) may have landed, and the loop retries it, so a body that is not
+// idempotent is applied once more for each such commit. This property pins the rule as it is
+// (an increment counts one extra per landed 1021) rather than keeping a failing property in the
+// suite, and checks the remedy that `Database.run` documents (a marker key written in the same
+// transaction) counts exactly.
+
+test "commit_unknown_result applies a non-idempotent body again; a marker key does not" {
+    verify.property(.{ seed: 3, trials: 300, name: "unknown-result" }) { mut tape =>
+        let script = draw_script(mut tape, true)
+        let calls = 1 + tape.pick(4)
+        let body_errors = tape.pick(2) == 1
+        let way: Way = match tape.pick(3) { 0 => .ReadModifyWrite, 1 => .AtomicAdd, _ => .Marked }
+        let .Some(c) = trial(script.view_of(), calls, way, body_errors) else { return false }
+        let body = if body_errors { calls } else { 0 }
+        let (unknown, _) = used(script.view_of(), c.attempts - body)
+        let expected = if way == .Marked { calls } else { calls + unknown }
+        c.count == expected && c.clean && attempts_add_up(script.view_of(), calls, body_errors, c)
+    }
+}

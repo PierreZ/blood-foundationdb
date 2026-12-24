@@ -133,7 +133,7 @@ priv struct Mem {
     written: Vec<MemWritten>
     txs: Vec<MemTx>
     futures: Vec<MemFuture>
-    databases: Vec<bool>
+    databases: Vec<u64>
     faults: Vec<i32>
     commits: u64
     /// The API version the first boot selected (0 before), and whether `stop` was called: the
@@ -800,7 +800,7 @@ priv fn count_live_futures(m: Mem) -> u64 {
 
 priv fn count_live_databases(m: Mem) -> u64 {
     let n: u64 = 0
-    for d in m.databases { if d { n += 1 } }
+    for d in m.databases { if d > 0 { n += 1 } }
     n
 }
 
@@ -827,11 +827,14 @@ pub layer Sys.Memory: Sys, MemoryControl {
 
     fn create_database(path: [u8]) -> u64 fails { Error } {
         let out: u64 = 0
-        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(true); out = m.databases.len() } })
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(1); out = m.databases.len() } })
         out
     }
+    fn database_share(db: u64) {
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.databases[db - 1] += 1 })
+    }
     fn database_destroy(db: u64) {
-        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.databases[db - 1] = false })
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.databases[db - 1] -= 1 })
     }
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {}
     fn database_get_client_status(db: u64) -> u64 fails { Error } { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }

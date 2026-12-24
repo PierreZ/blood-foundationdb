@@ -1,0 +1,52 @@
+/// One database for every task of a `provide`.
+namespace fdb
+
+/// The database that a `provide` shares with all the code inside it, tasks included.
+///
+/// Tasks that `fork`, `race`, `all` or `with_timeout` start cannot borrow a `Database`: Blood
+/// 0.0.20 lets only `Shareable` values into them, and a user `linear` type never is. They can
+/// reach a `shareable service`, though, so `Db` holds the database and hands each caller its own
+/// handle to it (`Database.share`): one connection, used by every task at once, as the C API
+/// allows. No mutex, and no second database.
+///
+/// ```blood
+/// // Root: provide { fdb.Cluster, std.tasks.Tasks = std.tasks.PoolTasks } { provide { fdb.Db.Open("") } { .. } }
+/// with_timeout(std.time.seconds(2)) {
+///     let db = fdb.Db.database()
+///     defer db.close()
+///     db.write { mut tr => tr.set(key.view_of(), value.view_of()) }?
+/// }
+/// ```
+///
+/// A layer's state must be `Shareable` too, so there is no layer that takes a `Database` opened
+/// already; set database options through any handle instead (`Database.apply`).
+pub shareable service Db {
+    /// A handle to the database, to `close` when done. The database stays open until the end of
+    /// the `provide` and until every handle is closed. Every handle is the same connection, so a
+    /// database option set through one (`Database.apply`) holds for all of them.
+    fn database() -> Database;
+}
+
+/// Open the database of the cluster file at `cluster_file` (`""`: the default cluster file, as
+/// `Database.open` reads it), booting the client first. Fails as `Database.open` does.
+pub layer Db.Open(cluster_file: str): Db needs { Sys } fails { Error } {
+    let raw: u64 = open_shared(cluster_file)?
+    defer close_shared(raw)
+
+    fn database() -> Database { share_raw(raw) }
+}
+
+// A layer's `let` and `defer` steps cannot call a service themselves (`layer_step`), so these
+// helpers do. The layer keeps a raw handle, which is `Shareable`, and its own reference to it.
+
+priv fn open_shared(cluster_file: str) -> u64 needs { Sys } fails { Error } {
+    let Database { raw } = Database.open(cluster_file)?
+    raw
+}
+
+priv fn share_raw(raw: u64) -> Database needs { Sys } {
+    Sys.database_share(raw)
+    Database { raw: raw }
+}
+
+priv fn close_shared(raw: u64) needs { Sys } { Sys.database_destroy(raw) }

@@ -469,7 +469,7 @@ test "injected commit errors (memory)" { provide { Sys.Memory, Sys.Faulty } { fa
 test "injected commit errors (cluster)" { provide { Cluster, Sys.Faulty } { faulty_commits()? } }
 
 /// One write of `key` under a time limit of `us` microseconds, in its own database (a borrowed
-/// `Database` cannot enter `with_timeout`). `outcome` gets 0 when the write committed, else its
+/// `Database` cannot enter `with_timeout`; `fdb.Db` shares one, `db_tests.blood`). `outcome` gets 0 when the write committed, else its
 /// error code; `attempts` counts the runs of the body. Returns whether the time ran out, which
 /// the test only counts: what the write itself reported is what it checks.
 priv fn timed_write(key: Vec<u8>, us: i64, outcome: std.sync.Shared<std.sync.Atomic<i32>>, attempts: std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs { Sys, std.tasks.Tasks } {
