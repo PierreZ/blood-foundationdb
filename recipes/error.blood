@@ -13,6 +13,11 @@ pub enum Error {
     /// An index outside the structure: past the end of a vector, or above the largest tuple
     /// integer.
     OutOfRange
+    /// A directory operation failed (`Workspace`); its FoundationDB errors are `Fdb` instead.
+    Directory(fdb.directory.Error)
+    /// `Workspace.swap` of a replacement that is no longer the pending one: another replacement
+    /// started since, or this one was already swapped in.
+    Superseded
 }
 
 /// Run `body` in a transaction and commit it: `fdb.Database.transact` for this package's
