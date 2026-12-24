@@ -42,8 +42,29 @@ selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
 
 An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
 A cluster of another release than the library's is reached through the multi-version client
-(`FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`). The bindingtester runs at API 740 and, in
-turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
+(`NetworkOption.external_client_directory` at boot, or `FDB_NETWORK_OPTION_EXTERNAL_CLIENT_DIRECTORY`).
+The bindingtester runs at API 740 and, in turn, at older API versions down to 520
+(`scripts/run_bindingtester.sh`).
+
+## Options
+
+Every option of `fdb_c_options.g.h` has a typed constructor (`fdb/option_types.blood`, generated
+by `scripts/gen_options.py`) that takes the parameter type of the header: nothing, `str`, `[u8]`
+or `i64`. Network options (tracing, TLS, external clients, knobs) only apply at boot, between
+the selection of the API version and the setup of the network, so they go in a `BootConfig`:
+
+```
+fdb.boot_with(fdb.BootConfig.new()
+    .option(fdb.NetworkOption.trace_enable("/var/log/app"))
+    .option(fdb.NetworkOption.trace_format("json")))?
+let db = fdb.Database.open_default()?
+db.apply(fdb.DatabaseOption.transaction_timeout(5000))?
+db.run { mut tr => try { tr.apply(fdb.TransactionOption.retry_limit(3))?; ... } }?
+```
+
+Boot before anything opens a database, since `Database.open` boots with no options. Once the
+network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009). The
+`FDB_NETWORK_OPTION_*` environment variables still work. `set_option` takes a raw code and bytes.
 
 ## Layout
 
@@ -52,8 +73,8 @@ turn, at older API versions down to 520 (`scripts/run_bindingtester.sh`).
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors, over the `fdb.Sys` service. `Sys.Live` loads `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread; `Sys.Memory` is FoundationDB in memory, for tests. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list` (the last three also with snapshot reads), `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
-| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial` | Small programs that show the client. |
+| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing, subspace indirection (#45 tracks the rest). |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `indirection`, `transfer`, `watch` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -85,7 +106,19 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `db.run` retries the closure and the commit on retryable errors. The closure returns a `Result`
 (`try { ... }`), because Blood cannot forward a callback's failures to a concrete `fails` row and
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
-body that only writes.
+body that only writes. A body that returns `.Err` commits nothing.
+
+A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
+that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
+`transact` retries those, and stops on any other error without committing, as Python and Java
+do on an exception (`examples/transfer`). It is the one retry loop: `run`, `write`,
+`fdb.directory.run` and `fdb.recipes.run` call it.
+
+A watch or a versionstamp future can't be dropped, so `run` refuses it as the body's value.
+`db.run_with(body, abandon)` (and `db.transact_with`) takes it: each attempt that does not commit
+hands its value to `abandon` (`fdb.UnitFuture.cancel` for a watch), and the caller gets the value
+of the attempt that committed, with the commit version (`fdb.Committed`). A watch starts once its
+transaction commits and outlives it (`examples/watch`).
 
 `Database`, `Transaction` and futures are `linear`: the compiler makes sure every one of them is
 closed, waited on or cancelled, on every path.
@@ -155,11 +188,30 @@ blood run table.main
 blood run documents.main
 blood run vector.main
 blood run spatial.main
+blood run transfer.main
+blood run watch.main
+blood run indirection.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and
 `nix develop .#fdb71` give the same shell over FoundationDB 7.3 or 7.1; start the cluster in a
 fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs to one release.
+
+### Sanitizers
+
+CI runs the C layer under AddressSanitizer and UndefinedBehaviorSanitizer, and also runs on macOS
+(Apple silicon). To do the same locally, against the cluster above:
+
+```sh
+scripts/sanitizer_check.sh   # sanitizers/stress.c: threads, watches, cancelled waits, exit with and without stop
+ASAN_OPTIONS=malloc_context_size=255 LSAN_OPTIONS=suppressions=$PWD/sanitizers/lsan.supp \
+  blood test fdb directory recipes --asan
+blood test fdb directory recipes --ubsan
+```
+
+`sanitizers/lsan.supp` only suppresses leaks that belong to libfdb_c's network thread and to the
+Blood runtime. ThreadSanitizer is not run, because libfdb_c is not instrumented and every handoff
+through its network thread then shows up as a race.
 
 ## Bindingtester
 

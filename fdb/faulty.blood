@@ -53,9 +53,8 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
     let state: std.sync.Shared<std.sync.Mutex<FaultState>> = std.sync.Shared.new_mutex<FaultState>(FaultState { codes: [], pending: [], injected: 0 })
 
     fn max_api_version() -> i32 { Sys.max_api_version() }
-    fn boot(api_version: i32) fails { Error } { Sys.boot(api_version)? }
+    fn boot(api_version: i32, options: [u8]) fails { Error } { Sys.boot(api_version, options)? }
     fn stop() fails { Error } { Sys.stop()? }
-    fn network_set_option(option: i32, value: [u8]) fails { Error } { Sys.network_set_option(option, value)? }
     fn error_message(code: i32) -> str { Sys.error_message(code) }
     fn error_predicate(predicate: i32, code: i32) -> bool { Sys.error_predicate(predicate, code) }
     fn create_database(path: [u8]) -> u64 fails { Error } { Sys.create_database(path)? }
@@ -80,12 +79,13 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
         end_or_equal: bool,
         end_offset: i32,
         limit: i32,
+        target_bytes: i32,
         mode: i32,
         iteration: i32,
         snapshot: bool,
         reverse: bool,
     ) -> u64 {
-        Sys.transaction_get_range(tr, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, mode, iteration, snapshot, reverse)
+        Sys.transaction_get_range(tr, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, target_bytes, mode, iteration, snapshot, reverse)
     }
     fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 { Sys.transaction_get_estimated_range_size_bytes(tr, begin, end) }
     fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 { Sys.transaction_get_range_split_points(tr, begin, end, chunk_size) }

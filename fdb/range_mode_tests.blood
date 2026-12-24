@@ -150,3 +150,50 @@ priv fn pages_continue() needs { Sys } fails { Error } {
 
 test "range pages join up and exact mode keeps to its limit (memory)" { provide { Sys.Memory } { pages_continue()? } }
 test "range pages join up and exact mode keeps to its limit (cluster)" { provide { Cluster } { pages_continue()? } }
+
+/// The rows a page with a byte target of `target` returns: rows cost their key and value lengths
+/// plus 8, and the page ends with the row that reaches the target.
+priv fn rows_for_bytes(s: fdb.tuple.Subspace, target: u64, reverse: bool) -> u64 {
+    let filler: u64 = 1000
+    let left: i64 = target.to_i64()
+    let n: u64 = 0
+    while n < RANGE_ROWS && left > 0 {
+        let i: u64 = if reverse { RANGE_ROWS - 1 - n } else { n }
+        left -= (s.pack([.Int(i.to_i64())]).len() + filler + 8).to_i64()
+        n += 1
+    }
+    n
+}
+
+priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "target-bytes")?
+    seed_range(db, s)?
+    let (b, e) = s.range([])
+    let begin = KeySelector.first_greater_or_equal(b.view_of())
+    let end = KeySelector.first_greater_or_equal(e.view_of())
+    // Modes whose own byte budget is above these targets, so the target alone bounds the page.
+    for mode in [StreamingMode.WantAll, StreamingMode.Iterator, StreamingMode.Exact, StreamingMode.Large, StreamingMode.Serial] {
+        for reverse in [false, true] {
+            for target in [1u64, 2500, 3500] {
+                let page = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions { target_bytes: target, reverse, mode }, 1).wait()? } }?
+                let m = mode_name(mode)
+                let want = rows_for_bytes(s, target, reverse)
+                expect(row_numbers(s, page.items.view_of())? == expected_rows(want, reverse), "$m reverse=$reverse target=$target: rows up to the target")?
+                expect(page.more, "$m reverse=$reverse target=$target: more")?
+            }
+            // A row limit below the target still wins.
+            let page = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions { limit: 2, target_bytes: 100000, reverse, mode }, 1).wait()? } }?
+            expect(page.items.len() == 2, "${mode_name(mode)} reverse=$reverse: limit under the target")?
+        }
+    }
+    // `get_range` reads every page, whatever their size.
+    for reverse in [false, true] {
+        let rows = db.run { mut tr => try { tr.get_range(begin, end, RangeOptions { target_bytes: 2500, reverse })? } }?
+        expect(row_numbers(s, rows.view_of())? == expected_rows(0, reverse), "get_range reverse=$reverse with a byte target reads it all")?
+    }
+}
+
+test "target_bytes bounds a range page (memory)" { provide { Sys.Memory } { target_bytes_bound_pages()? } }
+test "target_bytes bounds a range page (cluster)" { provide { Cluster } { target_bytes_bound_pages()? } }

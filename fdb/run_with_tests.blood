@@ -1,0 +1,189 @@
+/// `run_with` and `transact_with`: values that can't be dropped, such as watches and versionstamp
+/// futures, out of a retried transaction.
+namespace fdb
+
+/// What `stamp_after_retry` saw.
+@derive(Copy)
+priv struct Retried {
+    attempts: u64
+    abandoned: u64
+}
+
+/// Write a key in a transaction whose first commit fails with `not_committed`, and return its
+/// versionstamp future out of `run_with`: the first attempt's future is abandoned, the second
+/// one's reaches the caller and, waited, matches the commit version.
+priv fn stamp_after_retry() -> Retried needs { Sys, Faults } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "run-with-stamp")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    Faults.fail_commits([NOT_COMMITTED])
+    let attempts: u64 = 0
+    let abandoned: u64 = 0
+    let c = db.run_with({ mut tr =>
+        attempts += 1
+        tr.set(k.view_of(), bytes("v").view_of())
+        .Ok(tr.get_versionstamp())
+    }) { move f =>
+        abandoned += 1
+        f.cancel()
+    }?
+    let Committed { value, version } = c
+    let stamp = value.wait()?
+    expect(stamp.len() == 10, "stamp.len() == 10")?
+    let from_stamp: i64 = 0
+    for i in 0..8 { from_stamp = from_stamp * 256 + stamp[i].to_i64() }
+    expect(version > 0, "version > 0")?
+    expect(from_stamp == version, "from_stamp == version")?
+    Retried { attempts, abandoned }
+}
+
+test "run_with abandons the versionstamp of a failed attempt (memory)" {
+    provide { Sys.Memory, Sys.Faulty } {
+        let r = stamp_after_retry()?
+        assert r.attempts == 2
+        assert r.abandoned == 1
+        // Every future, the abandoned one included, is destroyed.
+        assert MemoryControl.live_futures() == 0
+        assert MemoryControl.live_transactions() == 0
+    }
+}
+
+test "run_with abandons the versionstamp of a failed attempt (cluster)" {
+    provide { Cluster, Sys.Faulty } {
+        let r = stamp_after_retry()?
+        assert r.attempts == 2
+        assert r.abandoned == 1
+    }
+}
+
+/// Futures still alive while the value of the attempt that committed is held, in memory.
+priv fn live_while_held() -> u64 needs { Sys, MemoryControl } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    MemoryControl.fail_commits([NOT_COMMITTED, NOT_COMMITTED])
+    let c = db.run_with({ mut tr =>
+        tr.set(bytes("k").view_of(), bytes("v").view_of())
+        .Ok(tr.get_versionstamp())
+    }, KeyFuture.cancel)?
+    // Two attempts were abandoned: only the third one's future is left.
+    let live = MemoryControl.live_futures()
+    let Committed { value, version: _ } = c
+    let _ = value.wait()?
+    live
+}
+
+test "only the committed attempt's future outlives run_with" {
+    provide { Sys.Memory } {
+        assert live_while_held()? == 1
+        assert MemoryControl.live_futures() == 0
+    }
+}
+
+/// A commit that fails with an error the loop does not retry: its attempt's value is abandoned
+/// and the error comes back.
+priv fn gives_up() -> (u64, i32) needs { Sys, MemoryControl } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    MemoryControl.fail_commits([TRANSACTION_TOO_LARGE])
+    let abandoned: u64 = 0
+    let r = db.transact_with({ mut tr =>
+        tr.set(bytes("k").view_of(), bytes("v").view_of())
+        let ok: Result<KeyFuture, Error> = .Ok(tr.get_versionstamp())
+        ok
+    }) { move f =>
+        abandoned += 1
+        f.cancel()
+    }
+    let code = match r {
+        .Ok(c) => {
+            let Committed { value, version: _ } = c
+            let _ = value.wait()?
+            0
+        }
+        .Err(e) => e.code,
+    }
+    (abandoned, code)
+}
+
+test "transact_with abandons the value when it gives up" {
+    provide { Sys.Memory } {
+        let (abandoned, code) = gives_up()?
+        assert code == TRANSACTION_TOO_LARGE
+        assert abandoned == 1
+        assert MemoryControl.live_futures() == 0
+    }
+}
+
+/// `run_with` gives the commit version, -1 for a transaction that wrote nothing, and its plain
+/// values need no abandoning.
+priv fn committed_versions() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "run-with-version")?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    let w = db.run_with({ mut tr => tr.set(k.view_of(), bytes("v").view_of()); let n: i64 = 7; .Ok(n) }) { move _n => () }?
+    expect(w.value == 7, "w.value == 7")?
+    expect(w.version > 0, "w.version > 0")?
+    let r = db.run_with({ mut tr => try { tr.get(k.view_of())? } }) { move _v => () }?
+    expect(r.version == -1, "r.version == -1")?
+    expect(r.value == .Some(bytes("v")), "r.value == .Some(bytes(\"v\"))")?
+}
+
+test "run_with gives the commit version (memory)" { provide { Sys.Memory } { committed_versions()? } }
+test "run_with gives the commit version (cluster)" { provide { Cluster } { committed_versions()? } }
+
+/// Read `key` and watch it in a transaction whose first commit fails, count `armed` down once
+/// the watch is committed, then wait for it: 0 once it fires, else the error code that ended it.
+priv fn watch_after_retry(key: Vec<u8>, armed: std.sync.Latch) -> i32 needs { Sys, Faults } {
+    let counted = false
+    let r: Result<i32, Error> = try {
+        let db = Database.open_default()?
+        defer db.close()
+        Faults.fail_commits([NOT_COMMITTED])
+        let attempts: u64 = 0
+        let c = db.run_with({ mut tr => try {
+            attempts += 1
+            let seen = tr.get(key.view_of())?
+            (seen, tr.watch(key.view_of()))
+        } }) { move pair => cancel_second(pair) }?
+        armed.count_down()
+        counted = true
+        let Committed { value, version: _ } = c
+        let (seen, watch) = move value
+        if attempts != 2 || seen.is_some() {
+            watch.cancel()
+            return -1
+        }
+        watch.wait()?
+        0
+    }
+    match r {
+        .Ok(n) => n,
+        .Err(e) => {
+            if !counted { armed.count_down() }
+            e.code
+        }
+    }
+}
+
+// Watches need a cluster: the memory layer does not have them.
+
+test "a watch made in a retried transaction fires once the key changes" {
+    provide { Cluster, Sys.Faulty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Database.open_default()?
+        defer db.close()
+        let s = fresh(db, "run-with-watch")?
+        let k = s.pack([fdb.tuple.Element.str("w")])
+        let armed = std.sync.Latch.new(1)
+        let (fired, changed) = all { watch_after_retry(k.clone(), armed), change(k.clone(), armed) }
+        assert changed == 0
+        assert fired == 0
+    }
+}
+
+/// Abandon a value read with its watch.
+priv fn cancel_second(move pair: (Option<Vec<u8>>, UnitFuture)) needs { Sys } {
+    let (_, w) = pair
+    w.cancel()
+}

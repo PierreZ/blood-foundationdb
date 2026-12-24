@@ -1,0 +1,515 @@
+/// A model of the high contention allocator (`directory/hca.blood`) under concurrency (#37).
+///
+/// The bindingtester runs one allocation at a time, and the cluster tests only sample
+/// interleavings. Here `verify.spec` explores all of them: two transactions with one allocation
+/// each, and one transaction shared by two concurrent allocations (#69), each step of
+/// `allocate_with` on its own, over the rules of FoundationDB that the allocator relies on, as
+/// the in-memory layer (`fdb/memory.blood`) implements them:
+///
+/// - a transaction reads a snapshot of the database taken at its first read, with its own
+///   writes on top;
+/// - snapshot reads add no read conflict, and neither does a point read of a key the
+///   transaction wrote itself; other point reads do;
+/// - a commit fails (`not_committed`, then a retry from scratch) when a key it read with a
+///   conflict was in the write conflict ranges of a commit after its read version;
+/// - `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE` drops the conflict range of the next write.
+///
+/// Only the conflicts on the `recent` markers decide anything: the counters are read at
+/// snapshot isolation and written with atomic adds, so no transaction ever conflicts on them.
+///
+/// The model is small: every window holds `WINDOW` (6) integers instead of 64 to 8192 (so it is
+/// half full after two allocations, like the real one after 32), and the random candidate is
+/// any untried integer of the window, which covers every draw of the real random stream.
+/// Checked: a committed integer is never given out again (`unique`), every allocation finds a
+/// free integer (no deadlock), and under weak fairness every allocation finishes. Each guard of
+/// the allocator has a planted bug that the mutation gate must catch.
+namespace fdb.directory.hca_model
+
+/// Integers per window.
+priv const WINDOW: u8 = 6
+/// Windows the model has room for.
+priv const WINDOWS: u8 = 4
+/// No read version yet.
+priv const NONE: u8 = 255
+
+/// The planted bugs, one per guard of the allocator.
+@derive(Eq, Ord, Hash, Copy)
+priv enum Bug {
+    None,
+    /// The marker of the candidate is read at snapshot isolation, so it adds no read conflict.
+    SnapshotMarker,
+    /// The chosen candidate gets no write conflict range.
+    NoWriteConflict,
+    /// The candidate loop does not start over when the window advanced under it.
+    NoWindowCheck,
+    /// Tasks sharing a transaction claim without its lock: the read of the marker and its write
+    /// are two steps (#69).
+    NoLock,
+}
+
+/// Where an allocation is in `allocate_with`.
+@derive(Eq, Ord, Hash, Copy)
+priv enum Pc {
+    /// `latest_window`: read the start of the newest window.
+    Latest,
+    /// `count_window`, under the lock: count one more allocation in the window at `start`.
+    Count,
+    /// `claim`, under the lock: draw a candidate, read the newest window and the candidate's
+    /// marker, set the marker; then keep it or draw again.
+    Claim,
+    /// Only with `Bug.NoLock`: the claim read the marker, the write is still to come.
+    Set,
+    Done,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct Alloc {
+    priv pc: Pc
+    priv start: u8
+    priv advanced: bool
+    /// Candidates of this window already found taken.
+    priv tried: u32
+    /// `Bug.NoLock`: what the claim read.
+    priv candidate: u8
+    priv latest: u8
+    priv taken: bool
+    priv result: u8
+}
+
+/// The committed database: counters (one byte per window), markers, the version (at most 3:
+/// one initial, two commits), the version of the last write conflict on each marker (2 bits
+/// each), and every integer ever committed.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Db {
+    priv counts: u32
+    priv markers: u32
+    priv version: u8
+    priv conflicts: u64
+    priv allocated: u32
+}
+
+/// One transaction and the allocations that share it.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Tx {
+    priv allocs: u8
+    priv rv: u8
+    priv snap_counts: u32
+    priv snap_markers: u32
+    /// Counters cleared by the transaction (one bit per window) and what it added since.
+    priv cleared: u8
+    priv added: u32
+    /// Markers set and cleared by the transaction (the last write wins).
+    priv set: u32
+    priv unset: u32
+    /// Markers read with a conflict, and markers given a write conflict range.
+    priv reads: u32
+    priv writes: u32
+    priv committed: bool
+    priv a0: Alloc
+    priv a1: Alloc
+}
+
+@derive(Eq, Ord, Hash)
+priv struct State {
+    priv db: Db
+    priv t0: Tx
+    priv t1: Tx
+    /// An integer committed twice.
+    priv duplicate: bool
+    /// The model ran out of windows.
+    priv overflow: bool
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Act {
+    Latest(u8, u8),
+    Count(u8, u8),
+    Claim(u8, u8, u8),
+    Set(u8, u8),
+    Commit(u8),
+    Idle,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Pred { AllDone }
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Law { Alloc(u8, u8), Commit(u8) }
+
+@derive(Copy)
+priv struct HcaModel {
+    priv bug: Bug
+    /// Allocations in each transaction: (1, 1) for two transactions, (2, 0) for one shared, (2, 1)
+    /// for both at once.
+    priv allocs0: u8
+    priv allocs1: u8
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bits.
+// ---------------------------------------------------------------------------------------------
+
+priv fn mask(c: u8) -> u32 { 1u32 << c.to_u32() }
+
+priv fn count_at(counts: u32, w: u8) -> u8 { ((counts >> (w.to_u32() * 8)) & 0xff).to_u8() }
+
+priv fn with_count(counts: u32, w: u8, v: u8) -> u32 {
+    let shift = w.to_u32() * 8
+    (counts & ~(0xffu32 << shift)) | (v.to_u32() << shift)
+}
+
+priv fn conflict_version(db: Db, c: u8) -> u8 { ((db.conflicts >> (c.to_u64() * 2)) & 3).to_u8() }
+
+priv fn with_conflict(db: Db, c: u8, v: u8) -> Db {
+    let n = db
+    let shift = c.to_u64() * 2
+    n.conflicts = (db.conflicts & ~(3u64 << shift)) | (v.to_u64() << shift)
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// One transaction's view: its snapshot with its own writes on top.
+// ---------------------------------------------------------------------------------------------
+
+/// Take the snapshot at the first read.
+priv fn touch(t: Tx, db: Db) -> Tx {
+    if t.rv != NONE { return t }
+    let n = t
+    n.rv = db.version
+    n.snap_counts = db.counts
+    n.snap_markers = db.markers
+    n
+}
+
+priv fn view_count(t: Tx, w: u8) -> u8 {
+    let base = if t.cleared & (1u8 << w) != 0 { 0 } else { count_at(t.snap_counts, w) }
+    base + count_at(t.added, w)
+}
+
+/// `latest_window`: the start of the newest window with a counter, 0 if none.
+priv fn view_latest(t: Tx) -> u8 {
+    let latest: u8 = 0
+    for w in 0..WINDOWS.to_u64() {
+        if view_count(t, w.to_u8()) > 0 { latest = w.to_u8() * WINDOW }
+    }
+    latest
+}
+
+priv fn view_marker(t: Tx, c: u8) -> bool {
+    if t.set & mask(c) != 0 { return true }
+    if t.unset & mask(c) != 0 { return false }
+    t.snap_markers & mask(c) != 0
+}
+
+priv fn alloc_of(t: Tx, i: u8) -> Alloc { if i == 0 { t.a0 } else { t.a1 } }
+
+priv fn with_alloc(t: Tx, i: u8, a: Alloc) -> Tx {
+    let n = t
+    if i == 0 { n.a0 = a } else { n.a1 = a }
+    n
+}
+
+priv fn tx_of(s: State, k: u8) -> Tx { if k == 0 { s.t0 } else { s.t1 } }
+
+priv fn with_tx(s: State, k: u8, t: Tx) -> State {
+    let n = s.clone()
+    if k == 0 { n.t0 = t } else { n.t1 = t }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// The steps of `allocate_with`.
+// ---------------------------------------------------------------------------------------------
+
+/// `latest_window`, a snapshot read.
+priv fn step_latest(s: State, k: u8, i: u8) -> Option<State> {
+    let t = tx_of(s, k)
+    let a = alloc_of(t, i)
+    if !(a.pc is .Latest) || i >= t.allocs { return .None }
+    t = touch(t, s.db)
+    a.start = view_latest(t)
+    a.advanced = false
+    a.pc = .Count
+    .Some(with_tx(s, k, with_alloc(t, i, a)))
+}
+
+/// `count_window`, under the lock: clear the older windows if this one advanced, add one to
+/// the counter of `start`, read it back (snapshot); move on to the next window when it is half
+/// full.
+priv fn step_count(s: State, k: u8, i: u8) -> Option<State> {
+    let t = tx_of(s, k)
+    let a = alloc_of(t, i)
+    if !(a.pc is .Count) { return .None }
+    let w = a.start / WINDOW
+    if w >= WINDOWS {
+        let n = s.clone()
+        n.overflow = true
+        return .Some(n)
+    }
+    if a.advanced {
+        for v in 0..w.to_u64() {
+            t.cleared = t.cleared | (1u8 << v.to_u8())
+            t.added = with_count(t.added, v.to_u8(), 0)
+        }
+        for c in 0..a.start.to_u64() {
+            t.set = t.set & ~mask(c.to_u8())
+            t.unset = t.unset | mask(c.to_u8())
+        }
+    }
+    t.added = with_count(t.added, w, count_at(t.added, w) + 1)
+    let count = view_count(t, w)
+    if count * 2 < WINDOW {
+        a.pc = .Claim
+        a.tried = 0
+    } else {
+        a.start = a.start + WINDOW
+        a.advanced = true
+    }
+    .Some(with_tx(s, k, with_alloc(t, i, a)))
+}
+
+/// The read half of `claim`: the newest window (snapshot) and the marker of `c`, which adds a
+/// read conflict unless the transaction wrote that marker itself.
+priv fn claim_read(m: HcaModel, t: Tx, c: u8) -> (Tx, u8, bool) {
+    let latest = view_latest(t)
+    let taken = view_marker(t, c)
+    let own = (t.set | t.unset) & mask(c) != 0
+    let n = t
+    if !own && !(m.bug is .SnapshotMarker) { n.reads = n.reads | mask(c) }
+    (n, latest, taken)
+}
+
+/// What the allocation does with what the claim read: start over in a newer window, draw
+/// again, or keep `c` with a write conflict range on its marker.
+priv fn decide(m: HcaModel, t: Tx, a: Alloc, c: u8, latest: u8, taken: bool) -> (Tx, Alloc) {
+    let n = t
+    let b = a
+    if latest > a.start && !(m.bug is .NoWindowCheck) {
+        b.pc = .Latest
+        return (n, b)
+    }
+    if taken {
+        b.tried = b.tried | mask(c - a.start)
+        b.pc = .Claim
+        return (n, b)
+    }
+    if !(m.bug is .NoWriteConflict) { n.writes = n.writes | mask(c) }
+    b.result = c
+    b.pc = .Done
+    (n, b)
+}
+
+/// `claim` and what follows it, for candidate `c` of the window.
+priv fn step_claim(m: HcaModel, s: State, k: u8, i: u8, c: u8) -> Option<State> {
+    let t = tx_of(s, k)
+    let a = alloc_of(t, i)
+    if !(a.pc is .Claim) || c < a.start || c >= a.start + WINDOW || a.tried & mask(c - a.start) != 0 { return .None }
+    let (t1, latest, taken) = claim_read(m, t, c)
+    if m.bug is .NoLock {
+        a.candidate = c
+        a.latest = latest
+        a.taken = taken
+        a.pc = .Set
+        return .Some(with_tx(s, k, with_alloc(t1, i, a)))
+    }
+    let t2 = t1
+    t2.set = t2.set | mask(c)
+    t2.unset = t2.unset & ~mask(c)
+    let (t3, b) = decide(m, t2, a, c, latest, taken)
+    .Some(with_tx(s, k, with_alloc(t3, i, b)))
+}
+
+/// `Bug.NoLock`: the write half of the claim, after anything the other task did in between.
+priv fn step_set(m: HcaModel, s: State, k: u8, i: u8) -> Option<State> {
+    let t = tx_of(s, k)
+    let a = alloc_of(t, i)
+    if !(a.pc is .Set) { return .None }
+    let c = a.candidate
+    t.set = t.set | mask(c)
+    t.unset = t.unset & ~mask(c)
+    let (t2, b) = decide(m, t, a, c, a.latest, a.taken)
+    .Some(with_tx(s, k, with_alloc(t2, i, b)))
+}
+
+priv fn fresh_alloc() -> Alloc {
+    Alloc { pc: .Latest, start: 0, advanced: false, tried: 0, candidate: 0, latest: 0, taken: false, result: 0 }
+}
+
+priv fn fresh_tx(allocs: u8) -> Tx {
+    let a = fresh_alloc()
+    let idle = a
+    idle.pc = .Done
+    Tx {
+        allocs, rv: NONE, snap_counts: 0, snap_markers: 0, cleared: 0, added: 0, set: 0, unset: 0, reads: 0, writes: 0,
+        committed: allocs == 0,
+        a0: if allocs >= 1 { a } else { idle },
+        a1: if allocs >= 2 { a } else { idle },
+    }
+}
+
+priv fn tx_ready(t: Tx) -> bool { !t.committed && t.a0.pc is .Done && t.a1.pc is .Done }
+
+/// Commit transaction `k` once its allocations are done: `not_committed` and a fresh attempt
+/// (`on_error`) when a marker it read got a write conflict range after its read version, else
+/// apply its writes.
+priv fn step_commit(s: State, k: u8) -> Option<State> {
+    let t = tx_of(s, k)
+    if !tx_ready(t) { return .None }
+    let n = s.clone()
+    for c in 0..(WINDOWS * WINDOW).to_u64() {
+        if t.reads & mask(c.to_u8()) != 0 && conflict_version(s.db, c.to_u8()) > t.rv {
+            return .Some(with_tx(n, k, fresh_tx(t.allocs)))
+        }
+    }
+    let db = s.db
+    db.version = db.version + 1
+    for w in 0..WINDOWS.to_u64() {
+        let v = w.to_u8()
+        let base = if t.cleared & (1u8 << v) != 0 { 0 } else { count_at(db.counts, v) }
+        db.counts = with_count(db.counts, v, base + count_at(t.added, v))
+    }
+    db.markers = (db.markers & ~t.unset) | t.set
+    for c in 0..(WINDOWS * WINDOW).to_u64() {
+        if t.writes & mask(c.to_u8()) != 0 { db = with_conflict(db, c.to_u8(), db.version) }
+    }
+    let results: Vec<u8> = []
+    if t.allocs >= 1 { results.push(t.a0.result) }
+    if t.allocs >= 2 { results.push(t.a1.result) }
+    for r in results {
+        if db.allocated & mask(r) != 0 { n.duplicate = true }
+        db.allocated = db.allocated | mask(r)
+    }
+    n.db = db
+    let done = t
+    done.committed = true
+    .Some(with_tx(n, k, done))
+}
+
+priv fn all_done(s: State) -> bool { s.t0.committed && s.t1.committed }
+
+priv fn step(m: HcaModel, s: State, a: Act) -> Option<State> {
+    if s.duplicate || s.overflow { return .None }
+    match a {
+        .Latest(k, i) => step_latest(s, k, i),
+        .Count(k, i) => step_count(s, k, i),
+        .Claim(k, i, c) => step_claim(m, s, k, i, c),
+        .Set(k, i) => step_set(m, s, k, i),
+        .Commit(k) => step_commit(s, k),
+        .Idle => if all_done(s) { .Some(s.clone()) } else { .None },
+    }
+}
+
+/// A database whose window 0 already gave out `taken` integers, the first ones.
+priv fn db_with(taken: u8) -> Db {
+    let markers: u32 = 0
+    for c in 0..taken.to_u64() { markers = markers | mask(c.to_u8()) }
+    Db { counts: with_count(0, 0, taken), markers, version: 1, conflicts: 0, allocated: markers }
+}
+
+impl verify.Model<State, Act> for HcaModel {
+    fn init(m: Self, mut out: Vec<State>) {
+        // Empty, one integer given out (the next allocation fills the window to half), two
+        // (the next one advances it).
+        for taken in [0u8, 1u8, 2u8] {
+            out.push(State { db: db_with(taken), t0: fresh_tx(m.allocs0), t1: fresh_tx(m.allocs1), duplicate: false, overflow: false })
+        }
+    }
+    fn actions(m: Self, s: State, mut out: Vec<Act>) {
+        for kk in 0..2 {
+            let k = kk.to_u8()
+            for ii in 0..2 {
+                let i = ii.to_u8()
+                for a in [Act.Latest(k, i), Act.Count(k, i), Act.Set(k, i)] {
+                    if step(m, s, a) is .Some(_) { out.push(a) }
+                }
+                for c in 0..(WINDOWS * WINDOW).to_u64() {
+                    let a = Act.Claim(k, i, c.to_u8())
+                    if step(m, s, a) is .Some(_) { out.push(a) }
+                }
+            }
+            if step(m, s, .Commit(k)) is .Some(_) { out.push(.Commit(k)) }
+        }
+        if out.len() == 0 && all_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: State, a: Act) -> Option<State> { step(m, s, a) }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if s.duplicate { broken.push(verify.FailureId.invariant("unique", verify.FailureKind.Custom("duplicate"))) }
+        if s.overflow { broken.push(verify.FailureId.invariant("windows", verify.FailureKind.Custom("overflow"))) }
+    }
+}
+
+impl verify.Temporal<State, Act, Pred, Law> for HcaModel {
+    fn holds(_m: Self, p: Pred, s: State) -> bool {
+        match p {
+            .AllDone => all_done(s),
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Latest(k, i) => .Some(.Alloc(k, i)),
+            .Count(k, i) => .Some(.Alloc(k, i)),
+            .Claim(k, i, _) => .Some(.Alloc(k, i)),
+            .Set(k, i) => .Some(.Alloc(k, i)),
+            .Commit(k) => .Some(.Commit(k)),
+            .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        match law {
+            .Alloc(k, i) => k * 2 + i,
+            .Commit(k) => 4 + k,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(.Eventually { pred: .AllDone })
+        for k in 0..2 {
+            for i in 0..2 { fair.push(.Weak { law: .Alloc(k.to_u8(), i.to_u8()) }) }
+            fair.push(.Weak { law: .Commit(k.to_u8()) })
+        }
+    }
+}
+
+priv fn spec(m: HcaModel) -> verify.Spec<HcaModel, State, Act, verify.Exact<HcaModel, State>> {
+    verify.spec<HcaModel, State, Act>(m)
+}
+
+/// Explore `m` (safety and deadlocks), then check that every allocation finishes.
+priv fn try_prove(m: HcaModel) -> verify.Proof<Act> {
+    let found = spec(m).try_explore(.{ name: "hca", deadlock: true })
+    if !(found.verdict is .Proved { .. }) { return found.verdict }
+    spec(m).try_liveness(found.space, .{ name: "hca" })
+}
+
+priv fn two_transactions(bug: Bug) -> HcaModel { HcaModel { bug, allocs0: 1, allocs1: 1 } }
+
+priv fn shared_transaction(bug: Bug) -> HcaModel { HcaModel { bug, allocs0: 2, allocs1: 0 } }
+
+test "two transactions never commit the same integer, and both finish" {
+    let m = two_transactions(.None)
+    let found = spec(m).explore(.{ name: "hca", deadlock: true })
+    assert found.states_len() > 100
+    spec(m).liveness(found, .{ name: "hca" })
+}
+
+test "two allocations sharing a transaction never get the same integer, and both finish" {
+    let m = shared_transaction(.None)
+    let found = spec(m).explore(.{ name: "hca", deadlock: true })
+    assert found.states_len() > 100
+    spec(m).liveness(found, .{ name: "hca" })
+}
+
+test "a shared transaction and another one never commit the same integer, and all finish" {
+    let m = HcaModel { bug: .None, allocs0: 2, allocs1: 1 }
+    let found = spec(m).explore(.{ name: "hca", deadlock: true })
+    assert found.states_len() > 1000
+    spec(m).liveness(found, .{ name: "hca" })
+}
+
+test "the allocator model catches one planted bug per guard" {
+    verify.assert_all_break([
+        verify.breaks("marker read at snapshot isolation", try_prove(two_transactions(.SnapshotMarker)), .{ op: .Some("unique"), kind: .Some(.Custom("duplicate")) }),
+        verify.breaks("no write conflict on the candidate", try_prove(two_transactions(.NoWriteConflict)), .{ op: .Some("unique"), kind: .Some(.Custom("duplicate")) }),
+        verify.breaks("window advance not noticed", try_prove(shared_transaction(.NoWindowCheck)), .{ op: .Some("unique"), kind: .Some(.Custom("duplicate")) }),
+        verify.breaks("claim without the transaction lock", try_prove(shared_transaction(.NoLock)), .{ op: .Some("unique"), kind: .Some(.Custom("duplicate")) }),
+    ])
+}

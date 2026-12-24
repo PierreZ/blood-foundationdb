@@ -226,6 +226,12 @@ static int as_len(size_t n) {
 //   different version than the one selected fails with api_version_already_set (2201), like
 //   Python's "FDB API already loaded at version".
 // - A boot after `stop` fails with network_cannot_be_restarted (2025).
+// - Network options (`BootConfig`) are applied after the selection and before the setup, the only
+//   window the C API takes them in: fdb_network_set_option before a selection crashes, and most
+//   options after the setup fail or are ignored. So the shim has no network option call of its
+//   own. An option the C API refuses fails the boot with its error; the version stays selected
+//   and the next boot applies its options again. Once the network is set up, a boot with options
+//   fails with network_already_setup (2009), and one without goes on as before.
 //
 // Every boot and stop holds network_lock.
 
@@ -341,9 +347,37 @@ static int default_api_version(void) {
     return max < FDB_API_VERSION ? max : FDB_API_VERSION;
 }
 
+static uint32_t load_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+// Apply the network options encoded in `options` (see BootConfig in api.blood: per option, its
+// code and the length of its value as little-endian u32, then the value), in order. 0, or the
+// error of the first option the C API refuses.
+static int apply_network_options(const uint8_t* options, size_t options_len) {
+    size_t at = 0;
+    while (at < options_len) {
+        if (options_len - at < 8) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        int code = (int)load_u32_le(options + at);
+        size_t len = load_u32_le(options + at + 4);
+        at += 8;
+        if (options_len - at < len) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        int err = fdb_network_set_option((FDBNetworkOption)code, options + at, as_len(len));
+        if (err) {
+            return err;
+        }
+        at += len;
+    }
+    return 0;
+}
+
 // The steps of a boot that have not succeeded yet (see "Booting and stopping"). Holds
 // network_lock.
-static int boot_locked(int api_version) {
+static int boot_locked(int api_version, const uint8_t* options, size_t options_len) {
     if (network_state == 2) {
         return ERR_NETWORK_CANNOT_BE_RESTARTED;
     }
@@ -371,10 +405,18 @@ static int boot_locked(int api_version) {
         }
         selected_version = api_version;
     }
-    if (network_state == 1) {
-        return 0;
-    }
-    if (!network_set_up) {
+    if (network_set_up) {
+        if (options_len != 0) {
+            return ERR_NETWORK_ALREADY_SETUP;
+        }
+        if (network_state == 1) {
+            return 0;
+        }
+    } else {
+        err = apply_network_options(options, options_len);
+        if (err) {
+            return err;
+        }
         err = fdb_setup_network();
         if (err == ERR_NETWORK_ALREADY_SETUP && setup_error != 0) {
             return setup_error;
@@ -396,12 +438,13 @@ static int boot_locked(int api_version) {
     return 0;
 }
 
-// Select the API version (0: the one selected already, else the default), set up the network
-// and run it on its own thread. Safe to call more than once and from any thread: later calls
-// return 0 once the network runs, as long as they ask for the same version.
-int bfdb_boot(int api_version) {
+// Select the API version (0: the one selected already, else the default), apply the network
+// options, set up the network and run it on its own thread. Safe to call more than once and from
+// any thread: later calls without options return 0 once the network runs, as long as they ask
+// for the same version.
+int bfdb_boot(int api_version, const uint8_t* options, size_t options_len) {
     pthread_mutex_lock(&network_lock);
-    int err = boot_locked(api_version);
+    int err = boot_locked(api_version, options, options_len);
     pthread_mutex_unlock(&network_lock);
     return err;
 }
@@ -424,13 +467,6 @@ int bfdb_stop(void) {
     }
     pthread_mutex_unlock(&network_lock);
     return err;
-}
-
-int bfdb_network_set_option(int option, const uint8_t* value, size_t value_len) {
-    if (load() != 0) {
-        return ERR_API_FUNCTION_MISSING;
-    }
-    return fdb_network_set_option((FDBNetworkOption)option, value, as_len(value_len));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -925,6 +961,21 @@ int bfdb_future_key_copy(uint64_t f, uint8_t* out, size_t cap) {
     return err;
 }
 
+// libfdb_c hands out its key-value and key arrays at addresses that are not always aligned for
+// their packed structs (UBSan sees misaligned FDBKeyValue reads), so every element is copied out
+// with memcpy instead of being read in place.
+static FDBKeyValue kv_at(const FDBKeyValue* kv, int i) {
+    FDBKeyValue row;
+    memcpy(&row, (const unsigned char*)kv + (size_t)i * sizeof row, sizeof row);
+    return row;
+}
+
+static FDBKey key_at(const FDBKey* keys, int i) {
+    FDBKey key;
+    memcpy(&key, (const unsigned char*)keys + (size_t)i * sizeof key, sizeof key);
+    return key;
+}
+
 // The key-value array of a ready get_range: its count, whether more rows remain, and the size of
 // its encoding by bfdb_future_kv_copy.
 int bfdb_future_kv_size(uint64_t f, int* out_count, int* out_more, size_t* out_bytes) {
@@ -935,7 +986,8 @@ int bfdb_future_kv_size(uint64_t f, int* out_count, int* out_more, size_t* out_b
     size_t bytes = 0;
     if (!err) {
         for (int i = 0; i < count; i++) {
-            bytes += 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+            FDBKeyValue row = kv_at(kv, i);
+            bytes += 8 + (size_t)row.key_length + (size_t)row.value_length;
         }
     }
     *out_count = count;
@@ -965,16 +1017,17 @@ int bfdb_future_kv_copy(uint64_t f, uint8_t* out, size_t cap) {
     uint8_t* p = out;
     uint8_t* end = out + cap;
     for (int i = 0; i < count; i++) {
-        size_t need = 8 + (size_t)kv[i].key_length + (size_t)kv[i].value_length;
+        FDBKeyValue row = kv_at(kv, i);
+        size_t need = 8 + (size_t)row.key_length + (size_t)row.value_length;
         if ((size_t)(end - p) < need) {
             return ERR_CLIENT_INVALID_OPERATION;
         }
-        p = put_u32_le(p, (uint32_t)kv[i].key_length);
-        memcpy(p, kv[i].key, (size_t)kv[i].key_length);
-        p += kv[i].key_length;
-        p = put_u32_le(p, (uint32_t)kv[i].value_length);
-        memcpy(p, kv[i].value, (size_t)kv[i].value_length);
-        p += kv[i].value_length;
+        p = put_u32_le(p, (uint32_t)row.key_length);
+        memcpy(p, row.key, (size_t)row.key_length);
+        p += row.key_length;
+        p = put_u32_le(p, (uint32_t)row.value_length);
+        memcpy(p, row.value, (size_t)row.value_length);
+        p += row.value_length;
     }
     return 0;
 }
@@ -998,7 +1051,7 @@ int bfdb_future_key_array_size(uint64_t f, int* out_count, size_t* out_bytes) {
     size_t bytes = 0;
     if (!err) {
         for (int i = 0; i < count; i++) {
-            bytes += 4 + (size_t)keys[i].key_length;
+            bytes += 4 + (size_t)key_at(keys, i).key_length;
         }
     }
     *out_count = count;
@@ -1016,13 +1069,14 @@ int bfdb_future_key_array_copy(uint64_t f, uint8_t* out, size_t cap) {
     uint8_t* p = out;
     uint8_t* end = out + cap;
     for (int i = 0; i < count; i++) {
-        size_t need = 4 + (size_t)keys[i].key_length;
+        FDBKey key = key_at(keys, i);
+        size_t need = 4 + (size_t)key.key_length;
         if ((size_t)(end - p) < need) {
             return ERR_CLIENT_INVALID_OPERATION;
         }
-        p = put_u32_le(p, (uint32_t)keys[i].key_length);
-        memcpy(p, keys[i].key, (size_t)keys[i].key_length);
-        p += keys[i].key_length;
+        p = put_u32_le(p, (uint32_t)key.key_length);
+        memcpy(p, key.key, (size_t)key.key_length);
+        p += key.key_length;
     }
     return 0;
 }

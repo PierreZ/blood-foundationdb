@@ -47,12 +47,13 @@ pub service MemoryControl {
     fn live_databases() -> u64;
     /// Commits that wrote something.
     fn commits() -> u64;
+    /// The codes of the network options the boots applied, in order.
+    fn network_options() -> Vec<i32>;
 }
 
 priv const TRANSACTION_CANCELLED: i32 = 1025
 priv const ACCESSED_UNREADABLE: i32 = 1036
 priv const INVERTED_RANGE: i32 = 2005
-priv const INVALID_OPTION_VALUE: i32 = 2006
 priv const FUTURE_NOT_SET: i32 = 2015
 priv const INVALID_MUTATION_TYPE: i32 = 2018
 priv const NO_COMMIT_VERSION: i32 = 2021
@@ -139,10 +140,12 @@ priv struct Mem {
     /// same rules as the C shim's (`c/fdb_blood.c`, "Booting and stopping").
     api_version: i32
     stopped: bool
+    /// The codes of the network options applied, in order.
+    network_options: Vec<i32>
 }
 
 priv fn mem_new() -> Mem {
-    Mem { rows: std.BTreeMap.new(), version: 1, written: [], txs: [], futures: [], databases: [], faults: [], commits: 0, api_version: 0, stopped: false }
+    Mem { rows: std.BTreeMap.new(), version: 1, written: [], txs: [], futures: [], databases: [], faults: [], commits: 0, api_version: 0, stopped: false, network_options: [] }
 }
 
 priv fn tx_new() -> MemTx {
@@ -418,14 +421,35 @@ priv fn take(mut m: Mem, f: u64) -> MemResult {
     if r is .Stamp { .Failed(if m.stopped { SHUTDOWN_IN_PROGRESS } else { FUTURE_NOT_SET }) } else { r }
 }
 
-/// A boot: 0, or the error the C shim gives for it.
-priv fn mem_boot(mut m: Mem, api_version: i32) -> i32 {
+/// A boot: 0, or the error the C shim gives for it. The network is set up once a boot selected
+/// a version: the memory layer has no setup step that can fail.
+priv fn mem_boot(mut m: Mem, api_version: i32, options: [u8]) -> i32 {
     if m.stopped { return NETWORK_CANNOT_BE_RESTARTED }
     let v = if api_version == 0 && m.api_version != 0 { m.api_version } else if api_version == 0 { API_VERSION } else { api_version }
-    if m.api_version != 0 { return if v == m.api_version { 0 } else { API_VERSION_ALREADY_SET } }
+    if m.api_version != 0 {
+        if v != m.api_version { return API_VERSION_ALREADY_SET }
+        return if options.len() == 0 { 0 } else { NETWORK_ALREADY_SETUP }
+    }
     if v > API_VERSION || v < MIN_API_VERSION { return API_VERSION_NOT_SUPPORTED }
+    let .Some(codes) = decode_network_options(options) else { return CLIENT_INVALID_OPERATION }
     m.api_version = v
+    for c in codes.view_of() { m.network_options.push(c) }
     0
+}
+
+/// The option codes of a `BootConfig` encoding, or `.None` when it is malformed.
+priv fn decode_network_options(options: [u8]) -> Option<Vec<i32>> {
+    let codes: Vec<i32> = []
+    let at: u64 = 0
+    while at < options.len() {
+        if options.len() - at < 8 { return .None }
+        let code = std.bytes.load_u32_le(options, at).to_i32()
+        let len = std.bytes.load_u32_le(options, at + 4).to_u64()
+        if options.len() - at - 8 < len { return .None }
+        codes.push(code)
+        at += 8 + len
+    }
+    .Some(codes)
 }
 
 priv fn failed(r: MemResult) -> i32 {
@@ -535,6 +559,7 @@ priv fn mem_range(
     end_or_equal: bool,
     end_offset: i32,
     limit: i32,
+    target_bytes: i32,
     mode: i32,
     iteration: i32,
     snapshot: bool,
@@ -542,7 +567,7 @@ priv fn mem_range(
 ) -> MemResult {
     let code = read_check(mut m, t)
     if code != 0 { return .Failed(code) }
-    if mode == 0 && limit <= 0 { return .Failed(EXACT_MODE_WITHOUT_LIMITS) }
+    if mode == 0 && limit <= 0 && target_bytes <= 0 { return .Failed(EXACT_MODE_WITHOUT_LIMITS) }
     let kl = key_limit(m.txs[t], true)
     if lt(kl.view_of(), begin) || lt(kl.view_of(), end) { return .Failed(KEY_OUTSIDE_LEGAL_RANGE) }
     let b = resolve(m.txs[t].view, begin, begin_or_equal, begin_offset, kl.view_of())
@@ -560,6 +585,7 @@ priv fn mem_range(
         if reverse { rows.reverse() }
         let want: u64 = if limit > 0 { limit.to_u64() } else { std.u64.MAX }
         let n = std.num.min(std.num.min(want, page_rows(mode, iteration)), rows.len())
+        n = std.num.min(n, rows_within_bytes(rows, target_bytes))
         for i in 0..n { items.push(KeyValue { key: rows[i].0.clone(), value: rows[i].1.clone() }) }
         more = n < rows.len()
         if more {
@@ -570,6 +596,20 @@ priv fn mem_range(
     }
     if !snapshot && lt(lo.view_of(), hi.view_of()) { m.txs[t].reads.push(MemRange { begin: lo, end: hi }) }
     .Range(RangePage { items, more })
+}
+
+/// How many of `rows` a page with a byte target of `target_bytes` returns (0: no target): like
+/// the cluster's `GetRangeLimits`, a row costs its key and value lengths plus 8, and the page
+/// ends with the row whose cost reaches the target.
+priv fn rows_within_bytes(rows: Vec<(Vec<u8>, Vec<u8>)>, target_bytes: i32) -> u64 {
+    if target_bytes <= 0 { return std.u64.MAX }
+    let left: i64 = target_bytes.to_i64()
+    let n: u64 = 0
+    while n < rows.len() && left > 0 {
+        left -= rows[n].0.len().to_i64() + rows[n].1.len().to_i64() + 8
+        n += 1
+    }
+    n
 }
 
 /// Record a write of `t` (a mutation and its write conflict range), applying it to the snapshot.
@@ -773,15 +813,14 @@ pub layer Sys.Memory: Sys, MemoryControl {
     let state: std.sync.Shared<std.sync.Mutex<Mem>> = std.sync.Shared.new_mutex<Mem>(mem_new())
 
     fn max_api_version() -> i32 { API_VERSION }
-    fn boot(api_version: i32) fails { Error } {
+    fn boot(api_version: i32, options: [u8]) fails { Error } {
         let code: i32 = 0
-        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => code = mem_boot(mut m, api_version) })
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => code = mem_boot(mut m, api_version, options) })
         check(code)?
     }
     fn stop() fails { Error } {
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => m.stopped = true })
     }
-    fn network_set_option(option: i32, value: [u8]) fails { Error } {}
 
     fn error_message(code: i32) -> str { mem_message(code) }
     fn error_predicate(predicate: i32, code: i32) -> bool { mem_predicate(predicate, code) }
@@ -859,6 +898,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
         end_or_equal: bool,
         end_offset: i32,
         limit: i32,
+        target_bytes: i32,
         mode: i32,
         iteration: i32,
         snapshot: bool,
@@ -866,7 +906,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
     ) -> u64 {
         let out: u64 = 0
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
-            let r = mem_range(mut m, tr - 1, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, mode, iteration, snapshot, reverse)
+            let r = mem_range(mut m, tr - 1, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, target_bytes, mode, iteration, snapshot, reverse)
             out = future(mut m, r)
         } })
         out
@@ -1015,6 +1055,11 @@ pub layer Sys.Memory: Sys, MemoryControl {
     fn commits() -> u64 {
         let out: u64 = 0
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = m.commits })
+        out
+    }
+    fn network_options() -> Vec<i32> {
+        let out: Vec<i32> = []
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => out = m.network_options.view_of().to_vec() })
         out
     }
 }

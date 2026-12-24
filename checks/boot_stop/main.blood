@@ -9,6 +9,15 @@
 ///   maximum fail with `api_version_not_supported` (2203); then `boot()` selects the library's
 ///   maximum when it is older than `API_VERSION` (#73), and a write goes through.
 /// - `restart`: a boot after `stop` fails with `network_cannot_be_restarted` (2025).
+/// - `network-options` (#83): a boot with options (`boot_with`) turns tracing on in
+///   `BOOT_CHECK_TRACE_DIR`, in JSON; the script then finds a trace file there. A boot with an
+///   option once the network is set up fails with `network_already_setup` (2009), a boot without
+///   options still succeeds.
+/// - `bad-option`: a boot with an option value the C API refuses (trace format "yaml") fails with
+///   `invalid_option_value` (2006); a boot with good options after it succeeds, and so does a
+///   write.
+/// - `failed-boot-options`: like `failed-boot`, with an option applied before the setup that
+///   fails: every boot fails with the cause (2022), none crashes.
 /// - `wait-after-stop`: a wait on a pending future (a watch) fails with `shutdown_in_progress`
 ///   (1043) once the network is stopped, whether it started before the stop or after.
 ///
@@ -29,6 +38,9 @@ pub fn main() -> u8 {
             "other-version" => other_version(),
             "unsupported-version" => unsupported_version(),
             "restart" => restart(),
+            "network-options" => network_options(),
+            "bad-option" => bad_option(),
+            "failed-boot-options" => failed_boot_options(),
             "wait-after-stop" => wait_after_stop(),
             _ => {
                 std.sys.Stdio.eprintln("unknown BOOT_CHECK_CASE '$case'")
@@ -64,6 +76,53 @@ priv fn expect(what: str, got: i32, want: i32) -> u64 needs { std.sys.Stdio } {
 priv fn failed_boot() -> u64 needs { fdb.Sys, std.sys.Stdio } {
     let p = expect("first boot", boot_code(0), 2022)
     p + expect("second boot", boot_code(0), 2022)
+}
+
+/// 0, or the error code of `fdb.boot_with(config)`.
+priv fn boot_with_code(config: fdb.BootConfig) -> i32 needs { fdb.Sys } {
+    try { fdb.boot_with(config)?; 0 } catch { fdb.Error { code } => code }
+}
+
+priv fn trace_config(dir: str, format: str) -> fdb.BootConfig {
+    fdb.BootConfig.new()
+        .option(fdb.NetworkOption.trace_enable(dir))
+        .option(fdb.NetworkOption.trace_format(format))
+        .option(fdb.NetworkOption.trace_file_identifier("boot_stop"))
+}
+
+priv fn network_options() -> u64 needs { fdb.Sys, std.sys.Stdio, std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("BOOT_CHECK_TRACE_DIR") ?? ""
+    let p = expect("boot with trace options", boot_with_code(trace_config(dir, "json")), 0)
+    p += expect("write", write_code(), 0)
+    p += expect(
+        "boot with an option after the setup",
+        boot_with_code(fdb.BootConfig.new().option(fdb.NetworkOption.trace_roll_size(1000))),
+        fdb.NETWORK_ALREADY_SETUP,
+    )
+    p += expect("boot without options after the setup", boot_with_code(fdb.BootConfig.new()), 0)
+    p += expect("boot()", boot_code(0), 0)
+    // Stopping flushes the trace file.
+    p + expect("stop", stop_code(), 0)
+}
+
+priv fn bad_option() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    // No trace_enable: options set before a failed boot stay set in libfdb_c.
+    let bad = fdb.BootConfig.new().option(fdb.NetworkOption.trace_format("yaml"))
+    let p = expect("boot with trace format yaml", boot_with_code(bad), fdb.INVALID_OPTION_VALUE)
+    p += expect(
+        "boot with good options",
+        boot_with_code(fdb.BootConfig.new().option(fdb.NetworkOption.trace_roll_size(1000000))),
+        0,
+    )
+    p + expect("write", write_code(), 0)
+}
+
+priv fn failed_boot_options() -> u64 needs { fdb.Sys, std.sys.Stdio } {
+    let config = fdb.BootConfig.new().option(fdb.NetworkOption.trace_roll_size(1000000))
+    let p = expect("first boot", boot_with_code(config), 2022)
+    let again = fdb.BootConfig.new().option(fdb.NetworkOption.trace_roll_size(1000000))
+    p += expect("second boot", boot_with_code(again), 2022)
+    p + expect("boot()", boot_code(0), 2022)
 }
 
 priv fn other_version() -> u64 needs { fdb.Sys, std.sys.Stdio } {
