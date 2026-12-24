@@ -196,6 +196,22 @@ The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop 
 `nix develop .#fdb71` give the same shell over FoundationDB 7.3 or 7.1; start the cluster in a
 fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs to one release.
 
+### Sanitizers
+
+CI runs the C layer under AddressSanitizer and UndefinedBehaviorSanitizer, and also runs on macOS
+(Apple silicon). To do the same locally, against the cluster above:
+
+```sh
+scripts/sanitizer_check.sh   # sanitizers/stress.c: threads, watches, cancelled waits, exit with and without stop
+ASAN_OPTIONS=malloc_context_size=255 LSAN_OPTIONS=suppressions=$PWD/sanitizers/lsan.supp \
+  blood test fdb directory recipes --asan
+blood test fdb directory recipes --ubsan
+```
+
+`sanitizers/lsan.supp` only suppresses leaks that belong to libfdb_c's network thread and to the
+Blood runtime. ThreadSanitizer is not run, because libfdb_c is not instrumented and every handoff
+through its network thread then shows up as a race.
+
 ## Bindingtester
 
 The client is checked against FoundationDB's
