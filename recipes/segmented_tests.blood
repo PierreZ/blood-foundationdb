@@ -1,0 +1,292 @@
+namespace fdb.recipes
+
+// Each body runs twice: on `fdb.Sys.Memory` (no cluster) and on a cluster (`fdb.Cluster`).
+// Rows are `(space, i) = "v" * width`, so a row reads back as its number `i`, and a list of
+// rows as text: "0,1,2".
+
+/// `assert` for the shared bodies: an `assert` outside a test would leave the open database
+/// unconsumed, so fail instead (the `defer` then closes it) and say what failed.
+priv fn seg_expect(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidData
+    }
+}
+
+priv fn seg_open() -> fdb.Database needs { fdb.Sys } fails { Error } {
+    fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+priv fn seg_space(name: str) -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("blood-tests"), fdb.tuple.Element.str("segmented"), fdb.tuple.Element.str(name)])
+}
+
+/// Clear the test's subspace and write the rows numbered `numbers`, each value `width` bytes.
+priv fn seg_fill(db: fdb.Database, space: fdb.tuple.Subspace, numbers: [i64], width: u64) needs { fdb.Sys } fails { Error } {
+    let value: Vec<u8> = []
+    for _ in 0..width { value.push(118) }
+    let (b, e) = space.range([])
+    run(db) { mut tr =>
+        tr.clear_range(b.view_of(), e.view_of())
+        for i in numbers {
+            let key = space.pack([.Int(i)])
+            tr.set(key.view_of(), value.view_of())
+        }
+        .Ok(())
+    }?
+}
+
+/// The numbers `from`, `from + step`, ... below `to`.
+priv fn seg_numbers(from: i64, to: i64, step: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i = from
+    while i < to {
+        out.push(i)
+        i += step
+    }
+    out
+}
+
+/// The rows' numbers as text, joined by commas.
+priv fn seg_show(space: fdb.tuple.Subspace, rows: [fdb.KeyValue]) -> str fails { Error } {
+    let out: str = ""
+    for kv in rows {
+        if out.len() > 0 { out.push(",") }
+        match unpack(space, kv.key.view_of())?[0] {
+            .Int(n) => out.push("$n"),
+            _ => fail .InvalidData,
+        }
+    }
+    out
+}
+
+/// The numbers as text, joined by commas.
+priv fn seg_show_numbers(numbers: [i64]) -> str {
+    let out: str = ""
+    for n in numbers {
+        if out.len() > 0 { out.push(",") }
+        out.push("$n")
+    }
+    out
+}
+
+/// The sizes of the segments, joined by commas: "10,10,5".
+priv fn seg_sizes(segments: [Vec<fdb.KeyValue>]) -> str {
+    let out: str = ""
+    for s in segments {
+        if out.len() > 0 { out.push(",") }
+        out.push("${s.len()}")
+    }
+    out
+}
+
+/// Every row of every segment, in order.
+priv fn seg_flatten(segments: [Vec<fdb.KeyValue>]) -> Vec<fdb.KeyValue> {
+    let out: Vec<fdb.KeyValue> = []
+    for s in segments {
+        for kv in s { out.push(kv.clone()) }
+    }
+    out
+}
+
+/// The sizes `n` rows make in segments of `limit`: "10,10,5" for 25 and 10.
+priv fn seg_expected_sizes(n: u64, limit: u64) -> str {
+    let out: str = ""
+    let left = n
+    while left > 0 {
+        if out.len() > 0 { out.push(",") }
+        let k = std.num.min(left, limit)
+        out.push("$k")
+        left -= k
+    }
+    out
+}
+
+priv fn seg_read_all(db: fdb.Database, s: Segments) -> Vec<Vec<fdb.KeyValue>> needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.read_all(tr)? } }?
+}
+
+priv fn seg_forward() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("forward")
+    for (n, limit) in [(25u64, 10u64), (20, 10), (5, 10), (7, 1), (1, 1), (0, 3)] {
+        let numbers = seg_numbers(0, n.to_i64(), 1)
+        seg_fill(db, space, numbers.view_of(), 4)?
+        let segments = seg_read_all(db, Segments.of(space, fdb.RangeLimit(limit)))?
+        seg_expect(seg_sizes(segments.view_of()) == seg_expected_sizes(n, limit), "$n rows by $limit: segment sizes")?
+        let rows = seg_flatten(segments.view_of())
+        seg_expect(seg_show(space, rows.view_of())? == seg_show_numbers(numbers.view_of()), "$n rows by $limit: every row once, in order")?
+    }
+}
+
+test "segmented: segments of limit rows cover the range in order (memory)" { provide { fdb.Sys.Memory } { seg_forward()? } }
+test "segmented: segments of limit rows cover the range in order (cluster)" { provide { fdb.Cluster } { seg_forward()? } }
+
+priv fn seg_reverse() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("reverse")
+    seg_fill(db, space, seg_numbers(0, 25, 1).view_of(), 4)?
+    let segments = seg_read_all(db, Segments { reverse: true, ..Segments.of(space, 10) })?
+    seg_expect(seg_sizes(segments.view_of()) == "10,10,5", "reverse segment sizes")?
+    seg_expect(seg_show(space, segments[0].view_of())? == "24,23,22,21,20,19,18,17,16,15", "the first reverse segment holds the last rows")?
+    let rows = seg_flatten(segments.view_of())
+    let down: Vec<i64> = []
+    for i in 0..25 { down.push(24 - i.to_i64()) }
+    seg_expect(seg_show(space, rows.view_of())? == seg_show_numbers(down.view_of()), "every row once, last first")?
+}
+
+test "segmented: reverse segments start from the end (memory)" { provide { fdb.Sys.Memory } { seg_reverse()? } }
+test "segmented: reverse segments start from the end (cluster)" { provide { fdb.Cluster } { seg_reverse()? } }
+
+priv fn seg_read_one(db: fdb.Database, s: Segments) -> Segment needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr => try { s.read(tr)? } }?
+}
+
+/// One segment per transaction: the rest of a segment carries the scan over to the next one,
+/// which sees rows written ahead of the cursor but not behind it.
+priv fn seg_resume() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("resume")
+    // Even numbers 0 to 48: 25 rows.
+    seg_fill(db, space, seg_numbers(0, 50, 2).view_of(), 4)?
+    let first = seg_read_one(db, Segments.of(space, 10))?
+    seg_expect(seg_show(space, first.rows.view_of())? == "0,2,4,6,8,10,12,14,16,18", "first segment")?
+    // Between two transactions: 1 lands behind the cursor, 49 ahead of it.
+    run(db) { mut tr =>
+        let behind = space.pack([.Int(1)])
+        let ahead = space.pack([.Int(49)])
+        tr.set(behind.view_of(), b"v")
+        tr.set(ahead.view_of(), b"v")
+        .Ok(())
+    }?
+    let seen: Vec<fdb.KeyValue> = []
+    let next = first.rest
+    let reads: u64 = 0
+    loop {
+        let cur = match next {
+            .Some(c) => c,
+            .None => break,
+        }
+        let seg = seg_read_one(db, cur)?
+        let Segment { rows, rest } = seg
+        seg_expect(rows.len() <= 10, "a segment holds at most limit rows")?
+        seen.append_move(rows)
+        next = rest
+        reads += 1
+    }
+    seg_expect(seg_show(space, seen.view_of())? == "20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,49", "the rest of the scan")?
+    seg_expect(reads == 2, "two more segments, not $reads")?
+}
+
+test "segmented: the rest of a segment resumes the scan in a new transaction (memory)" { provide { fdb.Sys.Memory } { seg_resume()? } }
+test "segmented: the rest of a segment resumes the scan in a new transaction (cluster)" { provide { fdb.Cluster } { seg_resume()? } }
+
+/// A row's cost against a byte target: key and value lengths plus 24.
+priv fn seg_cost(kv: fdb.KeyValue) -> u64 { kv.key.len() + kv.value.len() + 24 }
+
+priv fn seg_bytes() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("bytes")
+    seg_fill(db, space, seg_numbers(0, 25, 1).view_of(), 100)?
+    for reverse in [false, true] {
+        let targets: [fdb.RangeLimit; 3] = [1, 300, 1000]
+        for target in targets {
+            let segments = seg_read_all(db, Segments { target_bytes: target, reverse, ..Segments.of(space, 0) })?
+            let rows = seg_flatten(segments.view_of())
+            seg_expect(rows.len() == 25, "reverse=$reverse target=$target: every row")?
+            for i in 0..segments.len() {
+                let seg = segments[i].view_of()
+                // A segment ends with the row that reaches the target: the rows before it stay
+                // under the target, and only the last segment may end under it.
+                let before: u64 = 0
+                for j in 0..seg.len() - 1 { before += seg_cost(seg[j]) }
+                let all = before + seg_cost(seg[seg.len() - 1])
+                seg_expect(before < target, "reverse=$reverse target=$target segment $i: the rows before the last stay under the target")?
+                seg_expect(all >= target || i == segments.len() - 1, "reverse=$reverse target=$target segment $i: reaches the target")?
+            }
+        }
+        // A row limit below the byte target wins, and the other way round.
+        let by_rows = seg_read_all(db, Segments { target_bytes: 100000, reverse, ..Segments.of(space, 4) })?
+        seg_expect(seg_sizes(by_rows.view_of()) == "4,4,4,4,4,4,1", "reverse=$reverse: a limit under the target")?
+        let by_bytes = seg_read_all(db, Segments { target_bytes: 1, reverse, ..Segments.of(space, 4) })?
+        seg_expect(by_bytes.len() == 25, "reverse=$reverse: a target under the limit")?
+    }
+}
+
+test "segmented: target_bytes bounds the bytes of a segment (memory)" { provide { fdb.Sys.Memory } { seg_bytes()? } }
+test "segmented: target_bytes bounds the bytes of a segment (cluster)" { provide { fdb.Cluster } { seg_bytes()? } }
+
+priv fn seg_unbounded() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("unbounded")
+    seg_fill(db, space, seg_numbers(0, 3, 1).view_of(), 4)?
+    let r: Result<Segment, Error> = try seg_read_one(db, Segments.of(space, 0))
+    // exact_mode_without_limits
+    seg_expect(r is .Err(.Fdb(fdb.Error { code: 2210 })), "a segment with no limit fails 2210")?
+}
+
+test "segmented: a segment needs a row or byte limit (memory)" { provide { fdb.Sys.Memory } { seg_unbounded()? } }
+test "segmented: a segment needs a row or byte limit (cluster)" { provide { fdb.Cluster } { seg_unbounded()? } }
+
+priv fn seg_empty() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("empty")
+    seg_fill(db, space, [], 4)?
+    let seg = seg_read_one(db, Segments.of(space, 10))?
+    seg_expect(seg.rows.len() == 0 && seg.rest.is_none(), "one empty segment, then the end")?
+    seg_expect(seg_read_all(db, Segments.of(space, 10))?.len() == 0, "read_all gives no segment")?
+}
+
+test "segmented: an empty range has no segment (memory)" { provide { fdb.Sys.Memory } { seg_empty()? } }
+test "segmented: an empty range has no segment (cluster)" { provide { fdb.Cluster } { seg_empty()? } }
+
+/// `split` only runs on a cluster: `fdb.Sys.Memory` keeps no split points.
+priv fn seg_split() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("split")
+    let numbers = seg_numbers(0, 200, 1)
+    seg_fill(db, space, numbers.view_of(), 1000)?
+    let whole = Segments.of(space, 16)
+    for chunk in [1u64, 10_000, 100_000_000] {
+        let parts = run(db) { mut tr => try { whole.split(tr, chunk)? } }?
+        seg_expect(parts.len() >= 1, "chunk $chunk: at least one part")?
+        let rows: Vec<fdb.KeyValue> = []
+        for p in parts {
+            let segments = seg_read_all(db, p)?
+            for s in segments { seg_expect(s.len() <= 16, "chunk $chunk: parts keep the segment limit")? }
+            rows.append_move(seg_flatten(segments.view_of()))
+        }
+        seg_expect(seg_show(space, rows.view_of())? == seg_show_numbers(numbers.view_of()), "chunk $chunk: the parts, in order, are the range")?
+    }
+    // Only part of the subspace: selectors resolve to keys first.
+    let b = space.pack([.Int(50)])
+    let e = space.pack([.Int(60)])
+    let parts = run(db) { mut tr => try { Segments.between(b.view_of(), e.view_of(), 3).split(tr, 1_000_000)? } }?
+    let rows: Vec<fdb.KeyValue> = []
+    for p in parts { rows.append_move(seg_flatten(seg_read_all(db, p)?.view_of())) }
+    seg_expect(seg_show(space, rows.view_of())? == seg_show_numbers(seg_numbers(50, 60, 1).view_of()), "a sub-range splits into itself")?
+    // An empty range has no part.
+    let none = run(db) { mut tr => try { Segments.between(e.view_of(), e.view_of(), 3).split(tr, 1_000_000)? } }?
+    seg_expect(none.len() == 0, "an empty range has no part")?
+}
+
+test "segmented: split cuts the range into parts that read it in order (cluster)" { provide { fdb.Cluster } { seg_split()? } }
+
+priv fn seg_split_memory() needs { fdb.Sys } fails { Error } {
+    let db = seg_open()?
+    defer db.close()
+    let space = seg_space("split-memory")
+    seg_fill(db, space, seg_numbers(0, 3, 1).view_of(), 4)?
+    let whole = Segments.of(space, 2)
+    let r: Result<Vec<Segments>, Error> = try run(db) { mut tr => try { whole.split(tr, 1000)? } }
+    seg_expect(r is .Err(.Fdb(fdb.Error { code: fdb.UNSUPPORTED_OPERATION })), "split is unsupported in memory")?
+}
+
+test "segmented: split is unsupported in memory" { provide { fdb.Sys.Memory } { seg_split_memory()? } }

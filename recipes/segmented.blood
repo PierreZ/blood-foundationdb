@@ -1,0 +1,132 @@
+/// The segmented range reads recipe: read a range in segments of a size the caller picks.
+///
+/// https://apple.github.io/foundationdb/segmented-range-reads.html. A range read usually goes
+/// through a streaming mode, which lets the client pick the page sizes: `.Iterator` (the
+/// default) starts small and grows, `.Small` keeps pages small for a scan that may stop early,
+/// `.WantAll` fetches big pages for a scan that reads everything. `fdb.Transaction.get_range`
+/// hides the pages and returns every row.
+///
+/// Some callers need the segments themselves: data stored in blocks of N rows, read M blocks at
+/// a time, or work cut into batches that each fit in a transaction. `Segments` is such a read.
+/// Each segment holds at most `limit` rows and about `target_bytes` bytes, and starts right
+/// after the last key of the segment before, like the Python recipe's `get_range_limited`:
+///
+/// ```
+/// let s = fdb.recipes.Segments.of(space, 10)
+/// let segments = s.read_all(tr)?          // [[10 rows], [10 rows], [5 rows]]
+/// ```
+///
+/// `read` returns one segment and the rest of the range, a value that the next transaction can
+/// carry on from: a scan longer than one transaction's five seconds reads one segment per
+/// transaction. Each transaction then reads at its own version, so the scan is not one
+/// snapshot: a row written behind the cursor is not seen, a row written ahead of it is.
+///
+/// The recipe's extension, parallel retrieval, is `split`: it cuts a range at the cluster's
+/// split points into ranges of about a chosen number of bytes, which separate clients or tasks
+/// can read on their own.
+namespace fdb.recipes
+
+/// A range to read in segments, and how big a segment is. At least one of `limit` and
+/// `target_bytes` must be set: reading a segment with neither fails with
+/// `Fdb(exact_mode_without_limits)` (2210).
+pub struct Segments {
+    /// Where the rest of the range starts.
+    pub begin: fdb.KeySelector
+    /// Where the range ends (excluded).
+    pub end: fdb.KeySelector
+    /// The most rows in one segment; 0 for no row limit.
+    pub limit: fdb.RangeLimit = fdb.NO_LIMIT
+    /// About how many bytes one segment holds; 0 for no byte limit. A row costs its key and value
+    /// lengths plus 24, and a segment ends with the row that reaches the target, so it holds at
+    /// least one row (`fdb.RangeOptions.target_bytes`).
+    pub target_bytes: fdb.RangeLimit = fdb.NO_LIMIT
+    /// Segments from the end of the range first, each one in reverse order.
+    pub reverse: bool = false
+    /// Read without read conflicts.
+    pub snapshot: bool = false
+}
+
+/// One segment, and what is left of the range after it.
+pub struct Segment {
+    /// The rows of the segment, in the order of the read.
+    pub rows: Vec<fdb.KeyValue>
+    /// The rest of the range, or `None` when this segment reached its end.
+    pub rest: Option<Segments>
+}
+
+/// The keys from `begin` (included) to `end` (excluded), in segments of at most `limit` rows.
+pub fn Segments.between(begin: [u8], end: [u8], limit: fdb.RangeLimit) -> Segments {
+    Segments {
+        begin: fdb.KeySelector.first_greater_or_equal(begin),
+        end: fdb.KeySelector.first_greater_or_equal(end),
+        limit,
+    }
+}
+
+/// Every key of `space`, in segments of at most `limit` rows.
+pub fn Segments.of(space: fdb.tuple.Subspace, limit: fdb.RangeLimit) -> Segments {
+    let (b, e) = space.range([])
+    Segments.between(b.view_of(), e.view_of(), limit)
+}
+
+/// Read the next segment. One range read in the `.Exact` streaming mode: the segment holds
+/// `limit` rows (or reaches `target_bytes`) unless the range ends first. The rest of the range
+/// starts after the segment's last key (before it, in reverse).
+pub fn Segments.read(s: Segments, tr: fdb.Transaction) -> Segment needs { fdb.Sys } fails { Error } {
+    let opts = fdb.RangeOptions { limit: s.limit, target_bytes: s.target_bytes, reverse: s.reverse, snapshot: s.snapshot, mode: .Exact }
+    let page = tr.get_range_page(s.begin, s.end, opts, 1).wait() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    let n = page.items.len()
+    // `more` can be true when the segment took exactly the rows that were left: the next
+    // segment is then empty, and ends the read.
+    if !page.more || n == 0 {
+        return Segment { rows: page.items, rest: .None }
+    }
+    let last = page.items[n - 1].key.view_of()
+    let rest = if s.reverse {
+        Segments { end: fdb.KeySelector.first_greater_or_equal(last), ..s.clone() }
+    } else {
+        Segments { begin: fdb.KeySelector.first_greater_than(last), ..s.clone() }
+    }
+    Segment { rows: page.items, rest: .Some(rest) }
+}
+
+/// Read every segment of the range in `tr`: the Python recipe's `get_range_limited`. Empty
+/// segments are left out, so an empty range gives no segment.
+pub fn Segments.read_all(s: Segments, tr: fdb.Transaction) -> Vec<Vec<fdb.KeyValue>> needs { fdb.Sys } fails { Error } {
+    let out: Vec<Vec<fdb.KeyValue>> = []
+    let next: Option<Segments> = .Some(s.clone())
+    loop {
+        let cur = match next {
+            .Some(c) => c,
+            .None => break,
+        }
+        let seg = cur.read(tr)?
+        let Segment { rows, rest } = seg
+        if rows.len() > 0 { out.push(rows) }
+        next = rest
+    }
+    out
+}
+
+/// Cut the range into consecutive ranges of about `chunk_bytes` bytes each, at the split points
+/// that the cluster keeps for its key space (`get_range_split_points`), for parallel retrieval.
+/// Each part keeps the segment sizes of `s`; reading the parts in order reads the whole range.
+/// The bounds of `s` are resolved to keys first (`get_key`). Fails with
+/// `Fdb(unsupported_operation)` on `fdb.Sys.Memory`, which keeps no split points.
+pub fn Segments.split(s: Segments, tr: fdb.Transaction, chunk_bytes: u64) -> Vec<Segments> needs { fdb.Sys } fails { Error } {
+    let b = tr.get_key(s.begin, s.snapshot) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    let e = tr.get_key(s.end, s.snapshot) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    if std.bytes.cmp(b.view_of(), e.view_of()) != .Less { return [] }
+    let chunk: i64 = if chunk_bytes > 9_223_372_036_854_775_807 { std.i64.MAX } else { chunk_bytes.to_i64() }
+    let points = tr.get_range_split_points_future(b.view_of(), e.view_of(), chunk).wait() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    // The points start with `b` and end with `e`; each pair of neighbours bounds one part.
+    let out: Vec<Segments> = []
+    for i in 1..points.len() {
+        out.push(Segments {
+            begin: fdb.KeySelector.first_greater_or_equal(points[i - 1].view_of()),
+            end: fdb.KeySelector.first_greater_or_equal(points[i].view_of()),
+            ..s.clone()
+        })
+    }
+    out
+}

@@ -59,6 +59,7 @@ jobs:
           nix develop -c blood run transfer.main
           nix develop -c blood run watch.main
           nix develop -c blood run indirection.main
+          nix develop -c blood run segmented.main
           nix develop -c blood run timeout.main
 
   # The client against older client libraries, each with a cluster of its release (#73). The

@@ -1,0 +1,152 @@
+/// Read a log of 25 events in batches, with `fdb.recipes.Segments`.
+///
+/// Event `i` is the key `("examples", "segmented", i)`. The program first scans with a streaming
+/// mode, which picks the page sizes itself, then reads the log in segments of 10 events: all in
+/// one transaction, then one segment per transaction, then bounded by bytes instead of rows, and
+/// last cut into parts that separate readers could take.
+///
+/// Run it in the dev shell, with a cluster up: `blood run segmented.main`.
+namespace segmented
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key under examples/segmented is not an event",
+        // The variants of recipes this example does not use.
+        _ => "the recipe failed",
+    }
+}
+
+priv fn s(x: str) -> fdb.tuple.Element { fdb.tuple.Element.str(x) }
+
+priv fn space() -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([s("examples"), s("segmented")])
+}
+
+/// The event numbers of `rows`, as "[0 1 2]".
+priv fn show(rows: [fdb.KeyValue]) -> str fails { fdb.recipes.Error } {
+    let out: str = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(" ") }
+        let key = space().unpack(rows[i].key.view_of()) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+        match key[0] {
+            .Int(n) => out.push("$n"),
+            _ => fail .InvalidData,
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// A range read, failing with the recipes' error.
+priv fn page(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions, iteration: fdb.Iteration) -> fdb.RangePage needs { fdb.Sys } fails { fdb.recipes.Error } {
+    tr.get_range_page(begin, end, opts, iteration).wait() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// Scan for the first event at or past `wanted` with the `.Small` streaming mode, page by page,
+/// and stop there: the pages read past it are never fetched. Returns the event and how many
+/// pages it took.
+priv fn find_from(tr: fdb.Transaction, wanted: i64) -> (i64, u64) needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let (b, e) = space().range([])
+    let begin = fdb.KeySelector.first_greater_or_equal(b.view_of())
+    let end = fdb.KeySelector.first_greater_or_equal(e.view_of())
+    let iteration: fdb.Iteration = 1
+    loop {
+        let p = page(tr, begin, end, fdb.RangeOptions { mode: .Small }, iteration)?
+        for kv in p.items {
+            let key = space().unpack(kv.key.view_of()) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
+            let pages: u64 = iteration
+            if key[0] is .Int(n) && n >= wanted { return (n, pages) }
+        }
+        let n = p.items.len()
+        let pages: u64 = iteration
+        if !p.more || n == 0 { return (-1, pages) }
+        begin = fdb.KeySelector.first_greater_than(p.items[n - 1].key.view_of())
+        iteration = fdb.Iteration(iteration + 1)
+    }
+}
+
+priv fn demo() -> str needs { fdb.Sys } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+    let out: str = ""
+
+    // 25 events, each a key and a short message.
+    let (b, e) = space().range([])
+    fdb.recipes.run(db) { mut tr =>
+        tr.clear_range(b.view_of(), e.view_of())
+        for i in 0..25 {
+            let key = space().pack([.Int(i.to_i64())])
+            tr.set(key.view_of(), std.bytes.of_str("event number $i").view_of())
+        }
+        .Ok(())
+    }?
+
+    // A streaming mode picks the page sizes. `.Small` fits a scan that may stop early.
+    let (found, pages) = fdb.recipes.run(db) { mut tr => try { find_from(tr, 3)? } }?
+    out.push("streaming mode .Small: first event from 3 is $found, after $pages page(s)\n")
+
+    // Segments of exactly 10 events, all in one transaction: the Python recipe's
+    // `get_range_limited`. Each segment starts after the last key of the one before.
+    let log = fdb.recipes.Segments.of(space(), 10)
+    let segments = fdb.recipes.run(db) { mut tr => try { log.read_all(tr)? } }?
+    out.push("segments of 10, one transaction:\n")
+    for seg in segments { out.push("  ${show(seg.view_of())?}\n") }
+
+    // The same read, newest first.
+    let newest = fdb.recipes.Segments { reverse: true, ..log.clone() }
+    let first = fdb.recipes.run(db) { mut tr => try { newest.read(tr)? } }?
+    out.push("newest 10: ${show(first.rows.view_of())?}\n")
+
+    // One segment per transaction: `rest` carries the scan over, so a long scan never runs into
+    // the five-second transaction limit. Event 25 lands ahead of the cursor and is read too.
+    out.push("one segment per transaction:\n")
+    let next: Option<fdb.recipes.Segments> = .Some(log.clone())
+    let round: u64 = 0
+    loop {
+        let cur = match next {
+            .Some(c) => c,
+            .None => break,
+        }
+        let seg = fdb.recipes.run(db) { mut tr => try { cur.read(tr)? } }?
+        let fdb.recipes.Segment { rows, rest } = seg
+        if rows.len() > 0 { out.push("  ${show(rows.view_of())?}\n") }
+        if round == 0 {
+            fdb.recipes.run(db) { mut tr =>
+                let key = space().pack([.Int(25)])
+                tr.set(key.view_of(), b"a late event")
+                .Ok(())
+            }?
+        }
+        next = rest
+        round += 1
+    }
+
+    // Bounded by bytes instead of rows: a segment ends with the event that reaches 200 bytes
+    // (each event costs its key and value plus 24).
+    let by_bytes = fdb.recipes.Segments { limit: 0, target_bytes: 200, ..log.clone() }
+    let sized = fdb.recipes.run(db) { mut tr => try { by_bytes.read_all(tr)? } }?
+    out.push("segments of about 200 bytes: ${sized.len()} segments, the first ${show(sized[0].view_of())?}\n")
+
+    // Parallel retrieval: cut the log into parts of about 1 MB at the cluster's split points.
+    // A small log stays one part; a big one would give each reader its own.
+    let parts = fdb.recipes.run(db) { mut tr => try { log.split(tr, 1_000_000)? } }?
+    out.push("parts of about 1 MB: ${parts.len()}\n")
+    out
+}
