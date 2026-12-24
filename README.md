@@ -221,8 +221,8 @@ test "increments" {
 check that a transaction body is idempotent.
 
 Futures in memory are ready at once, and only the newest version is kept. Watches, the client
-status, estimated range sizes, split points and mapped ranges fail with `unsupported_operation`
-(2108). The top
+status, estimated range sizes, split points, mapped ranges and the addresses of a key fail with
+`unsupported_operation` (2108), and there are no shard boundaries. The top
 of `fdb/memory.blood` lists every difference. The client's own tests run each body on both
 layers (`fdb/database_tests.blood`), so a divergence shows up as a failing pair.
 
@@ -287,6 +287,11 @@ without the snapshot variants of its reads, and with up to ten machines at once)
 scripts/setup_bindingtester.sh   # builds the tester, pins the harness, makes a Python venv
 scripts/run_bindingtester.sh 10  # the regression seeds, then 10 random rounds
 ```
+
+As in the Python tester, `GET`, `COMMIT`, `ON_ERROR` and `GET_VERSIONSTAMP` push a future that
+is waited for only when its item is popped, so several reads are in flight at once and an error
+shows up where the value is used. `TUPLE_SORT` sorts with `fdb.tuple.compare`, and `UNIT_TESTS`
+runs every unit test of the Python tester but the tenant ones, `test_locality` included.
 
 Every run starts with the seeds of `bindingtester/regression_seeds.txt`. The comment at the top
 of `scripts/run_bindingtester.sh` lists its settings: a base seed, a time budget, a failure

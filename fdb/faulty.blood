@@ -93,6 +93,7 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
     }
     fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 { Sys.transaction_get_estimated_range_size_bytes(tr, begin, end) }
     fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 { Sys.transaction_get_range_split_points(tr, begin, end, chunk_size) }
+    fn transaction_get_addresses_for_key(tr: u64, key: [u8]) -> u64 { Sys.transaction_get_addresses_for_key(tr, key) }
     fn transaction_set(tr: u64, key: [u8], value: [u8]) { Sys.transaction_set(tr, key, value) }
     fn transaction_clear(tr: u64, key: [u8]) { Sys.transaction_clear(tr, key) }
     fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) { Sys.transaction_clear_range(tr, begin, end) }
@@ -127,6 +128,7 @@ pub layer Sys.Faulty: Sys, Faults needs { Sys } {
     fn wait_int64(f: u64) -> i64 fails { Error } { Sys.wait_int64(f)? }
     fn wait_range(f: u64) -> RangePage fails { Error } { Sys.wait_range(f)? }
     fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error } { Sys.wait_key_array(f)? }
+    fn wait_string_array(f: u64) -> Vec<str> fails { Error } { Sys.wait_string_array(f)? }
     fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error } { Sys.wait_mapped_range(f)? }
 
     fn transaction_commit(tr: u64) -> u64 {

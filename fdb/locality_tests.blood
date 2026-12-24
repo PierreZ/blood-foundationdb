@@ -1,0 +1,62 @@
+namespace fdb
+
+// The locality API (#78): shard boundaries and the addresses of a key.
+
+test "a memory database has no shards and no addresses" {
+    provide { Sys.Memory } { memory_locality()? }
+}
+
+priv fn memory_locality() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let keys = db.get_boundary_keys([], [0xffu8, 0xff])?
+    expect(keys.len() == 0, "no shard map in memory")?
+    let tr = db.create_transaction()?
+    defer tr.close()
+    let r = try tr.get_addresses_for_key(bytes("a").view_of())
+    expect(r.err() == .Some(Error { code: UNSUPPORTED_OPERATION }), "get_addresses_for_key fails with 2108 in memory")?
+}
+
+test "shard boundaries and their addresses (cluster)" {
+    provide { Cluster } { cluster_locality()? }
+}
+
+priv fn cluster_locality() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    defer db.close()
+    let end: Vec<u8> = [0xffu8, 0xff]
+    let keys = db.get_boundary_keys([], end.view_of())?
+    // The first shard starts at the empty key; the rest follow in order, below the end.
+    expect(keys.len() > 0, "at least one shard")?
+    expect(keys[0].len() == 0, "the first shard starts at the empty key")?
+    for i in 1..keys.len() {
+        expect(std.bytes.cmp(keys[i - 1].view_of(), keys[i].view_of()) is .Less, "boundaries in order")?
+    }
+    expect(std.bytes.cmp(keys[keys.len() - 1].view_of(), end.view_of()) is .Less, "boundaries below the end")?
+    // A range that starts after a boundary does not repeat it.
+    let after = keys[0].clone()
+    after.push(0u8)
+    let rest = db.get_boundary_keys(after.view_of(), end.view_of())?
+    expect(rest.len() + 1 == keys.len(), "a range from after the first boundary has the others")?
+    // An empty or reversed range has none.
+    expect(db.get_boundary_keys(bytes("b").view_of(), bytes("a").view_of())?.len() == 0, "a reversed range has no boundary")?
+
+    let tr = db.create_transaction()?
+    defer tr.close()
+    tr.set_option(TR_OPTION_READ_SYSTEM_KEYS, [])?
+    let addresses = tr.get_addresses_for_key([])?
+    expect(addresses.len() > 0, "the first key has a storage server")?
+    // The test cluster listens on 127.0.0.1.
+    let found = false
+    for a in addresses {
+        if std.text.starts_with(a, "127.0.0.1:") { found = true }
+    }
+    expect(found, "an address is ip:port on 127.0.0.1")?
+    // Two pending address futures at once, waited for out of order.
+    let f1 = tr.get_addresses_for_key_future(bytes("a").view_of())
+    let f2 = tr.get_addresses_for_key_future(bytes("b").view_of())
+    let rb: Result<Vec<str>, Error> = try f2.wait()
+    let a = f1.wait()?
+    let b = rb?
+    expect(a.len() > 0 && b.len() > 0, "both futures answer")?
+}

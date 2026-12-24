@@ -23,8 +23,9 @@
 ///   one task, so it fails with `future_not_set` (2015) instead;
 /// - it keeps only the newest version: `set_read_version` to an older version fails the first
 ///   read with `transaction_too_old` (1007), to a newer one with `future_version` (1009);
-/// - watches, the client status, estimated range sizes and split points fail with
-///   `unsupported_operation` (2108); there is no timeout and no backoff;
+/// - watches, the client status, estimated range sizes, split points and the addresses of a key
+///   fail with `unsupported_operation` (2108), and `get_boundary_keys` finds no shard; there is
+///   no timeout and no backoff;
 /// - a range read whose selectors are not `first_greater_or_equal` or `first_greater_than`
 ///   conflicts on the whole range between the selectors' keys and the keys they resolve to,
 ///   which may be wider than a cluster's range, never narrower.
@@ -934,6 +935,10 @@ pub layer Sys.Memory: Sys, MemoryControl {
     fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 {
         self_future(state, .Failed(UNSUPPORTED_OPERATION))
     }
+    /// A memory database has no storage servers.
+    fn transaction_get_addresses_for_key(tr: u64, key: [u8]) -> u64 {
+        self_future(state, .Failed(UNSUPPORTED_OPERATION))
+    }
     fn transaction_set(tr: u64, key: [u8], value: [u8]) {
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => mem_set(mut m, tr - 1, key, value) })
     }
@@ -1069,6 +1074,9 @@ pub layer Sys.Memory: Sys, MemoryControl {
         }
     }
     fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error } {
+        fail Error { code: wrong_kind(take_shared(state, f)) }
+    }
+    fn wait_string_array(f: u64) -> Vec<str> fails { Error } {
         fail Error { code: wrong_kind(take_shared(state, f)) }
     }
 
