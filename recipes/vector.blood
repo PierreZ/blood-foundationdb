@@ -197,7 +197,7 @@ priv fn Vector.put_or_drop(v: Vector, tr: fdb.Transaction, key: [u8], value: Opt
 }
 
 /// Up to `n` keys from the end of the vector, last first, bounded by its subspace.
-priv fn Vector.last(v: Vector, tr: fdb.Transaction, n: u64) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
+priv fn Vector.last(v: Vector, tr: fdb.Transaction, n: fdb.RangeLimit) -> Vec<fdb.KeyValue> needs { fdb.Sys } fails { Error } {
     let (begin, end) = v.space.range([])
     range(tr, fdb.KeySelector.first_greater_or_equal(begin.view_of()), fdb.KeySelector.first_greater_or_equal(end.view_of()), fdb.RangeOptions { limit: n, reverse: true })?
 }

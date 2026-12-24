@@ -176,6 +176,22 @@ the `defer`s close its transaction and its handle, and a commit already sent is 
 `commit_unknown_result`, as above. `fdb.Db.Open("")` opens the default cluster file and fails
 like `Database.open`. `examples/timeout` runs workers in parallel and cuts a wait short.
 
+## Range limits are refined types
+
+The row limit and byte target of a range read are `fdb.RangeLimit`, a `u64` the type keeps at
+most 2^31 - 1, since the C API takes an `int`. The page number of `get_range_page` is
+`fdb.Iteration`, which is never 0. A literal passes as is; the checker refuses a value it cannot
+prove in range and names the fix:
+
+```blood
+let opts = fdb.RangeOptions { limit: 10 }           // a literal: checked when compiling
+if n <= fdb.MAX_RANGE_LIMIT {
+    let o = fdb.RangeOptions { limit: n }           // proven by the guard
+}
+let r = fdb.RangeLimit.check(n)                     // .None past the limit
+let t = fdb.RangeLimit(n)                           // traps past the limit
+```
+
 ## Testing without a cluster
 
 `fdb.Sys.Memory` is FoundationDB in memory, in one process: provide it instead of `fdb.Cluster`

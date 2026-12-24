@@ -16,16 +16,32 @@ pub linear struct Transaction {
     priv lock: std.sync.Mutex<()>
 }
 
+/// A row or byte count of a range read: the C API takes an `int`, so the type stops at
+/// 2^31 - 1. A literal passes as is (`RangeOptions { limit: 10 }`); a count known only at run
+/// time passes under a guard (`if n <= fdb.MAX_RANGE_LIMIT { .. }`), through `fdb.RangeLimit(n)`
+/// (traps when it is larger) or through `fdb.RangeLimit.check(n)` (an `Option`).
+pub type RangeLimit = u64 where self <= MAX_RANGE_LIMIT
+
+/// The largest `RangeLimit`, the C `int` maximum.
+pub const MAX_RANGE_LIMIT: u64 = 2147483647
+
+/// `RangeLimit` 0: no limit.
+pub const NO_LIMIT: RangeLimit = 0
+
+/// The page number of a range read in `.Iterator` mode: the first page is 1, and the C API
+/// refuses 0 (`client_invalid_operation`). From page 10 on the page size stops growing.
+pub type Iteration = u64 where self >= 1
+
 /// How a range read runs.
 @derive(Copy)
 pub struct RangeOptions {
     /// The most rows to return; 0 for no limit.
-    pub limit: u64 = 0
+    pub limit: RangeLimit = NO_LIMIT
     /// About how many bytes one page returns; 0 for no limit. A row costs its key and value
     /// lengths plus 8, and a page ends with the row that reaches the target, so it holds at
     /// least one row. The streaming mode's own byte budget still applies when it is smaller.
     /// Applies to each page: `get_range` reads on to the end of the range all the same.
-    pub target_bytes: u64 = 0
+    pub target_bytes: RangeLimit = NO_LIMIT
     /// Rows from the end of the range first.
     pub reverse: bool = false
     pub mode: StreamingMode = .Iterator
@@ -108,7 +124,7 @@ pub fn Transaction.get_key(tr: Transaction, sel: KeySelector, snapshot: bool) ->
 
 /// One page of the range from `begin` (included) to `end` (excluded), of at most `opts.limit`
 /// rows. `iteration` starts at 1 and grows page by page in `.Iterator` mode.
-pub fn Transaction.get_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions, iteration: u64) -> RangeFuture needs { Sys } {
+pub fn Transaction.get_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, opts: RangeOptions, iteration: Iteration) -> RangeFuture needs { Sys } {
     let raw = Sys.transaction_get_range(
         tr.raw,
         begin.key.view_of(),
@@ -117,18 +133,15 @@ pub fn Transaction.get_range_page(tr: Transaction, begin: KeySelector, end: KeyS
         end.key.view_of(),
         end.or_equal,
         end.offset,
-        clamp_i32(opts.limit),
-        clamp_i32(opts.target_bytes),
+        opts.limit.to_i32(),
+        opts.target_bytes.to_i32(),
         opts.mode.code(),
-        clamp_i32(iteration),
+        // Every page from 10 on has the size of page 10, so the cap changes nothing.
+        if iteration > 10 { 10 } else { iteration.to_i32() },
         opts.snapshot,
         opts.reverse,
     )
     RangeFuture { raw }
-}
-
-priv fn clamp_i32(n: u64) -> i32 {
-    if n > 2147483647 { 2147483647 } else { n.to_i32() }
 }
 
 /// Every row from `begin` (included) to `end` (excluded), reading page after page.
@@ -136,9 +149,10 @@ pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelect
     let out: Vec<KeyValue> = []
     let b = begin.clone()
     let e = end.clone()
-    let iteration: u64 = 1
+    let iteration: Iteration = 1
     loop {
-        let want: u64 = if opts.limit == 0 { 0 } else { opts.limit - out.len() }
+        // The loop ends once `limit` rows are in, so this is at most `limit` and never traps.
+        let want: RangeLimit = if opts.limit == 0 { 0 } else { RangeLimit(opts.limit - out.len()) }
         let page = tr.get_range_page(b, e, RangeOptions { limit: want, ..opts }, iteration).wait()?
         let n = page.items.len()
         if n > 0 {
@@ -151,7 +165,7 @@ pub fn Transaction.get_range(tr: Transaction, begin: KeySelector, end: KeySelect
         }
         out.append_move(page.items)
         if !page.more || n == 0 || (opts.limit > 0 && out.len() >= opts.limit) { break }
-        iteration += 1
+        iteration = Iteration(iteration + 1)
     }
     out
 }
@@ -327,4 +341,8 @@ pub fn Transaction.on_commit_error(tr: Transaction, e: Error) needs { Sys } fail
     let .Err(next) = retried else { return }
     if next.code == OPERATION_CANCELLED && e.is_maybe_committed() { fail e }
     fail next
+}
+
+impl std.Show for RangeLimit {
+    fn show(n: RangeLimit, mut out: str) { out.push("${n.to_i32()}") }
 }
