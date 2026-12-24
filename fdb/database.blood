@@ -16,9 +16,23 @@ pub fn Database.open_default() -> Database needs { Sys } fails { Error } {
     Database.open("")?
 }
 
+/// Close this handle. The database stays open while other handles to it (`share`) are open: the
+/// last `close` closes it.
 pub fn Database.close(move db: Database) needs { Sys } {
     let Database { raw } = db
     Sys.database_destroy(raw)
+}
+
+/// Another handle to the same database, to close on its own: the database closes when every
+/// handle is closed. It is the same connection, with the same options, not a second database.
+///
+/// A handle is `linear`, and Blood 0.0.20 lets no user `linear` type into a task that `fork`,
+/// `race`, `all` or `with_timeout` starts. To use one database from such tasks, `provide` it with
+/// `fdb.Db` and take a handle inside the task with `fdb.Db.database()`, which calls `share`.
+/// A handle can also be sent to another task through a `std.sync.Channel`.
+pub fn Database.share(db: Database) -> Database needs { Sys } {
+    Sys.database_share(db.raw)
+    Database { raw: db.raw }
 }
 
 /// Set a database option by its code (`fdb.options`).

@@ -27,6 +27,9 @@ pub shareable service Sys {
     priv fn error_predicate(predicate: i32, code: i32) -> bool;
 
     priv fn create_database(path: [u8]) -> u64 fails { Error };
+    /// Take another reference to `db`: each one ends in `database_destroy`, and the last one
+    /// destroys the database.
+    priv fn database_share(db: u64);
     priv fn database_destroy(db: u64);
     priv fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error };
     /// Fails with `unsupported_operation` on a libfdb_c older than 7.2.
@@ -106,6 +109,7 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
         check(Native.create_database(path, mut raw))?
         raw
     }
+    fn database_share(db: u64) { Native.database_share(db) }
     fn database_destroy(db: u64) { Native.database_destroy(db) }
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {
         check(Native.database_set_option(db, option, value))?
