@@ -73,8 +73,8 @@ network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009)
 | `fdb/` | `fdb` | The client: `Database`, `Transaction`, futures, errors, over the `fdb.Sys` service. `Sys.Live` loads `libfdb_c` through a small C layer (`fdb/c/fdb_blood.c`) that runs the network thread; `Sys.Memory` is FoundationDB in memory, for tests. |
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
-| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing (#45 tracks the rest). |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `transfer`, `watch` | Small programs that show the client. |
+| `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), in progress: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing, subspace indirection (#45 tracks the rest). |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `indirection`, `transfer`, `watch` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -197,11 +197,28 @@ blood run vector.main
 blood run spatial.main
 blood run transfer.main
 blood run watch.main
+blood run indirection.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and
 `nix develop .#fdb71` give the same shell over FoundationDB 7.3 or 7.1; start the cluster in a
 fresh directory (`scripts/start-fdb.sh .fdb71`), since a data directory belongs to one release.
+
+### Sanitizers
+
+CI runs the C layer under AddressSanitizer and UndefinedBehaviorSanitizer, and also runs on macOS
+(Apple silicon). To do the same locally, against the cluster above:
+
+```sh
+scripts/sanitizer_check.sh   # sanitizers/stress.c: threads, watches, cancelled waits, exit with and without stop
+ASAN_OPTIONS=malloc_context_size=255 LSAN_OPTIONS=suppressions=$PWD/sanitizers/lsan.supp \
+  blood test fdb directory recipes --asan
+blood test fdb directory recipes --ubsan
+```
+
+`sanitizers/lsan.supp` only suppresses leaks that belong to libfdb_c's network thread and to the
+Blood runtime. ThreadSanitizer is not run, because libfdb_c is not instrumented and every handoff
+through its network thread then shows up as a race.
 
 ## Bindingtester
 

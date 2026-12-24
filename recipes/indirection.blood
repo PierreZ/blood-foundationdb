@@ -1,0 +1,107 @@
+/// The subspace indirection recipe: replace a whole subspace at once.
+///
+/// https://apple.github.io/foundationdb/subspace-indirection.html. Rebuilding a large data set
+/// takes more than one transaction, and readers must not see it half done. So the data does not
+/// live at a fixed prefix: a `Workspace` keeps it in the directory `current` under its own
+/// directory, and builds the replacement in a sibling directory `new`. Once `new` is complete,
+/// one transaction removes `current` and moves `new` in its place. A move only rewrites the
+/// directory layer's metadata, so the swap is small however large the data set is, and readers
+/// who open `current` see the old data or the new data, never a mix.
+///
+/// The directories are `(.., "current")` and `(.., "new")`, as in the Python and Java recipes
+/// (`micro_indirect.py`, `MicroIndirect.java` in apple/foundationdb), so a workspace made by one of
+/// them opens here. Python swaps when a `with` block ends; Blood has no context manager, so
+/// `rebuild` takes the filling as a closure, and `start` and `swap` do the same in steps.
+///
+/// Readers open `current` again in every transaction (`Workspace.current`): a prefix kept from an
+/// earlier transaction may belong to a directory that a swap has removed since.
+namespace fdb.recipes
+
+/// A data set under `dir` that can be replaced at once. It owns the directories `current` and
+/// `new` under `dir`.
+pub struct Workspace {
+    dir: fdb.directory.DirectoryOutput
+}
+
+/// A workspace in the directory `dir`, which may be a directory partition.
+pub fn Workspace.new(dir: fdb.directory.DirectoryOutput) -> Workspace {
+    Workspace { dir: dir.clone() }
+}
+
+/// The directory that holds the data, created empty the first time.
+pub fn Workspace.current(w: Workspace, tr: fdb.Transaction) -> fdb.directory.DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let r: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try w.dir.create_or_open(tr, ["current"], [])
+    indirection_subspace(r)?
+}
+
+/// Start a replacement: an empty `new` directory to fill, in as many transactions as it takes.
+///
+/// A `new` left by an earlier replacement, finished or not, is removed first, so the replacement
+/// gets a prefix of its own: a writer of an abandoned replacement that is still running writes to
+/// a prefix that nobody reads, instead of into this one.
+pub fn Workspace.start(w: Workspace, tr: fdb.Transaction) -> fdb.directory.DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let removed: Result<bool, fdb.directory.Error> = try w.dir.remove_if_exists(tr, ["new"])
+    indirection_check(removed)?
+    let r: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try w.dir.create(tr, ["new"], [])
+    indirection_subspace(r)?
+}
+
+/// Put the replacement `next`, which `start` returned, in place of the data: remove `current`
+/// and its contents, and move `new` to `current`. Returns the new `current`, the same prefix as
+/// `next`.
+///
+/// Fails with `Superseded`, and changes nothing, when `new` is no longer `next`: another
+/// replacement started since, or one already swapped `next` in.
+pub fn Workspace.swap(w: Workspace, tr: fdb.Transaction, next: fdb.directory.DirectorySubspace) -> fdb.directory.DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let opened: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try w.dir.open(tr, ["new"], [])
+    let pending = match opened {
+        .Ok(o) => o,
+        .Err(.DoesNotExist) => fail .Superseded,
+        .Err(e) => fail indirection_error(e),
+    }
+    let key: Result<Vec<u8>, fdb.directory.Error> = try pending.key()
+    let same = match key {
+        .Ok(k) => k == next.key(),
+        .Err(e) => fail indirection_error(e),
+    }
+    if !same { fail .Superseded }
+    let removed: Result<bool, fdb.directory.Error> = try w.dir.remove_if_exists(tr, ["current"])
+    indirection_check(removed)?
+    let moved: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try w.dir.move_directory(tr, ["new"], ["current"])
+    indirection_subspace(moved)?
+}
+
+/// Replace the data with what `fill` writes: `start` in one transaction, `fill(db, next)`, then
+/// `swap` in another. `fill` runs its own transactions, as many as it needs; when it fails,
+/// nothing is swapped and the data stays as it was. Returns the new `current`.
+pub fn Workspace.rebuild(w: Workspace, db: fdb.Database, fill: (fdb.Database, fdb.directory.DirectorySubspace) -> Result<(), Error>) -> fdb.directory.DirectorySubspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let next = run(db) { mut tr => try { w.start(tr)? } }?
+    if fill(db, next.clone()) is .Err(e) { fail e }
+    run(db) { mut tr => try { w.swap(tr, next)? } }?
+}
+
+/// The directory a directory operation opened, or why it failed.
+priv fn indirection_subspace(r: Result<fdb.directory.DirectoryOutput, fdb.directory.Error>) -> fdb.directory.DirectorySubspace fails { Error } {
+    let o = match r {
+        .Ok(o) => o,
+        .Err(e) => fail indirection_error(e),
+    }
+    let d: Result<fdb.directory.DirectorySubspace, fdb.directory.Error> = try o.as_subspace()
+    match d {
+        .Ok(d) => d,
+        .Err(e) => fail indirection_error(e),
+    }
+}
+
+/// Fail when a directory operation did.
+priv fn indirection_check(r: Result<bool, fdb.directory.Error>) fails { Error } {
+    if r is .Err(e) { fail indirection_error(e) }
+}
+
+/// A directory error as a recipe error: FoundationDB errors stay `Fdb`, so `run` retries them.
+priv fn indirection_error(e: fdb.directory.Error) -> Error {
+    match e {
+        .Fdb(f) => .Fdb(f),
+        other => .Directory(other),
+    }
+}

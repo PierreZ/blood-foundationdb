@@ -1,0 +1,118 @@
+/// Publish a price list, then replace all of it at once with `fdb.recipes.Workspace`.
+///
+/// The prices do not live at a fixed prefix: they are in the directory
+/// `("examples", "indirection", "current")`. A new list is written in a sibling directory, `new`,
+/// over as many transactions as it takes, while readers keep seeing the old list. Then one small
+/// transaction removes `current` and moves `new` in its place, so readers go from the whole old
+/// list to the whole new one.
+///
+/// Run it in the dev shell, with a cluster up: `blood run indirection.main`.
+namespace indirection
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster, std.sys.Random.Live } {
+        let r: Result<str, fdb.recipes.Error> = try demo()
+        let report = match r {
+            .Ok(text) => text,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(describe(e))
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn describe(e: fdb.recipes.Error) -> str needs { fdb.Sys } {
+    match e {
+        .Fdb(f) => "FoundationDB error ${f.code}: ${f.message()}",
+        .InvalidData => "a key of the price list is not a price",
+        .Superseded => "another price list was started in the meantime",
+        .Directory(_) => "the directory layer refused the workspace",
+        // The variants of recipes this example does not use.
+        _ => "the recipe failed",
+    }
+}
+
+/// Write `(item,) = price` for each pair into `list`, one transaction per pair: a real rebuild
+/// would be too large for one.
+priv fn write_prices(db: fdb.Database, list: fdb.directory.DirectorySubspace, prices: [(str, i64)]) needs { fdb.Sys } fails { fdb.recipes.Error } {
+    for (item, price) in prices {
+        fdb.recipes.run(db) { mut tr =>
+            tr.set(list.pack([fdb.tuple.Element.str(item)]).view_of(), fdb.tuple.pack([.Int(price)]).view_of())
+            .Ok(())
+        }?
+    }
+}
+
+/// The price list readers see: `current` is opened again in the same transaction as the read.
+priv fn show(db: fdb.Database, shop: fdb.recipes.Workspace) -> str needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+    let (list, rows) = fdb.recipes.run(db) { mut tr => try {
+        let list = shop.current(tr)?
+        let (b, e) = list.range([])
+        let rows = tr.get_range(fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), fdb.RangeOptions { mode: .WantAll }) catch {
+            fdb.Error { code } => fail .Fdb(fdb.Error { code })
+        }
+        (list, rows)
+    } }?
+    if rows.len() == 0 { return "empty" }
+    let out: str = ""
+    for kv in rows.view_of() {
+        // Keys are `(item,)` and values `(price,)`; anything else was not written here.
+        let key: Result<Vec<fdb.tuple.Element>, fdb.tuple.Error> = try list.unpack(kv.key.view_of())
+        let value: Result<Vec<fdb.tuple.Element>, fdb.tuple.Error> = try fdb.tuple.unpack(kv.value.view_of())
+        let (.Ok(k), .Ok(v)) = (key, value) else { fail .InvalidData }
+        if k.len() != 1 || v.len() != 1 { fail .InvalidData }
+        let (.String(item), .Int(price)) = (k[0].clone(), v[0].clone()) else { fail .InvalidData }
+        if out.len() > 0 { out.push(", ") }
+        out.push("$item $price")
+    }
+    out
+}
+
+priv fn demo() -> str needs { fdb.Sys, std.sys.Random } fails { fdb.recipes.Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+
+    // The workspace's own directory. A directory error is not a recipe error, so it is turned
+    // into one by hand: the recipe does the same inside `Workspace`.
+    let opened: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try fdb.directory.run(db) { mut tr => try {
+        let dl = fdb.directory.DirectoryLayer.default()
+        dl.remove_if_exists(tr, ["examples", "indirection"])?
+        dl.create(tr, ["examples", "indirection"], [])?
+    } }
+    let dir = match opened {
+        .Ok(d) => d,
+        .Err(.Fdb(f)) => fail .Fdb(f),
+        .Err(e) => fail .Directory(e),
+    }
+    let shop = fdb.recipes.Workspace.new(dir)
+    let out: str = ""
+
+    // The first list goes straight into `current`.
+    let first = fdb.recipes.run(db) { mut tr => try { shop.current(tr)? } }?
+    write_prices(db, first, [("apple", 3), ("bread", 2), ("cheese", 9)])?
+    out.push("today:     ${show(db, shop)?}\n")
+
+    // Step by step: start a replacement, fill it, then swap it in. Until the swap, readers see the
+    // old list.
+    let next = fdb.recipes.run(db) { mut tr => try { shop.start(tr)? } }?
+    write_prices(db, next, [("apple", 4), ("bread", 2), ("dates", 7)])?
+    out.push("half done: ${show(db, shop)?}\n")
+    fdb.recipes.run(db) { mut tr => try { shop.swap(tr, next)? } }?
+    out.push("tomorrow:  ${show(db, shop)?}\n")
+
+    // The same in one call: `rebuild` starts, runs the closure, and swaps when it succeeds.
+    shop.rebuild(db) { db, list => try { write_prices(db, list, [("apple", 5), ("eggs", 3)])? } }?
+    out.push("next week: ${show(db, shop)?}\n")
+
+    // A rebuild that fails half way swaps nothing.
+    let failed: Result<fdb.directory.DirectorySubspace, fdb.recipes.Error> = try shop.rebuild(db) { db, list => try {
+        write_prices(db, list, [("apple", 99)])?
+        fail .InvalidData
+    } }
+    if failed is .Err(_) { out.push("a failed rebuild leaves: ${show(db, shop)?}\n") }
+    out
+}

@@ -58,6 +58,7 @@ jobs:
           nix develop -c blood run spatial.main
           nix develop -c blood run transfer.main
           nix develop -c blood run watch.main
+          nix develop -c blood run indirection.main
 
   # The client against older client libraries, each with a cluster of its release (#73). The
   # test job covers 7.4, the release of the embedded headers; 7.1 is the oldest supported.
@@ -90,6 +91,65 @@ jobs:
         run: $DEV scripts/boot_check.sh
       - name: Example
         run: $DEV blood run hello.main
+
+  # AddressSanitizer and UndefinedBehaviorSanitizer (#79): the C layer alone under a stress
+  # program, then the tests of the packages that call it. No ThreadSanitizer: libfdb_c is not
+  # instrumented, so it reports races on every handoff through the network thread.
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
+      - name: Start FoundationDB
+        run: |
+          nix develop -c scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
+      - name: C layer under ASan and UBSan
+        run: nix develop -c scripts/sanitizer_check.sh
+      # The pure tuple package is left out: it has no C, and its tape property tests only run on
+      # the VM, which the sanitizers refuse.
+      - name: Tests under ASan
+        env:
+          ASAN_OPTIONS: malloc_context_size=255
+          LSAN_OPTIONS: suppressions=${{ github.workspace }}/sanitizers/lsan.supp
+        run: nix develop -c blood test fdb directory recipes --asan
+      - name: Tests under UBSan
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: nix develop -c blood test fdb directory recipes --ubsan
+
+  # macOS on Apple silicon (#79): the wait has its own branch there (a pipe, no eventfd).
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
+      - name: Start FoundationDB
+        run: |
+          nix develop -c scripts/start-fdb.sh .fdb
+          echo "FDB_CLUSTER_FILE=$PWD/.fdb/fdb.cluster" >> "$GITHUB_ENV"
+      - name: Check
+        run: nix develop -c blood check
+      - name: Test
+        run: nix develop -c blood test
+      - name: Examples
+        run: |
+          for dir in examples/*/; do
+            name=$(basename "$dir")
+            echo "::group::$name"
+            nix develop -c blood run "$name.main"
+            echo "::endgroup::"
+          done
 
   bindingtester:
     runs-on: ubuntu-latest
