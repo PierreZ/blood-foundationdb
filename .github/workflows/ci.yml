@@ -114,15 +114,17 @@ jobs:
         run: nix develop -c scripts/sanitizer_check.sh
       # The pure tuple package is left out: it has no C, and its tape property tests only run on
       # the VM, which the sanitizers refuse.
+      # The directory tree model takes about a minute under a sanitizer, past the default limit
+      # of 60 s per test: give it 300 s, for a slow runner.
       - name: Tests under ASan
         env:
           ASAN_OPTIONS: malloc_context_size=255
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/sanitizers/lsan.supp
-        run: nix develop -c blood test fdb directory recipes --asan
+        run: nix develop -c blood test fdb directory recipes --asan --timeout='fdb.directory.the directory layer conforms to the tree model on every small tree=300'
       - name: Tests under UBSan
         env:
           UBSAN_OPTIONS: print_stacktrace=1
-        run: nix develop -c blood test fdb directory recipes --ubsan
+        run: nix develop -c blood test fdb directory recipes --ubsan --timeout='fdb.directory.the directory layer conforms to the tree model on every small tree=300'
 
   # macOS on Apple silicon (#79): the wait has its own branch there (a pipe, no eventfd).
   macos:
