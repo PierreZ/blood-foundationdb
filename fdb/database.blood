@@ -16,9 +16,23 @@ pub fn Database.open_default() -> Database needs { Sys } fails { Error } {
     Database.open("")?
 }
 
+/// Close this handle. The database stays open while other handles to it (`share`) are open: the
+/// last `close` closes it.
 pub fn Database.close(move db: Database) needs { Sys } {
     let Database { raw } = db
     Sys.database_destroy(raw)
+}
+
+/// Another handle to the same database, to close on its own: the database closes when every
+/// handle is closed. It is the same connection, with the same options, not a second database.
+///
+/// A handle is `linear`, and Blood 0.0.20 lets no user `linear` type into a task that `fork`,
+/// `race`, `all` or `with_timeout` starts. To use one database from such tasks, `provide` it with
+/// `fdb.Db` and take a handle inside the task with `fdb.Db.database()`, which calls `share`.
+/// A handle can also be sent to another task through a `std.sync.Channel`.
+pub fn Database.share(db: Database) -> Database needs { Sys } {
+    Sys.database_share(db.raw)
+    Database { raw: db.raw }
 }
 
 /// Set a database option by its code (`fdb.options`).
@@ -51,12 +65,33 @@ pub fn Database.create_transaction(db: Database) -> Transaction needs { Sys } fa
 /// returns `.Err` commits nothing: `run` retries the error when it is retryable and fails with it
 /// otherwise. For a body that fails with an error type of its own, use `transact`.
 ///
-/// A commit can land and still fail with an error for which `Error.is_maybe_committed` is true,
-/// such as `commit_unknown_result` (1021). `run` retries it, so `body` may be applied twice:
-/// make its writes idempotent (set a key rather than add to it, or record that the work is done
-/// and check it first). When the task running `run` is cancelled (a lost `race`, a `with_timeout`
-/// that ran out), `run` starts no new attempt; a commit in flight then fails with
-/// `commit_unknown_result`, since it usually lands (`CommitFuture`).
+/// Idempotence: a commit can land and still fail with an error for which
+/// `Error.is_maybe_committed` is true, such as `commit_unknown_result` (1021). `run` retries it,
+/// like the retry loop of every FoundationDB binding, so `body` may run again after a commit that
+/// did succeed, and its writes then apply twice. A read-modify-write increment counts one too
+/// many, and so does an atomic `Add`. The usual remedies:
+///
+/// - make the body idempotent: `set` a key to a value computed from the inputs, not from what it
+///   read, so applying it twice leaves the same state;
+/// - or write a marker key of the operation's own (a unique id) in the same transaction, and
+///   have the body read it first and do nothing when it is there.
+///
+/// ```blood
+/// db.run { mut tr => try {
+///     if tr.get(marker)?.is_none() {            // this operation has not landed yet
+///         let n = decode(tr.get(counter)?)
+///         tr.set(counter, encode(n + 1).view_of())
+///         tr.set(marker, [1u8])
+///     }
+/// } }?
+/// ```
+///
+/// `fdb/retry_tests.blood` checks both: a plain increment counts one more for each 1021 that
+/// landed, a marked one counts exactly.
+///
+/// When the task running `run` is cancelled (a lost `race`, a `with_timeout` that ran out), `run`
+/// starts no new attempt; a commit in flight then fails with `commit_unknown_result`, since it
+/// usually lands (`CommitFuture`).
 pub fn Database.run<T>(db: Database, body: (mut Transaction) -> Result<T, Error>) -> T needs { Sys } fails { Error } {
     match db.transact(body) {
         .Ok(v) => v,
@@ -209,7 +244,10 @@ impl Failure for Error {
 }
 
 /// `run` for a body that only writes, and so cannot fail: `db.write { mut tr => tr.set(k, v) }`.
-/// What `run` says about commits that may have landed and about cancellation holds here too.
+/// What `run` says about cancellation holds here too, and so does its idempotence rule: after a
+/// `commit_unknown_result` (1021) that landed, `body` runs again and its writes apply twice. A
+/// blind `set` is safe; an atomic `Add` counts twice (`tr.atomic_op(k, one, .Add)` is not
+/// idempotent), so guard it with a marker key as `run` shows, or accept the rare extra count.
 pub fn Database.write(db: Database, body: (mut Transaction) -> ()) needs { Sys } fails { Error } {
     let r: Result<(), Error> = db.transact { mut tr => .Ok(body(mut tr)) }
     if r is .Err(e) { fail e }

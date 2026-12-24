@@ -74,7 +74,7 @@ network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009)
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list`, `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), all eleven: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing, subspace indirection, segmented range reads. |
-| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `indirection`, `segmented`, `transfer`, `watch` | Small programs that show the client. |
+| `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `indirection`, `segmented`, `transfer`, `watch`, `timeout` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
 ## A first program
@@ -108,6 +108,13 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
 body that only writes. A body that returns `.Err` commits nothing.
 
+The body may run again after a commit that did land: a commit can fail with
+`commit_unknown_result` (1021) and still have committed, and `run` retries it, as every binding
+does. So a body must be idempotent: a blind `set` is, a read-modify-write increment or an atomic
+`Add` is not (`examples/counter`). The usual fix is a marker key of the operation's own, written
+in the same transaction and checked first; the documentation of `fdb.Database.run` shows it, and
+`fdb/retry_tests.blood` checks the retry loop under scripted errors, this case included.
+
 A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
 that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
 `transact` retries those, and stops on any other error without committing, as Python and Java
@@ -134,6 +141,40 @@ or `write` starts no new attempt. As in every binding, a body that `run` may app
 be idempotent. A wait takes two descriptors while it is parked; when the process has none left,
 it blocks its thread until the future is ready instead of failing, and such a wait cannot be
 cancelled.
+
+## Sharing a database between tasks
+
+`with_timeout`, `race`, `all` and `fork` run their body in tasks, and Blood 0.0.20 lets only
+`Shareable` values into those: a `linear` type of a user's package never is, so a body cannot
+borrow a `fdb.Database`. A `shareable service` can be reached from every task, so `fdb.Db` holds
+the database for a `provide`, and each task takes its own handle with `fdb.Db.database()`. The
+handles are the same connection (`Database.share`), used by every task at once as the C API
+allows: no mutex, no second database. The database closes once the `provide` ends and every
+handle is closed.
+
+```rust
+// At the root: provide { fdb.Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
+//     provide { fdb.Db.Open("") } { .. save(key, value)? .. }
+// }
+fn save(key: Vec<u8>, value: Vec<u8>) -> bool needs { fdb.Sys, fdb.Db, std.tasks.Tasks } fails { fdb.Error } {
+    try {
+        with_timeout(std.time.millis(300)) {
+            let db = fdb.Db.database()
+            defer db.close()
+            db.write { mut tr => tr.set(key.view_of(), value.view_of()) }?
+            true
+        }
+    } catch {
+        std.tasks.Timeout { .. } => false,
+        _ => ?,
+    }
+}
+```
+
+A time limit that runs out cancels the task: its pending waits fail with `operation_cancelled`,
+the `defer`s close its transaction and its handle, and a commit already sent is reported as
+`commit_unknown_result`, as above. `fdb.Db.Open("")` opens the default cluster file and fails
+like `Database.open`. `examples/timeout` runs workers in parallel and cuts a wait short.
 
 ## Testing without a cluster
 
@@ -192,6 +233,7 @@ blood run transfer.main
 blood run watch.main
 blood run indirection.main
 blood run segmented.main
+blood run timeout.main
 ```
 
 The tuple tests and the tests on `fdb.Sys.Memory` need no cluster. `nix develop .#fdb73` and

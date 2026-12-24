@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run sanitizers/stress.c, a stress program over the C layer alone, under AddressSanitizer and
-# UndefinedBehaviorSanitizer (#79): threads, watches, waits given up at random, then the end of
+# UndefinedBehaviorSanitizer (#79): threads, watches, waits given up at random, a database shared and closed by every thread (#82), then the end of
 # the process with and without bfdb_stop, the network booted on the main thread or another one,
 # client tracing off and on. Exiting without stop with tracing on is what fails when the exit
 # hook of #68 is missing.

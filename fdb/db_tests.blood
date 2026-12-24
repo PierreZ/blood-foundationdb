@@ -1,0 +1,131 @@
+namespace fdb
+
+// `fdb.Db` and `Database.share`: tasks started by `all`, `race` and `with_timeout` use one
+// database. The shared bodies run on `Sys.Memory` and on a cluster.
+
+/// Set `key` from a task, through a handle of the database `Db` shares: 0, or the error code.
+priv fn db_set(key: Vec<u8>, value: str) -> i32 needs { Sys, Db } {
+    try {
+        let db = Db.database()
+        defer db.close()
+        db.write { mut tr => tr.set(key.view_of(), bytes(value).view_of()) }?
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+priv fn db_tasks() needs { Sys, Db, std.tasks.Tasks } fails { Error } {
+    let db = Db.database()
+    defer db.close()
+    let s = fresh(db, "db-tasks")?
+    let a = s.pack([fdb.tuple.Element.str("a")])
+    let b = s.pack([fdb.tuple.Element.str("b")])
+    let c = s.pack([fdb.tuple.Element.str("c")])
+    let d = s.pack([fdb.tuple.Element.str("d")])
+    let (x, y) = all { db_set(a.clone(), "1"), db_set(b.clone(), "2") }
+    expect(x == 0 && y == 0, "both writes of all committed")?
+    let z = try {
+        with_timeout(std.time.seconds(30)) { db_set(c.clone(), "3") }
+    } catch {
+        std.tasks.Timeout { .. } => -1,
+    }
+    expect(z == 0, "the write under with_timeout committed")?
+    let w: i32 = race { db_set(d.clone(), "4"), db_set(d.clone(), "4") }
+    expect(w == 0, "the write that won the race committed")?
+    let (b0, e0) = s.range([])
+    let rows = db.run { mut tr => try { tr.get_range_keys(b0.view_of(), e0.view_of(), RangeOptions {})? } }?
+    expect(rows.len() == 4, "four keys written")?
+    expect(same_value(rows[0].value.view_of(), "1") && same_value(rows[3].value.view_of(), "4"), "the values written")?
+}
+
+priv fn same_value(got: [u8], want: str) -> bool { got.to_vec() == bytes(want) }
+
+test "tasks share the database of fdb.Db (memory)" {
+    provide { Sys.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { Db.Open("") } { db_tasks()? }
+        // The layer closed its handle, and every task closed its own.
+        assert MemoryControl.live_databases() == 0
+    }
+}
+
+test "tasks share the database of fdb.Db (cluster)" {
+    provide { Cluster, Db.Open(""), std.tasks.Tasks = std.tasks.PoolTasks } { db_tasks()? }
+}
+
+/// The first handle closes before the second one is used: the database stays open.
+priv fn last_close() needs { Sys } fails { Error } {
+    let db = Database.open_default()?
+    let other = db.share()
+    defer other.close()
+    let s = try fresh(db, "db-share")
+    db.close()
+    let s = s?
+    let k = s.pack([fdb.tuple.Element.str("k")])
+    other.write { mut tr => tr.set(k.view_of(), bytes("v").view_of()) }?
+    let got = other.run { mut tr => try { tr.get(k.view_of())? } }?
+    expect(got == .Some(bytes("v")), "the second handle still reads and writes")?
+}
+
+test "a database stays open until its last handle closes (memory)" {
+    provide { Sys.Memory } {
+        last_close()?
+        assert MemoryControl.live_databases() == 0
+        let db = Database.open_default()?
+        let other = db.share()
+        let third = other.share()
+        assert MemoryControl.live_databases() == 1
+        db.close()
+        third.close()
+        assert MemoryControl.live_databases() == 1
+        other.close()
+        assert MemoryControl.live_databases() == 0
+    }
+}
+
+test "a database stays open until its last handle closes (cluster)" {
+    provide { Cluster } { last_close()? }
+}
+
+/// Wait for a change of `key` that never comes, through the shared database.
+priv fn db_watch(key: Vec<u8>) -> i32 needs { Sys, Db } {
+    try {
+        let db = Db.database()
+        defer db.close()
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let w = tr.watch(key.view_of())
+        let committed = try { tr.commit()?; 0 } catch { Error { code } => code }
+        if committed != 0 {
+            w.cancel()
+            return committed
+        }
+        w.wait()?
+        0
+    } catch {
+        Error { code } => code,
+    }
+}
+
+// The memory layer has no watches, and its commits are done before a time limit can cut them.
+
+test "with_timeout cuts a wait short on the database of fdb.Db" {
+    provide { Cluster, Db.Open(""), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let db = Db.database()
+        defer db.close()
+        let s = fresh(db, "db-timeout")?
+        let k = s.pack([fdb.tuple.Element.str("w")])
+        let timed_out = try {
+            with_timeout(std.time.millis(200)) {
+                let _ = db_watch(k.clone())
+                false
+            }
+        } catch {
+            std.tasks.Timeout { .. } => true,
+        }
+        assert timed_out
+        // The cancelled task closed its handle; the database is still open for the others.
+        assert db_set(k, "after") == 0
+        assert db.run { mut tr => try { tr.get(k.view_of())? } }? == .Some(bytes("after"))
+    }
+}
