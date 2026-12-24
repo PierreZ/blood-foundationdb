@@ -108,6 +108,13 @@ fn greet() -> str needs { fdb.Sys } fails { fdb.Error } {
 `run` must see FoundationDB errors to retry them. `db.write { mut tr => ... }` is the same for a
 body that only writes. A body that returns `.Err` commits nothing.
 
+The body may run again after a commit that did land: a commit can fail with
+`commit_unknown_result` (1021) and still have committed, and `run` retries it, as every binding
+does. So a body must be idempotent: a blind `set` is, a read-modify-write increment or an atomic
+`Add` is not (`examples/counter`). The usual fix is a marker key of the operation's own, written
+in the same transaction and checked first; the documentation of `fdb.Database.run` shows it, and
+`fdb/retry_tests.blood` checks the retry loop under scripted errors, this case included.
+
 A body that fails with an error type of its own uses `db.transact`, which returns a `Result` of
 that type. The type implements `fdb.Failure` (which of its values hold a FoundationDB error):
 `transact` retries those, and stops on any other error without committing, as Python and Java
