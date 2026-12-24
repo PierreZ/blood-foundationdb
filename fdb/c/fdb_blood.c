@@ -1130,6 +1130,13 @@ uint64_t bfdb_transaction_get_addresses_for_key(uint64_t tr, const uint8_t* key,
     return HANDLE(fdb_transaction_get_addresses_for_key(AS_TR(tr), key, as_len(key_len)));
 }
 
+// The array of C strings can be misaligned too (UBSan), like the arrays above.
+static const char* str_at(const char** strings, int i) {
+    const char* str;
+    memcpy(&str, (const unsigned char*)strings + (size_t)i * sizeof str, sizeof str);
+    return str;
+}
+
 // The string array of a ready future: its count and the size of its encoding by
 // bfdb_future_string_array_copy (u32 LE length then the string, for each string).
 int bfdb_future_string_array_size(uint64_t f, int* out_count, size_t* out_bytes) {
@@ -1139,7 +1146,7 @@ int bfdb_future_string_array_size(uint64_t f, int* out_count, size_t* out_bytes)
     size_t bytes = 0;
     if (!err) {
         for (int i = 0; i < count; i++) {
-            bytes += 4 + strlen(strings[i]);
+            bytes += 4 + strlen(str_at(strings, i));
         }
     }
     *out_count = count;
@@ -1157,12 +1164,13 @@ int bfdb_future_string_array_copy(uint64_t f, uint8_t* out, size_t cap) {
     uint8_t* p = out;
     uint8_t* end = out + cap;
     for (int i = 0; i < count; i++) {
-        size_t len = strlen(strings[i]);
+        const char* str = str_at(strings, i);
+        size_t len = strlen(str);
         if ((size_t)(end - p) < 4 + len) {
             return ERR_CLIENT_INVALID_OPERATION;
         }
         p = put_u32_le(p, (uint32_t)len);
-        memcpy(p, strings[i], len);
+        memcpy(p, str, len);
         p += len;
     }
     return 0;
