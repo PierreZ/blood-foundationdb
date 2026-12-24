@@ -21,6 +21,11 @@ pub linear struct Transaction {
 pub struct RangeOptions {
     /// The most rows to return; 0 for no limit.
     pub limit: u64 = 0
+    /// About how many bytes one page returns; 0 for no limit. A row costs its key and value
+    /// lengths plus 8, and a page ends with the row that reaches the target, so it holds at
+    /// least one row. The streaming mode's own byte budget still applies when it is smaller.
+    /// Applies to each page: `get_range` reads on to the end of the range all the same.
+    pub target_bytes: u64 = 0
     /// Rows from the end of the range first.
     pub reverse: bool = false
     pub mode: StreamingMode = .Iterator
@@ -113,6 +118,7 @@ pub fn Transaction.get_range_page(tr: Transaction, begin: KeySelector, end: KeyS
         end.or_equal,
         end.offset,
         clamp_i32(opts.limit),
+        clamp_i32(opts.target_bytes),
         opts.mode.code(),
         clamp_i32(iteration),
         opts.snapshot,

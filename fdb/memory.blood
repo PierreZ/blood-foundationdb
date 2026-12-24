@@ -559,6 +559,7 @@ priv fn mem_range(
     end_or_equal: bool,
     end_offset: i32,
     limit: i32,
+    target_bytes: i32,
     mode: i32,
     iteration: i32,
     snapshot: bool,
@@ -566,7 +567,7 @@ priv fn mem_range(
 ) -> MemResult {
     let code = read_check(mut m, t)
     if code != 0 { return .Failed(code) }
-    if mode == 0 && limit <= 0 { return .Failed(EXACT_MODE_WITHOUT_LIMITS) }
+    if mode == 0 && limit <= 0 && target_bytes <= 0 { return .Failed(EXACT_MODE_WITHOUT_LIMITS) }
     let kl = key_limit(m.txs[t], true)
     if lt(kl.view_of(), begin) || lt(kl.view_of(), end) { return .Failed(KEY_OUTSIDE_LEGAL_RANGE) }
     let b = resolve(m.txs[t].view, begin, begin_or_equal, begin_offset, kl.view_of())
@@ -584,6 +585,7 @@ priv fn mem_range(
         if reverse { rows.reverse() }
         let want: u64 = if limit > 0 { limit.to_u64() } else { std.u64.MAX }
         let n = std.num.min(std.num.min(want, page_rows(mode, iteration)), rows.len())
+        n = std.num.min(n, rows_within_bytes(rows, target_bytes))
         for i in 0..n { items.push(KeyValue { key: rows[i].0.clone(), value: rows[i].1.clone() }) }
         more = n < rows.len()
         if more {
@@ -594,6 +596,20 @@ priv fn mem_range(
     }
     if !snapshot && lt(lo.view_of(), hi.view_of()) { m.txs[t].reads.push(MemRange { begin: lo, end: hi }) }
     .Range(RangePage { items, more })
+}
+
+/// How many of `rows` a page with a byte target of `target_bytes` returns (0: no target): like
+/// the cluster's `GetRangeLimits`, a row costs its key and value lengths plus 8, and the page
+/// ends with the row whose cost reaches the target.
+priv fn rows_within_bytes(rows: Vec<(Vec<u8>, Vec<u8>)>, target_bytes: i32) -> u64 {
+    if target_bytes <= 0 { return std.u64.MAX }
+    let left: i64 = target_bytes.to_i64()
+    let n: u64 = 0
+    while n < rows.len() && left > 0 {
+        left -= rows[n].0.len().to_i64() + rows[n].1.len().to_i64() + 8
+        n += 1
+    }
+    n
 }
 
 /// Record a write of `t` (a mutation and its write conflict range), applying it to the snapshot.
@@ -882,6 +898,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
         end_or_equal: bool,
         end_offset: i32,
         limit: i32,
+        target_bytes: i32,
         mode: i32,
         iteration: i32,
         snapshot: bool,
@@ -889,7 +906,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
     ) -> u64 {
         let out: u64 = 0
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => {
-            let r = mem_range(mut m, tr - 1, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, mode, iteration, snapshot, reverse)
+            let r = mem_range(mut m, tr - 1, begin, begin_or_equal, begin_offset, end, end_or_equal, end_offset, limit, target_bytes, mode, iteration, snapshot, reverse)
             out = future(mut m, r)
         } })
         out
