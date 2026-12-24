@@ -18,8 +18,8 @@ priv enum Read {
     /// the first key left out, the second one in.
     RangeAfter(Vec<u8>, Vec<u8>)
     /// A range read of at most this many rows.
-    RangeLimit(Vec<u8>, Vec<u8>, u64)
-    ReverseRangeLimit(Vec<u8>, Vec<u8>, u64)
+    RangeLimit(Vec<u8>, Vec<u8>, fdb.RangeLimit)
+    ReverseRangeLimit(Vec<u8>, Vec<u8>, fdb.RangeLimit)
     /// `get_key` of `first_greater_or_equal`.
     GetKey(Vec<u8>)
     SnapshotGetKey(Vec<u8>)

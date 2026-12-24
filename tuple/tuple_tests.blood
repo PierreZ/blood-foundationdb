@@ -133,6 +133,18 @@ test "unpack refuses deep nesting instead of trapping" {
     assert (try unpack(deep.view_of())).is_err()
 }
 
+/// `n` nested empty tuples, one inside the other.
+priv fn nested_bytes(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(n, 0x05u8)
+    for _ in 0..n { b.push(0x00) }
+    b
+}
+
+test "unpack takes 128 levels of nesting and refuses 129" {
+    assert (try unpack(nested_bytes(128).view_of())).is_ok()
+    assert (try unpack(nested_bytes(129).view_of())).is_err()
+}
+
 test "strinc skips trailing 0xff" {
     let a: Vec<u8> = [0x61, 0x62]
     assert strinc(a.view_of())? == [0x61u8, 0x63]

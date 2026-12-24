@@ -324,7 +324,12 @@ priv fn mode_of(code: i64) -> fdb.StreamingMode fails { Fatal } {
     }
 }
 
-priv fn limit_of(n: i64) -> u64 { if n <= 0 { 0 } else { n.to_u64() } }
+/// The C API takes an `int` limit: cap larger ones, which return every row all the same.
+priv fn limit_of(n: i64) -> fdb.RangeLimit {
+    if n <= 0 { return 0 }
+    let u = n.to_u64()
+    if u <= fdb.MAX_RANGE_LIMIT { u } else { fdb.RangeLimit(fdb.MAX_RANGE_LIMIT) }
+}
 
 /// Rows as the packed tuple `(k1, v1, k2, v2, ...)`, keeping only keys that start with `prefix`.
 priv fn pack_rows(rows: [fdb.KeyValue], prefix: [u8]) -> Vec<u8> {
