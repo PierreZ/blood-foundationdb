@@ -1,0 +1,106 @@
+/// `Increment`: every client adds one to a shared counter `increments` times, each time in a
+/// transaction of the retry loop (`fdb.Database.run`) that reads the counter and writes it back.
+/// The transactions conflict with each other, and under faults a commit can land and still
+/// report `commit_unknown_result` (1021), which `run` retries. So each increment also writes a
+/// marker key, and skips its work when the marker is there already: then the check finds the
+/// counter equal to the number of increments of all clients, exactly, and one marker each.
+namespace sims
+
+priv fn increment_options() needs { fdb.sim.Host } {
+    let n = fdb.sim.option_int("increments", 20)
+    let state = std.bytes.Bytes.new()
+    state.push_u64_le(n.to_u64())
+    fdb.sim.set_state(std.bytes.Bytes.into_vec(move state).view_of())
+}
+
+priv fn increment_space() -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("sims"), fdb.tuple.Element.str("increment")])
+}
+
+priv fn increment(stage: fdb.sim.Stage) -> i32 needs { fdb.Sys, fdb.sim.Host } {
+    let n = std.bytes.load_u64_le(fdb.sim.state().view_of(), 0)
+    let r: Result<i32, fdb.Error> = try {
+        let db = fdb.Database.open_default()?
+        let r: Result<i32, fdb.Error> = try {
+            match stage {
+                .Setup => increment_setup(db)?,
+                .Start => increment_start(db, n)?,
+                .Check => increment_check(db, n)?,
+            }
+        }
+        db.close()
+        r?
+    }
+    match r {
+        .Ok(code) => code,
+        .Err(e) => fdb_failure("increment", e),
+    }
+}
+
+priv fn increment_setup(db: fdb.Database) -> i32 needs { fdb.Sys, fdb.sim.Host } fails { fdb.Error } {
+    if fdb.sim.client_id() == 0 {
+        let (begin, end) = increment_space().range([])
+        db.write { mut tr => tr.clear_range(begin.view_of(), end.view_of()) }?
+    }
+    0
+}
+
+priv fn increment_start(db: fdb.Database, n: u64) -> i32 needs { fdb.Sys, fdb.sim.Host } fails { fdb.Error } {
+    let space = increment_space()
+    let counter = space.pack([fdb.tuple.Element.str("counter")])
+    let client = fdb.sim.client_id().to_i64()
+    let attempts: u64 = 0
+    for i in 0..n {
+        let marker = space.pack([fdb.tuple.Element.str("done"), .Int(client), .Int(i.to_i64())])
+        db.run { mut tr =>
+            attempts = attempts + 1
+            try {
+                if tr.get(marker.view_of())? is .Some(_) { return .Ok(()) }
+                let v = decode(tr.get(counter.view_of())?)
+                tr.set(counter.view_of(), encode(v + 1).view_of())
+                tr.set(marker.view_of(), [])
+            }
+        }?
+        // A pause of up to 100 ms of simulated time, so that the clients interleave.
+        fdb.sim.delay(fdb.sim.random_below(100).to_f64() / 1000.0)?
+    }
+    fdb.sim.metric("Increments", n.to_f64(), false)
+    fdb.sim.metric("Attempts", attempts.to_f64(), false)
+    0
+}
+
+priv fn increment_check(db: fdb.Database, n: u64) -> i32 needs { fdb.Sys, fdb.sim.Host } fails { fdb.Error } {
+    let space = increment_space()
+    let counter = space.pack([fdb.tuple.Element.str("counter")])
+    let (begin, end) = space.range([fdb.tuple.Element.str("done")])
+    let (value, markers) = db.run { mut tr =>
+        try {
+            let v = decode(tr.get(counter.view_of())?)
+            let rows = tr.get_range_keys(begin.view_of(), end.view_of(), fdb.RangeOptions {})?
+            (v, rows.len())
+        }
+    }?
+    let expected = n * fdb.sim.client_count().to_u64()
+    if value != expected || markers != expected {
+        return fdb.sim.fail("BloodIncrementMismatch", [
+            "Expected", text(expected.to_i64()),
+            "Counter", text(value.to_i64()),
+            "Markers", text(markers.to_i64()),
+        ])
+    }
+    fdb.sim.trace(.Info, "BloodIncrementChecked", ["Counter", text(value.to_i64())])
+    0
+}
+
+/// The counter as 8 little-endian bytes.
+priv fn encode(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn decode(v: Option<Vec<u8>>) -> u64 {
+    let .Some(b) = v else { return 0 }
+    if b.len() != 8 { return 0 }
+    std.bytes.load_u64_le(b.view_of(), 0)
+}

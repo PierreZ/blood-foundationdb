@@ -74,6 +74,8 @@ network is set up, a boot with options fails with `NETWORK_ALREADY_SETUP` (2009)
 | `tuple/` | `fdb.tuple` | The tuple layer and `Subspace`, in pure Blood. |
 | `directory/` | `fdb.directory` | The directory layer: `DirectoryLayer` with `create_or_open`, `create`, `create_with_prefix`, `open`, `exists`, `list` (the last three also with snapshot reads), `move_directory`, `remove` and `remove_if_exists`, which return a `DirectoryOutput` (a `DirectorySubspace`, or a `DirectoryPartition` with a directory layer of its own), and the high contention allocator that picks directory prefixes. |
 | `recipes/` | `fdb.recipes` | The [design recipes](https://apple.github.io/foundationdb/design-recipes.html), all eleven: blob, queue, priority queues, simple indexes, multimap, table, hierarchical documents, vector, spatial indexing, subspace indirection, segmented range reads. |
+| `sim/` | `fdb.sim` | Blood workloads inside FoundationDB's simulator: the factory and stage exports, the simulator's context (trace, options, time, randomness, metrics), and the C layer (`sim/c/fdb_sim.c`) that runs each stage on a stack of its own. Linux only. |
+| `sims/` | `fdb.sims` | The simulation workloads (`Increment`, `Directory`, `Trap`) in one library, and their test files (`sims/test_files/`). |
 | `examples/` | `hello`, `counter`, `scan`, `blob`, `directories`, `queue`, `priority_queue`, `simple_index`, `multimap`, `table`, `documents`, `vector`, `spatial`, `indirection`, `segmented`, `transfer`, `watch`, `timeout` | Small programs that show the client. |
 | `checks/` | `exit_without_stop`, `boot_stop`, `descriptor_exhaustion` | Programs that CI runs to check the client as a whole process (`scripts/exit_check.sh`, `scripts/boot_check.sh`, `scripts/descriptor_check.sh`). |
 
@@ -272,6 +274,53 @@ blood test fdb directory recipes --ubsan
 `sanitizers/lsan.supp` only suppresses leaks that belong to libfdb_c's network thread and to the
 Blood runtime. ThreadSanitizer is not run, because libfdb_c is not instrumented and every handoff
 through its network thread then shows up as a race.
+
+## Simulation
+
+The client also runs inside FoundationDB's deterministic simulator, under network partitions,
+machine reboots and rollbacks, from a seed. `fdbserver -r simulation` loads a workload library
+through its C workload interface (`useCAPI = true`); `sims/` is such a library, built with
+`blood build sims --emit cdylib`. In the dev shell:
+
+```sh
+scripts/sim.sh                 # every test file of sims/test_files, seeds 1 to 3
+scripts/sim.sh 10 sims/test_files/increment_faults.toml
+SIM_SEED_BASE=100 scripts/sim.sh 20
+scripts/sim_refusal_check.sh   # a workload that uses threads, files or the host clock does not compile
+```
+
+A failed run prints the directory that keeps its output and traces, and the command that
+replays it. `scripts/sim.sh` also runs the first seed of each file twice and compares the
+unseeds: a run is a function of its seed.
+
+The workloads:
+
+- `Increment`: every client increments a shared counter with a read-modify-write in
+  `Database.run`, and writes a marker key in the same transaction so that a commit retried
+  after `commit_unknown_result` (1021) does not count twice. The check finds the counter equal
+  to the number of increments, exactly. Without the marker the simulator finds the double count
+  on most seeds of `increment_faults.toml`.
+- `Directory`: the clients create directories at the same time, in a shared parent and in
+  their own. The check opens each again and finds the prefix it got, and no prefix inside
+  another (the allocator never gave one out twice).
+- `Trap` (`test_files/must_fail/`): a stage that traps while the others wait must fail the test
+  without crashing the simulator.
+
+How it works: Blood has no async, and the simulator runs every client on its one thread, which
+nothing may block. So `fdb.sim` runs each stage (setup, start, check) on a stack of its own, a
+ucontext coroutine in `sim/c/fdb_sim.c`. In the simulator the client's C layer (`fdb_blood.c`,
+"Inside FoundationDB's simulator") boots without a network thread, gives the stage's database
+to `Database.open_default()`, and turns every wait into a switch back to the simulator; the
+future's callback switches into the stage again. Blood's runtime keeps per-thread state (trap
+handlers, arenas) in thread-local storage, so each stage gets its own copy of the library's TLS
+block, swapped on every switch. A stage provides `fdb.sim.Simulation`, whose `std.sys.Clock`
+and `std.sys.Random` are the simulator's and which has no file system, network, process or task
+pool: a workload that reaches for one does not compile.
+
+To write a workload, see the documentation at the top of `sim/sim.blood`. fdbserver and the
+libfdb_c that the workload loads must come from the same build, 7.4.6 or newer (the dev shell's
+are both 7.4.11). FoundationDB 8.0.1 crashes with any external workload
+([apple/foundationdb#14791](https://github.com/apple/foundationdb/issues/14791)).
 
 ## Bindingtester
 

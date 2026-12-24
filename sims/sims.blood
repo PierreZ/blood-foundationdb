@@ -1,0 +1,50 @@
+/// The workloads, by `workloadName`:
+///
+/// - `Increment` (`increment.blood`): exactly-once increments through the retry loop;
+/// - `Directory` (`directory.blood`): concurrent directory creation across clients;
+/// - `Trap` (`trap.blood`): a stage that traps, which must fail the test without a crash.
+namespace sims
+
+/// The simulator calls this once per client.
+@export("workloadCFactory")
+pub fn factory(name: u64, move context: fdb.sim.Context) -> fdb.sim.Workload {
+    provide { fdb.sim.Host } {
+        let w = fdb.sim.create(name, context)
+        let workload = fdb.sim.name()
+        if workload == "Increment" {
+            increment_options()
+        } else if workload == "Directory" {
+            directory_options()
+        } else if workload == "Trap" {
+        } else {
+            fdb.sim.trace(.Error, "BloodUnknownWorkload", ["Workload", workload])
+        }
+        w
+    }
+}
+
+/// The C layer calls this for each stage of each client, on the stage's own stack.
+@export("bfdb_sim_run")
+pub fn run(stage: i32) -> i32 {
+    provide { fdb.sim.Simulation } {
+        let workload = fdb.sim.name()
+        let s = fdb.sim.Stage.of(stage)
+        if workload == "Increment" {
+            increment(s)
+        } else if workload == "Directory" {
+            directory(s)
+        } else if workload == "Trap" {
+            trap(s)
+        } else {
+            1
+        }
+    }
+}
+
+/// `n` as a decimal string, for trace details.
+priv fn text(n: i64) -> str { "$n" }
+
+/// The message of an FDB error, for trace details.
+priv fn fdb_failure(stage: str, e: fdb.Error) -> i32 needs { fdb.Sys, fdb.sim.Host } {
+    fdb.sim.fail("BloodWorkloadError", ["Stage", stage.clone(), "Code", text(e.code.to_i64()), "Message", e.message()])
+}

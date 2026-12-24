@@ -62,6 +62,30 @@ jobs:
           nix develop -c blood run segmented.main
           nix develop -c blood run timeout.main
 
+  # The workloads of sims/ in FoundationDB's simulator (#41): a few seeds of every test file,
+  # the must-fail trap file, the same-seed check, and the workloads the compiler must refuse.
+  simulation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: sakompella
+      - name: Fetch Blood dependencies
+        run: nix develop -c blood pkg fetch
+      - name: Refused workloads
+        run: nix develop -c scripts/sim_refusal_check.sh
+      - name: Simulations
+        run: nix develop -c scripts/sim.sh 4
+      - name: Upload the failed runs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-runs
+          path: target/sim-runs
+          retention-days: 7
+
   # The client against older client libraries, each with a cluster of its release (#73). The
   # test job covers 7.4, the release of the embedded headers; 7.1 is the oldest supported.
   older-libfdb:

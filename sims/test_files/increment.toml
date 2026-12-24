@@ -1,0 +1,12 @@
+# Exactly-once increments through the retry loop, with no faults: every client adds one to a
+# shared counter `increments` times (sims/increment.blood).
+[[test]]
+testTitle = 'BloodIncrement'
+
+  [[test.workload]]
+    testName = 'External'
+    useCAPI = true
+    libraryName = 'fdb_sims'
+    libraryPath = './target/sims'
+    workloadName = 'Increment'
+    increments = 20

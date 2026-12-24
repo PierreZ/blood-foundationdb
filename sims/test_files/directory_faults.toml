@@ -1,0 +1,32 @@
+# Concurrent directory creation under faults: the prefixes stay unique and every client finds
+# the directories it created, with the prefixes it got.
+[[test]]
+testTitle = 'BloodDirectoryFaults'
+
+  [[test.workload]]
+    testName = 'External'
+    useCAPI = true
+    libraryName = 'fdb_sims'
+    libraryPath = './target/sims'
+    workloadName = 'Directory'
+    directories = 20
+
+  [[test.workload]]
+    # Introduce network partitions
+    testName = 'RandomClogging'
+    testDuration = 30.0
+    # Unclog them in reversed order
+    swizzle = 1
+
+  [[test.workload]]
+    # Reboot processes
+    testName = 'Attrition'
+    machinesToKill = 10
+    machinesToLeave = 3
+    reboot = true
+    testDuration = 30.0
+
+  [[test.workload]]
+    # Introduce specific network partitions errors between proxies and tLogs
+    testName = 'Rollback'
+    testDuration = 30.0

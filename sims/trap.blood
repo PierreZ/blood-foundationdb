@@ -1,0 +1,19 @@
+/// `Trap`: a stage that traps while the stages of the other clients are suspended in their waits.
+/// The trap must end that stage alone, reported as `BloodWorkloadTrap` (which fails the test),
+/// with no crash: each stage unwinds on its own stack, through its own copy of Blood's per-thread
+/// state (`sim/c/fdb_sim.c`). `scripts/sim.sh` runs it from `test_files/must_fail/`.
+namespace sims
+
+priv fn trap(stage: fdb.sim.Stage) -> i32 needs { fdb.sim.Host } {
+    if !(stage is .Start) { return 0 }
+    for round in 0..4 {
+        let r: Result<(), fdb.Error> = try fdb.sim.delay(fdb.sim.random_below(200).to_f64() / 1000.0)
+        if r is .Err(_) { return 1 }
+        if round == 2 && fdb.sim.client_id() == 0 {
+            let empty: Vec<u64> = []
+            let at = round + fdb.sim.client_id().to_u64()
+            return empty[at].to_i32()
+        }
+    }
+    0
+}
