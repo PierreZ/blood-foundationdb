@@ -38,7 +38,7 @@ selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
 | 7.4 | tested in CI (tests, bindingtester) | |
 | 7.3 | tested in CI (tests) | |
 | 7.2 | not tested (no cluster packaged) | `Database.get_client_status` |
-| 7.1 | tested in CI (tests) | `Database.get_client_status` |
+| 7.1 | tested in CI (tests) | `Database.get_client_status`, `Database.open_connection_string` |
 
 An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
 A cluster of another release than the library's is reached through the multi-version client
@@ -205,7 +205,8 @@ test "increments" {
 check that a transaction body is idempotent.
 
 Futures in memory are ready at once, and only the newest version is kept. Watches, the client
-status, estimated range sizes and split points fail with `unsupported_operation` (2108). The top
+status, estimated range sizes, split points and mapped ranges fail with `unsupported_operation`
+(2108). The top
 of `fdb/memory.blood` lists every difference. The client's own tests run each body on both
 layers (`fdb/database_tests.blood`), so a divergence shows up as a failing pair.
 

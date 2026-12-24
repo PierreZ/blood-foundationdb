@@ -161,6 +161,72 @@ pub fn Transaction.get_range_keys(tr: Transaction, begin: [u8], end: [u8], opts:
     tr.get_range(KeySelector.first_greater_or_equal(begin), KeySelector.first_greater_or_equal(end), opts)?
 }
 
+/// Every row whose key starts with `prefix`. `prefix` must hold a byte other than 0xff, else
+/// the read fails with `client_invalid_operation`, as in the other bindings.
+pub fn Transaction.get_range_starts_with(tr: Transaction, prefix: [u8], opts: RangeOptions) -> Vec<KeyValue> needs { Sys } fails { Error } {
+    let end = prefix_end(prefix)?
+    tr.get_range_keys(prefix, end.view_of(), opts)?
+}
+
+/// The first key after every key that starts with `prefix`: `prefix` without its trailing 0xff
+/// bytes, its last byte then incremented.
+priv fn prefix_end(prefix: [u8]) -> Vec<u8> fails { Error } {
+    fdb.tuple.strinc(prefix) catch { fdb.tuple.Error { .. } => fail Error { code: CLIENT_INVALID_OPERATION } }
+}
+
+/// One page of a mapped range read: the rows of the range from `begin` to `end`, each with the
+/// rows of the secondary range read that `mapper` makes of it, all in one request to the storage
+/// servers. `mapper` is a packed tuple whose elements are copied into the secondary key, with
+/// `"{K[i]}"` and `"{V[i]}"` standing for the i-th element of the row's key or value and a last
+/// `"{...}"` making it a range read of that prefix (see
+/// https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange). The transaction
+/// must not have written in either range. Fails with `unsupported_operation` on `Sys.Memory`.
+pub fn Transaction.get_mapped_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, mapper: [u8], opts: RangeOptions, iteration: u64) -> MappedRangeFuture needs { Sys } {
+    let raw = Sys.transaction_get_mapped_range(
+        tr.raw,
+        begin.key.view_of(),
+        begin.or_equal,
+        begin.offset,
+        end.key.view_of(),
+        end.or_equal,
+        end.offset,
+        mapper,
+        clamp_i32(opts.limit),
+        clamp_i32(opts.target_bytes),
+        opts.mode.code(),
+        clamp_i32(iteration),
+        opts.snapshot,
+        opts.reverse,
+    )
+    MappedRangeFuture { raw }
+}
+
+/// Every row of the range from `begin` to `end` with its secondary rows, page after page (see
+/// `get_mapped_range_page`).
+pub fn Transaction.get_mapped_range(tr: Transaction, begin: KeySelector, end: KeySelector, mapper: [u8], opts: RangeOptions) -> Vec<MappedKeyValue> needs { Sys } fails { Error } {
+    let out: Vec<MappedKeyValue> = []
+    let b = begin.clone()
+    let e = end.clone()
+    let iteration: u64 = 1
+    loop {
+        let want: u64 = if opts.limit == 0 { 0 } else { opts.limit - out.len() }
+        let page = tr.get_mapped_range_page(b, e, mapper, RangeOptions { limit: want, ..opts }, iteration).wait()?
+        let n = page.items.len()
+        if n > 0 {
+            let last = page.items[n - 1].key.clone()
+            if opts.reverse {
+                e = KeySelector.first_greater_or_equal(last.view_of())
+            } else {
+                b = KeySelector.first_greater_than(last.view_of())
+            }
+        }
+        out.append_move(page.items)
+        if !page.more || n == 0 || (opts.limit > 0 && out.len() >= opts.limit) { break }
+        iteration += 1
+    }
+    out
+}
+
 pub fn Transaction.get_estimated_range_size_future(tr: Transaction, begin: [u8], end: [u8]) -> I64Future needs { Sys } {
     I64Future { raw: Sys.transaction_get_estimated_range_size_bytes(tr.raw, begin, end) }
 }
@@ -183,6 +249,12 @@ pub fn Transaction.clear_range(tr: Transaction, begin: [u8], end: [u8]) needs { 
     Sys.transaction_clear_range(tr.raw, begin, end)
 }
 
+/// Clear every key that starts with `prefix`. `prefix` must hold a byte other than 0xff.
+pub fn Transaction.clear_range_starts_with(tr: Transaction, prefix: [u8]) needs { Sys } fails { Error } {
+    let end = prefix_end(prefix)?
+    tr.clear_range(prefix, end.view_of())
+}
+
 pub fn Transaction.atomic_op(tr: Transaction, key: [u8], param: [u8], op: MutationType) needs { Sys } {
     Sys.transaction_atomic_op(tr.raw, key, param, op.code())
 }
@@ -190,6 +262,16 @@ pub fn Transaction.atomic_op(tr: Transaction, key: [u8], param: [u8], op: Mutati
 pub fn Transaction.add_conflict_range(tr: Transaction, begin: [u8], end: [u8], kind: ConflictRangeType) needs { Sys } fails { Error } {
     let code: i32 = match kind { .Read => 0, .Write => 1 }
     Sys.transaction_add_conflict_range(tr.raw, begin, end, code)?
+}
+
+/// Add `key` alone to the transaction's read conflict ranges.
+pub fn Transaction.add_read_conflict_key(tr: Transaction, key: [u8]) needs { Sys } fails { Error } {
+    tr.add_conflict_range(key, key_after(key).view_of(), .Read)?
+}
+
+/// Add `key` alone to the transaction's write conflict ranges.
+pub fn Transaction.add_write_conflict_key(tr: Transaction, key: [u8]) needs { Sys } fails { Error } {
+    tr.add_conflict_range(key, key_after(key).view_of(), .Write)?
 }
 
 pub fn Transaction.watch(tr: Transaction, key: [u8]) -> UnitFuture needs { Sys } {

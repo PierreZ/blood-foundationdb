@@ -92,6 +92,9 @@
     X(fdb_transaction_watch) \
     X(fdb_transaction_on_error) \
     X(fdb_transaction_add_conflict_range) \
+    X(fdb_transaction_get_mapped_range) \
+    X(fdb_database_get_main_thread_busyness) \
+    X(fdb_get_client_version) \
     X(fdb_future_cancel) \
     X(fdb_future_destroy) \
     X(fdb_future_is_ready) \
@@ -101,12 +104,14 @@
     X(fdb_future_get_value) \
     X(fdb_future_get_key) \
     X(fdb_future_get_keyvalue_array) \
-    X(fdb_future_get_key_array)
+    X(fdb_future_get_key_array) \
+    X(fdb_future_get_mappedkeyvalue_array)
 
 // Functions that a supported libfdb_c may lack: their pointer stays NULL then.
-// fdb_database_get_client_status: 7.2 and later.
+// fdb_database_get_client_status, fdb_create_database_from_connection_string: newer than 7.1.
 #define LATE_FUNCTIONS \
-    X(fdb_database_get_client_status)
+    X(fdb_database_get_client_status) \
+    X(fdb_create_database_from_connection_string)
 
 // error_code_unsupported_operation: an op whose function this libfdb_c does not have.
 #define ERR_UNSUPPORTED_OPERATION 2108
@@ -194,6 +199,9 @@ static int load(void) {
 #define fdb_transaction_watch (*p_fdb_transaction_watch)
 #define fdb_transaction_on_error (*p_fdb_transaction_on_error)
 #define fdb_transaction_add_conflict_range (*p_fdb_transaction_add_conflict_range)
+#define fdb_transaction_get_mapped_range (*p_fdb_transaction_get_mapped_range)
+#define fdb_database_get_main_thread_busyness (*p_fdb_database_get_main_thread_busyness)
+#define fdb_get_client_version (*p_fdb_get_client_version)
 #define fdb_future_cancel (*p_fdb_future_cancel)
 #define fdb_future_destroy (*p_fdb_future_destroy)
 #define fdb_future_is_ready (*p_fdb_future_is_ready)
@@ -204,6 +212,7 @@ static int load(void) {
 #define fdb_future_get_key (*p_fdb_future_get_key)
 #define fdb_future_get_keyvalue_array (*p_fdb_future_get_keyvalue_array)
 #define fdb_future_get_key_array (*p_fdb_future_get_key_array)
+#define fdb_future_get_mappedkeyvalue_array (*p_fdb_future_get_mappedkeyvalue_array)
 
 static int as_len(size_t n) {
     return n > INT_MAX ? INT_MAX : (int)n;
@@ -1108,6 +1117,190 @@ int bfdb_future_key_array_copy(uint64_t f, uint8_t* out, size_t cap) {
         p = put_u32_le(p, (uint32_t)key.key_length);
         memcpy(p, key.key, (size_t)key.key_length);
         p += key.key_length;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rest of the C API (#84): connection strings, client version, busyness, mapped ranges
+// ---------------------------------------------------------------------------------------------
+
+// Open the database of a cluster given by its connection string (the contents of a cluster file),
+// or unsupported_operation with a libfdb_c 7.1 (a late function).
+int bfdb_create_database_from_connection_string(const uint8_t* cs, size_t cs_len, uint64_t* out_db) {
+    *out_db = 0;
+    if (p_fdb_create_database_from_connection_string == NULL) {
+        return ERR_UNSUPPORTED_OPERATION;
+    }
+    if (memchr(cs, 0, cs_len) != NULL) {
+        return ERR_CLIENT_INVALID_OPERATION;
+    }
+    char* buf = malloc(cs_len + 1);
+    struct bfdb_database* h = malloc(sizeof *h);
+    if (buf == NULL || h == NULL) {
+        free(buf);
+        free(h);
+        return ERR_INTERNAL;
+    }
+    memcpy(buf, cs, cs_len);
+    buf[cs_len] = 0;
+    FDBDatabase* db = NULL;
+    int err = p_fdb_create_database_from_connection_string(buf, &db);
+    free(buf);
+    if (err != 0) {
+        free(h);
+        return err;
+    }
+    // A reference-counted handle, like bfdb_create_database's.
+    h->db = db;
+    atomic_init(&h->refs, 1);
+    *out_db = HANDLE(h);
+    return 0;
+}
+
+// How busy the client's network thread is, from 0 (idle) to 1 (saturated), as the bits of a
+// double.
+uint64_t bfdb_database_get_main_thread_busyness(uint64_t db) {
+    double busy = fdb_database_get_main_thread_busyness(AS_DB(db));
+    uint64_t bits;
+    memcpy(&bits, &busy, sizeof bits);
+    return bits;
+}
+
+// Copy the version string of the loaded libfdb_c into `out` (up to `cap` bytes) and return its
+// length, or 0 when the library cannot be loaded.
+size_t bfdb_get_client_version(uint8_t* out, size_t cap) {
+    if (load() != 0) {
+        return 0;
+    }
+    const char* v = fdb_get_client_version();
+    size_t n = v == NULL ? 0 : strlen(v);
+    memcpy(out, v, n < cap ? n : cap);
+    return n;
+}
+
+uint64_t bfdb_transaction_get_mapped_range(uint64_t tr,
+                                           const uint8_t* begin,
+                                           size_t begin_len,
+                                           int begin_or_equal,
+                                           int begin_offset,
+                                           const uint8_t* end,
+                                           size_t end_len,
+                                           int end_or_equal,
+                                           int end_offset,
+                                           const uint8_t* mapper,
+                                           size_t mapper_len,
+                                           int limit,
+                                           int target_bytes,
+                                           int mode,
+                                           int iteration,
+                                           int snapshot,
+                                           int reverse) {
+    return HANDLE(fdb_transaction_get_mapped_range(AS_TR(tr),
+                                                   begin,
+                                                   as_len(begin_len),
+                                                   begin_or_equal,
+                                                   begin_offset,
+                                                   end,
+                                                   as_len(end_len),
+                                                   end_or_equal,
+                                                   end_offset,
+                                                   mapper,
+                                                   as_len(mapper_len),
+                                                   limit,
+                                                   target_bytes,
+                                                   (FDBStreamingMode)mode,
+                                                   iteration,
+                                                   snapshot,
+                                                   reverse));
+}
+
+// Elements of the arrays libfdb_c hands out are copied out with memcpy: they are not always
+// aligned for their structs.
+static FDBMappedKeyValue mapped_at(const FDBMappedKeyValue* kvs, int i) {
+    FDBMappedKeyValue m;
+    memcpy(&m, (const unsigned char*)kvs + (size_t)i * sizeof m, sizeof m);
+    return m;
+}
+
+static FDBKeyValue mapped_row_at(const FDBKeyValue* rows, int i) {
+    FDBKeyValue row;
+    memcpy(&row, (const unsigned char*)rows + (size_t)i * sizeof row, sizeof row);
+    return row;
+}
+
+// The size of one mapped row in the encoding of bfdb_future_mapped_copy.
+static size_t mapped_size(FDBMappedKeyValue m) {
+    size_t n = 8 + (size_t)m.key.key_length + (size_t)m.value.key_length;
+    n += 2 * 9 + (size_t)m.getRange.begin.key.key_length + (size_t)m.getRange.end.key.key_length;
+    n += 4;
+    for (int j = 0; j < m.getRange.m_size; j++) {
+        FDBKeyValue row = mapped_row_at(m.getRange.data, j);
+        n += 8 + (size_t)row.key_length + (size_t)row.value_length;
+    }
+    return n;
+}
+
+// The mapped array of a ready get_mapped_range: its count, whether more rows remain, and the
+// size of its encoding by bfdb_future_mapped_copy.
+int bfdb_future_mapped_size(uint64_t f, int* out_count, int* out_more, size_t* out_bytes) {
+    const FDBMappedKeyValue* kvs = NULL;
+    int count = 0;
+    fdb_bool_t more = 0;
+    int err = fdb_future_get_mappedkeyvalue_array(AS_F(f), &kvs, &count, &more);
+    size_t bytes = 0;
+    if (!err) {
+        for (int i = 0; i < count; i++) {
+            bytes += mapped_size(mapped_at(kvs, i));
+        }
+    }
+    *out_count = count;
+    *out_more = more;
+    *out_bytes = bytes;
+    return err;
+}
+
+static uint8_t* put_bytes(uint8_t* p, const uint8_t* b, int len) {
+    p = put_u32_le(p, (uint32_t)len);
+    memcpy(p, b, (size_t)len);
+    return p + len;
+}
+
+static uint8_t* put_selector(uint8_t* p, FDBKeySelector sel) {
+    p = put_bytes(p, sel.key.key, sel.key.key_length);
+    *p++ = sel.orEqual ? 1 : 0;
+    return put_u32_le(p, (uint32_t)sel.offset);
+}
+
+// Encode the mapped array as, for each row: key and value (u32 LE length, bytes), the begin and
+// end selectors of its secondary read (u32 LE length, key, u8 or_equal, i32 LE offset), the
+// number of rows it read (u32 LE), and those rows (as bfdb_future_kv_copy). `cap` must be at
+// least the size bfdb_future_mapped_size gave.
+int bfdb_future_mapped_copy(uint64_t f, uint8_t* out, size_t cap) {
+    const FDBMappedKeyValue* kvs = NULL;
+    int count = 0;
+    fdb_bool_t more = 0;
+    int err = fdb_future_get_mappedkeyvalue_array(AS_F(f), &kvs, &count, &more);
+    if (err) {
+        return err;
+    }
+    uint8_t* p = out;
+    uint8_t* end = out + cap;
+    for (int i = 0; i < count; i++) {
+        FDBMappedKeyValue m = mapped_at(kvs, i);
+        if ((size_t)(end - p) < mapped_size(m)) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        p = put_bytes(p, m.key.key, m.key.key_length);
+        p = put_bytes(p, m.value.key, m.value.key_length);
+        p = put_selector(p, m.getRange.begin);
+        p = put_selector(p, m.getRange.end);
+        p = put_u32_le(p, (uint32_t)m.getRange.m_size);
+        for (int j = 0; j < m.getRange.m_size; j++) {
+            FDBKeyValue row = mapped_row_at(m.getRange.data, j);
+            p = put_bytes(p, row.key, row.key_length);
+            p = put_bytes(p, row.value, row.value_length);
+        }
     }
     return 0;
 }

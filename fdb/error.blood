@@ -30,6 +30,8 @@ pub const API_VERSION_ALREADY_SET: i32 = 2201
 pub const API_VERSION_NOT_SUPPORTED: i32 = 2203
 /// An operation this libfdb_c (or `Sys.Memory`) does not have.
 pub const UNSUPPORTED_OPERATION: i32 = 2108
+/// libfdb_c cannot be loaded, or lacks a function every supported version has.
+pub const API_FUNCTION_MISSING: i32 = 2204
 /// A boot after `stop`.
 pub const NETWORK_CANNOT_BE_RESTARTED: i32 = 2025
 /// A boot with network options once the network is set up (`boot_with`).

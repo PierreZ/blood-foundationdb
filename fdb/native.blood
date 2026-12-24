@@ -20,6 +20,9 @@ pub shareable extern service Native {
     priv fn database_set_option(db: u64, option: i32, value: [u8]) -> i32 = "bfdb_database_set_option";
     priv fn database_get_client_status(db: u64, mut out_f: u64) -> i32 = "bfdb_database_get_client_status";
     priv fn database_create_transaction(db: u64, mut out_tr: u64) -> i32 = "bfdb_database_create_transaction";
+    priv fn create_database_from_connection_string(cs: [u8], mut out_db: u64) -> i32 = "bfdb_create_database_from_connection_string";
+    priv fn database_get_main_thread_busyness(db: u64) -> u64 = "bfdb_database_get_main_thread_busyness";
+    priv fn get_client_version(mut out: [u8]) -> u64 = "bfdb_get_client_version";
 
     priv fn transaction_destroy(tr: u64) = "bfdb_transaction_destroy";
     priv fn transaction_reset(tr: u64) = "bfdb_transaction_reset";
@@ -57,6 +60,22 @@ pub shareable extern service Native {
     priv fn transaction_watch(tr: u64, key: [u8]) -> u64 = "bfdb_transaction_watch";
     priv fn transaction_on_error(tr: u64, code: i32) -> u64 = "bfdb_transaction_on_error";
     priv fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) -> i32 = "bfdb_transaction_add_conflict_range";
+    priv fn transaction_get_mapped_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: i32,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: i32,
+        end_offset: i32,
+        mapper: [u8],
+        limit: i32,
+        target_bytes: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: i32,
+        reverse: i32,
+    ) -> u64 = "bfdb_transaction_get_mapped_range";
 
     priv fn future_destroy(f: u64) = "bfdb_future_destroy";
     priv fn future_cancel(f: u64) = "bfdb_future_cancel";
@@ -74,4 +93,6 @@ pub shareable extern service Native {
     priv fn future_kv_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_kv_copy";
     priv fn future_key_array_size(f: u64, mut out_count: i32, mut out_bytes: u64) -> i32 = "bfdb_future_key_array_size";
     priv fn future_key_array_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_key_array_copy";
+    priv fn future_mapped_size(f: u64, mut out_count: i32, mut out_more: i32, mut out_bytes: u64) -> i32 = "bfdb_future_mapped_size";
+    priv fn future_mapped_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_mapped_copy";
 }
