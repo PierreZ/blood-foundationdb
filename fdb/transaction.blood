@@ -195,7 +195,7 @@ priv fn prefix_end(prefix: [u8]) -> Vec<u8> fails { Error } {
 /// `"{...}"` making it a range read of that prefix (see
 /// https://github.com/apple/foundationdb/wiki/Everything-about-GetMappedRange). The transaction
 /// must not have written in either range. Fails with `unsupported_operation` on `Sys.Memory`.
-pub fn Transaction.get_mapped_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, mapper: [u8], opts: RangeOptions, iteration: u64) -> MappedRangeFuture needs { Sys } {
+pub fn Transaction.get_mapped_range_page(tr: Transaction, begin: KeySelector, end: KeySelector, mapper: [u8], opts: RangeOptions, iteration: Iteration) -> MappedRangeFuture needs { Sys } {
     let raw = Sys.transaction_get_mapped_range(
         tr.raw,
         begin.key.view_of(),
@@ -205,10 +205,11 @@ pub fn Transaction.get_mapped_range_page(tr: Transaction, begin: KeySelector, en
         end.or_equal,
         end.offset,
         mapper,
-        clamp_i32(opts.limit),
-        clamp_i32(opts.target_bytes),
+        opts.limit.to_i32(),
+        opts.target_bytes.to_i32(),
         opts.mode.code(),
-        clamp_i32(iteration),
+        // Every page from 10 on has the size of page 10, so the cap changes nothing.
+        if iteration > 10 { 10 } else { iteration.to_i32() },
         opts.snapshot,
         opts.reverse,
     )
@@ -221,9 +222,10 @@ pub fn Transaction.get_mapped_range(tr: Transaction, begin: KeySelector, end: Ke
     let out: Vec<MappedKeyValue> = []
     let b = begin.clone()
     let e = end.clone()
-    let iteration: u64 = 1
+    let iteration: Iteration = 1
     loop {
-        let want: u64 = if opts.limit == 0 { 0 } else { opts.limit - out.len() }
+        // The loop ends once `limit` rows are in, so this is at most `limit` and never traps.
+        let want: RangeLimit = if opts.limit == 0 { 0 } else { RangeLimit(opts.limit - out.len()) }
         let page = tr.get_mapped_range_page(b, e, mapper, RangeOptions { limit: want, ..opts }, iteration).wait()?
         let n = page.items.len()
         if n > 0 {
@@ -236,7 +238,7 @@ pub fn Transaction.get_mapped_range(tr: Transaction, begin: KeySelector, end: Ke
         }
         out.append_move(page.items)
         if !page.more || n == 0 || (opts.limit > 0 && out.len() >= opts.limit) { break }
-        iteration += 1
+        iteration = Iteration(iteration + 1)
     }
     out
 }
