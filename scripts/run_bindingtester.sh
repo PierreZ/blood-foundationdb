@@ -16,12 +16,11 @@
 # its arguments to scripts/bisect_bindingtester.sh.
 #
 # Environment:
-#   BINDINGTESTER_TESTS  The tests of a round, separated by spaces (default: "tuple api
-#                        api_concurrent tuple_older api_older"). Known: tuple, api,
-#                        api_concurrent, tuple_older, api_older (tuple and api at an older API
-#                        version the seed picks, #73), directory, directory_snapshot,
-#                        directory_hca. The directory tests need the directory
-#                        instructions of the tester (#26).
+#   BINDINGTESTER_TESTS  The tests of a round, separated by spaces (default: all of them:
+#                        "tuple api api_concurrent tuple_older api_older directory
+#                        directory_snapshot directory_concurrent directory_hca"). tuple_older and
+#                        api_older run tuple and api at an older API version the seed picks
+#                        (#73).
 #   BINDINGTESTER_SEED   Base seed. When set, iteration i, test k of a round uses seed
 #                        BINDINGTESTER_SEED + 10 * i + k, so the run is reproducible
 #                        (concurrent tests still depend on scheduling). Parallel jobs give
@@ -49,7 +48,7 @@ if [ ! -x "$root/target/bt-venv/bin/python" ] || [ ! -d "$fdb_dir/bindings/bindi
   echo "run scripts/setup_bindingtester.sh first" >&2
   exit 1
 fi
-read -r -a tests <<< "${BINDINGTESTER_TESTS:-tuple api api_concurrent tuple_older api_older}"
+read -r -a tests <<< "${BINDINGTESTER_TESTS:-tuple api api_concurrent tuple_older api_older directory directory_snapshot directory_concurrent directory_hca}"
 max_failures=${BINDINGTESTER_MAX_FAILURES:-10}
 trace=""
 if [ -n "${BINDINGTESTER_TRACE:-}" ]; then
@@ -146,6 +145,8 @@ round_test() {
     api_concurrent) run_test --num-ops "$ops" --api-version $api --test-name api --concurrency "$machines" --seed "$seed" ;;
     directory) run_test --num-ops "$ops" --api-version $api --test-name directory --no-directory-snapshot-ops --compare python --seed "$seed" ;;
     directory_snapshot) run_test --num-ops "$ops" --api-version $api --test-name directory --compare python --seed "$seed" ;;
+    # Several machines on the same directories: no comparison, the run checks that each one ends.
+    directory_concurrent) run_test --num-ops "$ops" --api-version $api --test-name directory --concurrency "$machines" --seed "$seed" ;;
     # Database-level directory operations must retry the conflicts of the other machines.
     directory_hca) run_test --num-ops $((ops / 10)) --api-version $api --test-name directory_hca --concurrency "$hca_machines" --seed "$seed" ;;
   esac
@@ -153,7 +154,7 @@ round_test() {
 
 for name in "${tests[@]}"; do
   case "$name" in
-    tuple | api | api_concurrent | tuple_older | api_older | directory | directory_snapshot | directory_hca) ;;
+    tuple | api | api_concurrent | tuple_older | api_older | directory | directory_snapshot | directory_concurrent | directory_hca) ;;
     *)
       echo "unknown test '$name' in BINDINGTESTER_TESTS" >&2
       exit 2

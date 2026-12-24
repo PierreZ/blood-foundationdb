@@ -1,0 +1,81 @@
+namespace fdb.directory
+
+// Snapshot reads of the directory layer (`open_snapshot`, `exists_snapshot`, `list_snapshot`).
+// Each test runs against the in-memory FoundationDB and against the cluster.
+
+/// Fail with `.InvalidMetadata`, after printing `what`, unless `ok`.
+priv fn expect_that(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidMetadata
+    }
+}
+
+priv fn lift(r: Result<(), fdb.Error>) fails { Error } {
+    if r is .Err(e) { fail .Fdb(e) }
+}
+
+/// Read the directories of `dl` in `tr`, with snapshot reads or not, and check what they hold.
+priv fn read_directories(dl: DirectoryLayer, tr: fdb.Transaction, snapshot: bool) needs { fdb.Sys, std.sys.Random } fails { Error } {
+    if snapshot {
+        let d = dl.open_snapshot(tr, ["a", "b"], [])?
+        expect_that(d.path() == ["a", "b"], "open_snapshot opens a/b")?
+        expect_that(dl.exists_snapshot(tr, ["a", "b"])?, "a/b exists")?
+        expect_that(!dl.exists_snapshot(tr, ["a", "nope"])?, "a/nope does not exist")?
+        expect_that(dl.list_snapshot(tr, ["a"])? == ["b"], "a lists b")?
+        let inner = dl.open_snapshot(tr, ["p", "x"], [])?
+        expect_that(inner.path() == ["p", "x"], "open_snapshot goes through the partition")?
+        expect_that(dl.list_snapshot(tr, ["p"])? == ["x"], "the partition lists x")?
+        let a = dl.open_snapshot(tr, ["a"], [])?
+        expect_that(a.list_snapshot(tr, [])? == ["b"], "a directory lists itself")?
+        expect_that(a.exists_snapshot(tr, ["b"])?, "a directory sees its child")?
+        let p = dl.open_snapshot(tr, ["p"], [])?
+        expect_that(p.exists_snapshot(tr, [])?, "a partition sees itself")?
+        expect_that(p.open_snapshot(tr, ["x"], [])?.path() == ["p", "x"], "a partition opens its child")?
+    } else {
+        let d = dl.open(tr, ["a", "b"], [])?
+        expect_that(d.path() == ["a", "b"], "open opens a/b")?
+        expect_that(dl.list(tr, ["a"])? == ["b"], "a lists b")?
+    }
+}
+
+/// A transaction reads the directories, another one removes `a/b` and commits, then the first
+/// one writes and commits: it conflicts only when its reads were not snapshot reads.
+priv fn snapshot_conflicts(snapshot: bool) needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    defer db.close()
+    let (base, dl) = fresh_layer(db, if snapshot { "snapshot-reads" } else { "conflicting-reads" }) catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+    let _ = dl.create_db(db, ["a", "b"], [])?
+    let _ = dl.create_db(db, ["p"], std.bytes.of_str("partition").view_of())?
+    let _ = dl.create_db(db, ["p", "x"], [])?
+
+    let tr = lift_tr(db)?
+    defer tr.close()
+    read_directories(dl, tr, snapshot)?
+    dl.remove_db(db, ["a", "b"])?
+    tr.set(base.pack([fdb.tuple.Element.str("written")]).view_of(), [])
+    let committed: Result<(), fdb.Error> = try tr.commit()
+    if snapshot {
+        lift(committed)?
+    } else {
+        let conflicted = match committed { .Err(e) => e.code == fdb.NOT_COMMITTED, .Ok(_) => false }
+        expect_that(conflicted, "the commit conflicts with the removal")?
+    }
+}
+
+priv fn lift_tr(db: fdb.Database) -> fdb.Transaction needs { fdb.Sys } fails { Error } {
+    db.create_transaction() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+test "snapshot reads of directories add no read conflicts (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { snapshot_conflicts(true)? }
+}
+test "snapshot reads of directories add no read conflicts (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { snapshot_conflicts(true)? }
+}
+test "plain reads of directories conflict (memory)" {
+    provide { fdb.Sys.Memory, std.sys.Random.Live } { snapshot_conflicts(false)? }
+}
+test "plain reads of directories conflict (cluster)" {
+    provide { fdb.Cluster, std.sys.Random.Live } { snapshot_conflicts(false)? }
+}

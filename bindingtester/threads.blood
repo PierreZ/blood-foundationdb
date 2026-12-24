@@ -51,7 +51,7 @@ priv fn Machines.close(move ms: Machines) needs { fdb.Sys } {
 
 /// Run the machine of `prefix`, and every machine it starts, until all of them are done. Fails
 /// with what the first machine to fail reported.
-pub fn run_machines(db: fdb.Database, prefix: [u8]) needs { fdb.Sys, std.tasks.Tasks } fails { Fatal } {
+pub fn run_machines(db: fdb.Database, prefix: [u8]) needs { fdb.Sys, std.sys.Random, std.tasks.Tasks } fails { Fatal } {
     let ms = Machines.new()
     defer ms.close()
     let first = prefix.to_vec()
@@ -88,7 +88,7 @@ pub fn Machines.renew_tr(ms: Machines, db: fdb.Database, name: [u8]) needs { fdb
 
 /// One worker: wait for all of them to start, then run queued machines until none is left.
 /// Worker 0 queues the first machine.
-priv fn worker(i: u64, db: fdb.Database, ms: Machines, first: [u8]) needs { fdb.Sys } {
+priv fn worker(i: u64, db: fdb.Database, ms: Machines, first: [u8]) needs { fdb.Sys, std.sys.Random } {
     ms.started.count_down()
     if i == 0 {
         ms.started.wait()
