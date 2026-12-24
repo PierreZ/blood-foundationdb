@@ -18,8 +18,13 @@ if [ ! -f "$cluster" ]; then
   fresh=1
 fi
 
+# setsid keeps fdbserver out of the caller's session; macOS has no setsid, nohup alone does.
+detach=(nohup)
+if command -v setsid >/dev/null 2>&1; then
+  detach=(setsid nohup)
+fi
 if ! fdbcli -C "$cluster" --exec status --timeout 3 >/dev/null 2>&1; then
-  setsid nohup fdbserver -p "127.0.0.1:$port" -C "$cluster" -d "$dir/data" -L "$dir/logs" \
+  "${detach[@]}" fdbserver -p "127.0.0.1:$port" -C "$cluster" -d "$dir/data" -L "$dir/logs" \
     > "$dir/fdbserver.out" 2>&1 < /dev/null &
 fi
 
