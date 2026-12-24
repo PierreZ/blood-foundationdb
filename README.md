@@ -168,8 +168,8 @@ The client is checked against FoundationDB's
 runs random instruction streams through the Blood tester (`bindingtester/`) and compares the
 results with the Python bindings. A round runs every test of the harness: `tuple`, `api` (alone
 and with up to ten machines at once; both also at an older API version), `directory` (with and
-without the snapshot variants of its reads) and `directory_hca` (up to ten machines creating
-directories at once). With the cluster running:
+without the snapshot variants of its reads, and with up to ten machines at once) and
+`directory_hca` (up to ten machines creating directories at once). With the cluster running:
 
 ```sh
 scripts/setup_bindingtester.sh   # builds the tester, pins the harness, makes a Python venv
