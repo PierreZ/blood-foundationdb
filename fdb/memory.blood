@@ -598,15 +598,22 @@ priv fn mem_range(
     .Range(RangePage { items, more })
 }
 
+/// What a storage server adds to a row's key and value lengths when it counts a page's bytes:
+/// `sizeof(KeyValueRef)`, 24 bytes since flow packs `StringRef` to 4 (`storageserver.cpp`,
+/// `readRange`). The client's own `GetRangeLimits`
+/// counts 8 instead, but only for what it asks of the next storage server, when a page spans
+/// shards.
+priv const ROW_OVERHEAD_BYTES: i64 = 24
+
 /// How many of `rows` a page with a byte target of `target_bytes` returns (0: no target): like
-/// the cluster's `GetRangeLimits`, a row costs its key and value lengths plus 8, and the page
-/// ends with the row whose cost reaches the target.
+/// a storage server, a row costs its key and value lengths plus 24 (`sizeof(KeyValueRef)`), and
+/// the page ends with the row whose cost reaches the target.
 priv fn rows_within_bytes(rows: Vec<(Vec<u8>, Vec<u8>)>, target_bytes: i32) -> u64 {
     if target_bytes <= 0 { return std.u64.MAX }
     let left: i64 = target_bytes.to_i64()
     let n: u64 = 0
     while n < rows.len() && left > 0 {
-        left -= rows[n].0.len().to_i64() + rows[n].1.len().to_i64() + 8
+        left -= rows[n].0.len().to_i64() + rows[n].1.len().to_i64() + ROW_OVERHEAD_BYTES
         n += 1
     }
     n
