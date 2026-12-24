@@ -81,6 +81,7 @@
     X(fdb_transaction_get_range) \
     X(fdb_transaction_get_estimated_range_size_bytes) \
     X(fdb_transaction_get_range_split_points) \
+    X(fdb_transaction_get_addresses_for_key) \
     X(fdb_transaction_set) \
     X(fdb_transaction_clear) \
     X(fdb_transaction_clear_range) \
@@ -105,6 +106,7 @@
     X(fdb_future_get_key) \
     X(fdb_future_get_keyvalue_array) \
     X(fdb_future_get_key_array) \
+    X(fdb_future_get_string_array) \
     X(fdb_future_get_mappedkeyvalue_array)
 
 // Functions that a supported libfdb_c may lack: their pointer stays NULL then.
@@ -188,6 +190,7 @@ static int load(void) {
 #define fdb_transaction_get_range (*p_fdb_transaction_get_range)
 #define fdb_transaction_get_estimated_range_size_bytes (*p_fdb_transaction_get_estimated_range_size_bytes)
 #define fdb_transaction_get_range_split_points (*p_fdb_transaction_get_range_split_points)
+#define fdb_transaction_get_addresses_for_key (*p_fdb_transaction_get_addresses_for_key)
 #define fdb_transaction_set (*p_fdb_transaction_set)
 #define fdb_transaction_clear (*p_fdb_transaction_clear)
 #define fdb_transaction_clear_range (*p_fdb_transaction_clear_range)
@@ -212,6 +215,7 @@ static int load(void) {
 #define fdb_future_get_key (*p_fdb_future_get_key)
 #define fdb_future_get_keyvalue_array (*p_fdb_future_get_keyvalue_array)
 #define fdb_future_get_key_array (*p_fdb_future_get_key_array)
+#define fdb_future_get_string_array (*p_fdb_future_get_string_array)
 #define fdb_future_get_mappedkeyvalue_array (*p_fdb_future_get_mappedkeyvalue_array)
 
 static int as_len(size_t n) {
@@ -1117,6 +1121,57 @@ int bfdb_future_key_array_copy(uint64_t f, uint8_t* out, size_t cap) {
         p = put_u32_le(p, (uint32_t)key.key_length);
         memcpy(p, key.key, (size_t)key.key_length);
         p += key.key_length;
+    }
+    return 0;
+}
+
+// The addresses of the storage servers that hold a key (the locality API, #78).
+uint64_t bfdb_transaction_get_addresses_for_key(uint64_t tr, const uint8_t* key, size_t key_len) {
+    return HANDLE(fdb_transaction_get_addresses_for_key(AS_TR(tr), key, as_len(key_len)));
+}
+
+// The array of C strings can be misaligned too (UBSan), like the arrays above.
+static const char* str_at(const char** strings, int i) {
+    const char* str;
+    memcpy(&str, (const unsigned char*)strings + (size_t)i * sizeof str, sizeof str);
+    return str;
+}
+
+// The string array of a ready future: its count and the size of its encoding by
+// bfdb_future_string_array_copy (u32 LE length then the string, for each string).
+int bfdb_future_string_array_size(uint64_t f, int* out_count, size_t* out_bytes) {
+    const char** strings = NULL;
+    int count = 0;
+    int err = fdb_future_get_string_array(AS_F(f), &strings, &count);
+    size_t bytes = 0;
+    if (!err) {
+        for (int i = 0; i < count; i++) {
+            bytes += 4 + strlen(str_at(strings, i));
+        }
+    }
+    *out_count = count;
+    *out_bytes = bytes;
+    return err;
+}
+
+int bfdb_future_string_array_copy(uint64_t f, uint8_t* out, size_t cap) {
+    const char** strings = NULL;
+    int count = 0;
+    int err = fdb_future_get_string_array(AS_F(f), &strings, &count);
+    if (err) {
+        return err;
+    }
+    uint8_t* p = out;
+    uint8_t* end = out + cap;
+    for (int i = 0; i < count; i++) {
+        const char* str = str_at(strings, i);
+        size_t len = strlen(str);
+        if ((size_t)(end - p) < 4 + len) {
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        p = put_u32_le(p, (uint32_t)len);
+        memcpy(p, str, len);
+        p += len;
     }
     return 0;
 }

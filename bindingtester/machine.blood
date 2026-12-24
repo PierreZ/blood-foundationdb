@@ -188,7 +188,7 @@ priv fn data_op(mut m: Machine, idx: u64, n: str, t: [fdb.tuple.Element]) -> boo
         let top = m.stack.items[len - 1].clone()
         m.stack.items.push(top)
     } else if n == "EMPTY_STACK" {
-        m.stack.items.clear()
+        m.stack.clear()
     } else if n == "SWAP" {
         let depth = m.stack.pop_count()?
         let len = m.stack.items.len()
@@ -263,14 +263,15 @@ priv fn tuple_op(mut m: Machine, idx: u64, n: str) -> bool needs { fdb.Sys } fai
         m.stack.push_bytes(idx, e.view_of())
     } else if n == "TUPLE_SORT" {
         let count = m.stack.pop_count()?
-        let packed: Vec<Vec<u8>> = []
+        let tuples: Vec<Vec<fdb.tuple.Element>> = []
         for _ in 0..count {
             let b = m.stack.pop_bytes()?
-            // Sorting the encodings sorts the tuples: the encoding preserves order.
-            packed.push(fdb.tuple.pack(unpack_or_fatal(b.view_of())?.view_of()))
+            tuples.push(unpack_or_fatal(b.view_of())?)
         }
-        packed.sort_by { a, b => compare_bytes(a.view_of(), b.view_of()) }
-        for p in packed { m.stack.push_bytes(idx, p.view_of()) }
+        // The spec asks for the binding's own comparison, not the order of the encodings, so
+        // that a wrong `fdb.tuple.compare` shows up against Python (#78).
+        tuples.sort_by { a, b => fdb.tuple.compare(a.view_of(), b.view_of()) }
+        for t in tuples { m.stack.push_bytes(idx, fdb.tuple.pack(t.view_of()).view_of()) }
     } else if n == "ENCODE_FLOAT" {
         let b = m.stack.pop_bytes()?
         if b.len() != 4 { fail Fatal { msg: "ENCODE_FLOAT needs 4 bytes" } }
@@ -489,14 +490,20 @@ priv fn database_op(db: fdb.Database, mut m: Machine, idx: u64, n: str) needs { 
 /// Instructions on the current transaction.
 priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, snapshot: bool) needs { fdb.Sys } fails { fdb.Error, Fatal } {
     if pop_read(mut m, n, snapshot)? is .Some(r) {
-        do_read(tr, mut m, idx, r, snapshot)?
+        // A GET is waited for when its item is popped, like in the Python tester; GET_KEY and
+        // the range reads are not futures there either.
+        if r is .Get(_) {
+            let .Get(key) = r else { return }
+            m.stack.push_pending(idx, .Value(tr.get_future(key.view_of(), snapshot)))
+        } else {
+            do_read(tr, mut m, idx, r, snapshot)?
+        }
         return
     }
     if do_write(tr, mut m, n)? { return }
     if n == "ON_ERROR" {
         let code = m.stack.pop_int()?
-        tr.on_error(fdb.Error { code: code.to_i32() })?
-        m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT)
+        m.stack.push_pending(idx, .Unit(tr.on_error_future(fdb.Error { code: code.to_i32() })))
     } else if n == "GET_READ_VERSION" {
         m.last_version = tr.get_read_version()?
         m.stack.push_str_bytes(idx, "GOT_READ_VERSION")
@@ -529,8 +536,7 @@ priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, sn
     } else if n == "DISABLE_WRITE_CONFLICT" {
         tr.set_option(fdb.TR_OPTION_NEXT_WRITE_NO_WRITE_CONFLICT_RANGE, [])?
     } else if n == "COMMIT" {
-        tr.commit()?
-        m.stack.push_str_bytes(idx, RESULT_NOT_PRESENT)
+        m.stack.push_pending(idx, .Commit(tr.commit_future()))
     } else if n == "RESET" {
         tr.reset()
     } else if n == "CANCEL" {
@@ -540,7 +546,7 @@ priv fn transaction_op(tr: fdb.Transaction, mut m: Machine, idx: u64, n: str, sn
         m.stack.push_str_bytes(idx, "GOT_COMMITTED_VERSION")
     } else if n == "GET_VERSIONSTAMP" {
         // Known only once the transaction commits: the item waits for it when popped.
-        m.stack.push_pending(idx, move tr.get_versionstamp())
+        m.stack.push_pending(idx, .Key(tr.get_versionstamp()))
     } else if n == "GET_APPROXIMATE_SIZE" {
         let _ = tr.get_approximate_size_future().wait()?
         m.stack.push_str_bytes(idx, "GOT_APPROXIMATE_SIZE")

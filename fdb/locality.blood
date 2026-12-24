@@ -1,0 +1,100 @@
+/// Where keys live in the cluster: the locality API of the other bindings (`fdb.locality` in
+/// Python, `LocalityUtil` in Java, `locality` in Go).
+namespace fdb
+
+/// The shard map: `\xff/keyServers/<first key of a shard>`.
+priv fn key_servers_prefix() -> Vec<u8> {
+    concat([0xffu8], std.bytes.of_str("/keyServers/").view_of())
+}
+
+/// A future of a list of strings (the addresses of a key).
+pub linear struct StringArrayFuture { priv raw: u64 }
+
+/// Wait until `f` is ready: the strings.
+pub fn StringArrayFuture.wait(move f: StringArrayFuture) -> Vec<str> needs { Sys } fails { Error } {
+    let StringArrayFuture { raw } = f
+    Sys.wait_string_array(raw)?
+}
+
+/// Whether `f` is ready, without blocking.
+pub fn StringArrayFuture.is_ready(f: StringArrayFuture) -> bool needs { Sys } {
+    Sys.future_is_ready(f.raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn StringArrayFuture.cancel(move f: StringArrayFuture) needs { Sys } {
+    let StringArrayFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// The network addresses (`ip:port`, with `:tls` for a TLS address) of the storage servers that
+/// hold `key`. A memory database fails with `unsupported_operation` (2108).
+pub fn Transaction.get_addresses_for_key_future(tr: Transaction, key: [u8]) -> StringArrayFuture needs { Sys } {
+    StringArrayFuture { raw: Sys.transaction_get_addresses_for_key(tr.raw, key) }
+}
+
+/// `get_addresses_for_key_future`, waited for.
+pub fn Transaction.get_addresses_for_key(tr: Transaction, key: [u8]) -> Vec<str> needs { Sys } fails { Error } {
+    tr.get_addresses_for_key_future(key).wait()?
+}
+
+/// The keys from `begin` (included) to `end` (excluded) where a shard of the cluster starts, in
+/// order: each key is the first key of a range that one team of storage servers holds.
+///
+/// As in the other bindings, the result is not transactional: the shard map is read page by
+/// page, and a `transaction_too_old` after some progress goes on with a new transaction, so a
+/// shard that moves during the read can be seen twice or not at all. Other errors go through
+/// `on_error`.
+pub fn Database.get_boundary_keys(db: Database, begin: [u8], end: [u8]) -> Vec<Vec<u8>> needs { Sys } fails { Error } {
+    let prefix = key_servers_prefix()
+    let out: Vec<Vec<u8>> = []
+    let from = begin.to_vec()
+    let tr = db.create_transaction()?
+    defer tr.close()
+    while std.bytes.cmp(from.view_of(), end) is .Less {
+        let start = from.clone()
+        let r: Result<(), Error> = try read_boundaries(tr, prefix.view_of(), mut from, end, mut out)
+        match r {
+            .Ok(_) => {},
+            .Err(e) => {
+                // Some keys are in: go on from there with a new read version, as the other
+                // bindings do.
+                if e.code == TRANSACTION_TOO_OLD && std.bytes.cmp(from.view_of(), start.view_of()) != .Equal {
+                    tr.reset()
+                } else {
+                    tr.on_error(e)?
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Read the shard map from `from` to `end` on `tr`, adding each boundary to `out` and moving
+/// `from` past it, so that a failure leaves `from` where the next attempt starts.
+priv fn read_boundaries(tr: Transaction, prefix: [u8], mut from: Vec<u8>, end: [u8], mut out: Vec<Vec<u8>>) needs { Sys } fails { Error } {
+    tr.set_option(TR_OPTION_READ_SYSTEM_KEYS, [])?
+    tr.set_option(TR_OPTION_LOCK_AWARE, [])?
+    let stop = concat(prefix, end)
+    let iteration: Iteration = 1
+    loop {
+        let b = KeySelector.first_greater_or_equal(concat(prefix, from.view_of()).view_of())
+        let e = KeySelector.first_greater_or_equal(stop.view_of())
+        let page = tr.get_range_page(b, e, RangeOptions { snapshot: true }, iteration).wait()?
+        for kv in page.items {
+            let key = kv.key.view_of()[prefix.len()..kv.key.len()].to_vec()
+            from = key.clone()
+            from.push(0u8)
+            out.push(key)
+        }
+        if !page.more { break }
+        iteration = Iteration(iteration + 1)
+    }
+    from = end.to_vec()
+}
+
+priv fn concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let v = a.to_vec()
+    for x in b { v.push(x) }
+    v
+}

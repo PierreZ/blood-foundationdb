@@ -49,6 +49,7 @@ pub shareable extern service Native {
     ) -> u64 = "bfdb_transaction_get_range";
     priv fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64 = "bfdb_transaction_get_estimated_range_size_bytes";
     priv fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 = "bfdb_transaction_get_range_split_points";
+    priv fn transaction_get_addresses_for_key(tr: u64, key: [u8]) -> u64 = "bfdb_transaction_get_addresses_for_key";
     priv fn transaction_set(tr: u64, key: [u8], value: [u8]) = "bfdb_transaction_set";
     priv fn transaction_clear(tr: u64, key: [u8]) = "bfdb_transaction_clear";
     priv fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]) = "bfdb_transaction_clear_range";
@@ -93,6 +94,8 @@ pub shareable extern service Native {
     priv fn future_kv_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_kv_copy";
     priv fn future_key_array_size(f: u64, mut out_count: i32, mut out_bytes: u64) -> i32 = "bfdb_future_key_array_size";
     priv fn future_key_array_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_key_array_copy";
+    priv fn future_string_array_size(f: u64, mut out_count: i32, mut out_bytes: u64) -> i32 = "bfdb_future_string_array_size";
+    priv fn future_string_array_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_string_array_copy";
     priv fn future_mapped_size(f: u64, mut out_count: i32, mut out_more: i32, mut out_bytes: u64) -> i32 = "bfdb_future_mapped_size";
     priv fn future_mapped_copy(f: u64, mut out: [u8]) -> i32 = "bfdb_future_mapped_copy";
 }

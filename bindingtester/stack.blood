@@ -3,8 +3,10 @@ namespace bindingtester
 
 /// A tuple element on the stack, with the number of the instruction that pushed it.
 ///
-/// `pending` is not 0 for a value that is not known yet (`GET_VERSIONSTAMP`): the stack holds
-/// its future under that id, and popping the item waits for it, as the Python tester does.
+/// `pending` is not 0 for a value that is not known yet (`GET`, `COMMIT`, `ON_ERROR`,
+/// `GET_VERSIONSTAMP`): the stack holds its future under that id, and popping the item waits for
+/// it, as the Python tester does. So futures overlap, outlive a `RESET` or `NEW_TRANSACTION`,
+/// and fail when waited for, not when the instruction runs (#78).
 pub struct Item {
     pub value: fdb.tuple.Element
     pub num: u64
@@ -17,12 +19,67 @@ pub struct Fatal {
     pub msg: str
 }
 
+/// The future of a pending item.
+pub linear enum Pending {
+    /// `GET_VERSIONSTAMP`: the key.
+    Key(fdb.KeyFuture)
+    /// `GET`: the value, or `RESULT_NOT_PRESENT`.
+    Value(fdb.ValueFuture)
+    /// `ON_ERROR`: `RESULT_NOT_PRESENT` once the backoff is over.
+    Unit(fdb.UnitFuture)
+    /// `COMMIT`: `RESULT_NOT_PRESENT` once committed.
+    Commit(fdb.CommitFuture)
+}
+
+/// Wait for `p`: its value as the spec pushes it, or the packed `("ERROR", code)`.
+priv fn Pending.wait(move p: Pending) -> fdb.tuple.Element needs { fdb.Sys } {
+    let r: Result<Option<Vec<u8>>, fdb.Error> = match p {
+        .Key(f) => wait_key(move f),
+        .Value(f) => try f.wait(),
+        .Unit(f) => wait_unit(move f),
+        .Commit(f) => wait_commit(move f),
+    }
+    match r {
+        .Ok(.Some(b)) => .Bytes(b),
+        .Ok(.None) => .Bytes(std.bytes.of_str("RESULT_NOT_PRESENT")),
+        .Err(e) => .Bytes(error_bytes(e.code)),
+    }
+}
+
+priv fn wait_key(move f: fdb.KeyFuture) -> Result<Option<Vec<u8>>, fdb.Error> needs { fdb.Sys } {
+    try { .Some(f.wait()?) }
+}
+
+priv fn wait_unit(move f: fdb.UnitFuture) -> Result<Option<Vec<u8>>, fdb.Error> needs { fdb.Sys } {
+    try {
+        f.wait()?
+        .None
+    }
+}
+
+priv fn wait_commit(move f: fdb.CommitFuture) -> Result<Option<Vec<u8>>, fdb.Error> needs { fdb.Sys } {
+    try {
+        f.wait()?
+        .None
+    }
+}
+
+/// Cancel and destroy `p`, as the Python tester does when it drops a future it never waited for.
+priv fn Pending.cancel(move p: Pending) needs { fdb.Sys } {
+    match p {
+        .Key(f) => f.cancel(),
+        .Value(f) => f.cancel(),
+        .Unit(f) => f.cancel(),
+        .Commit(f) => f.cancel(),
+    }
+}
+
 /// The stack. Index 0 of `items` is the bottom. `linear`: end it with `close`, which cancels the
 /// futures that were never popped.
 pub linear struct Stack {
     pub items: Vec<Item> = []
     /// Futures of pending items, with their ids in `future_ids`.
-    priv futures: Vec<fdb.KeyFuture>
+    priv futures: Vec<Pending>
     priv future_ids: Vec<u64> = []
     /// Values of pending items already waited for, with their ids in `done_ids`. Copies of an
     /// item (`DUP`, a retried `_DATABASE` write) can be popped after the first one.
@@ -54,8 +111,8 @@ pub fn Stack.push_str_bytes(mut s: Stack, num: u64, text: str) {
     s.items.push(Item { value: .Bytes(std.bytes.of_str(text)), num })
 }
 
-/// Push a key that `f` gives later. It is waited for when popped.
-pub fn Stack.push_pending(mut s: Stack, num: u64, move f: fdb.KeyFuture) {
+/// Push a value that `f` gives later. It is waited for when popped.
+pub fn Stack.push_pending(mut s: Stack, num: u64, move f: Pending) {
     let id = s.next_id
     s.next_id += 1
     s.futures.push_linear(move f)
@@ -76,15 +133,21 @@ priv fn Stack.resolve(mut s: Stack, id: u64) -> fdb.tuple.Element needs { fdb.Sy
     if at != std.u64.MAX {
         let _ = s.future_ids.remove(at) ?? 0
         let f = s.futures.remove(at) catch { NotFound { .. } => return value }
-        let waited: Result<Vec<u8>, fdb.Error> = try f.wait()
-        value = match waited {
-            .Ok(key) => .Bytes(key),
-            .Err(e) => .Bytes(error_bytes(e.code)),
-        }
+        value = f.wait()
     }
     s.done_ids.push(id)
     s.done.push(value.clone())
     value
+}
+
+/// `EMPTY_STACK`: drop every item, and cancel the futures that were never popped.
+pub fn Stack.clear(mut s: Stack) needs { fdb.Sys } {
+    s.items.clear()
+    s.future_ids.clear()
+    while s.futures.len() > 0 {
+        let f = s.futures.pop() catch { NotFound { .. } => return }
+        f.cancel()
+    }
 }
 
 /// Wait for every pending item, so that each holds its value.

@@ -66,6 +66,8 @@ pub shareable service Sys {
     ) -> u64;
     priv fn transaction_get_estimated_range_size_bytes(tr: u64, begin: [u8], end: [u8]) -> u64;
     priv fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64;
+    /// The addresses of the storage servers of `key`: a future for `wait_string_array`.
+    priv fn transaction_get_addresses_for_key(tr: u64, key: [u8]) -> u64;
     priv fn transaction_set(tr: u64, key: [u8], value: [u8]);
     priv fn transaction_clear(tr: u64, key: [u8]);
     priv fn transaction_clear_range(tr: u64, begin: [u8], end: [u8]);
@@ -107,6 +109,7 @@ pub shareable service Sys {
     priv fn wait_int64(f: u64) -> i64 fails { Error };
     priv fn wait_range(f: u64) -> RangePage fails { Error };
     priv fn wait_key_array(f: u64) -> Vec<Vec<u8>> fails { Error };
+    priv fn wait_string_array(f: u64) -> Vec<str> fails { Error };
     priv fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error };
 }
 
@@ -206,6 +209,9 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
     }
     fn transaction_get_range_split_points(tr: u64, begin: [u8], end: [u8], chunk_size: i64) -> u64 {
         Native.transaction_get_range_split_points(tr, begin, end, chunk_size)
+    }
+    fn transaction_get_addresses_for_key(tr: u64, key: [u8]) -> u64 {
+        Native.transaction_get_addresses_for_key(tr, key)
     }
     fn transaction_set(tr: u64, key: [u8], value: [u8]) { Native.transaction_set(tr, key, value) }
     fn transaction_clear(tr: u64, key: [u8]) { Native.transaction_clear(tr, key) }
@@ -312,6 +318,12 @@ pub layer Sys.Live: Sys needs { Native, std.sys.Poll } {
         ready(f, p)?
         read_key_array(f)?
     }
+    fn wait_string_array(f: u64) -> Vec<str> fails { Error } {
+        let p = park(f)
+        defer finish(f, p)
+        ready(f, p)?
+        read_string_array(f)?
+    }
     fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error } {
         let p = park(f)
         defer finish(f, p)
@@ -373,6 +385,23 @@ priv fn read_key_array(f: u64) -> Vec<Vec<u8>> needs { Native } fails { Error } 
         at += 4 + len
     }
     keys
+}
+
+priv fn read_string_array(f: u64) -> Vec<str> needs { Native } fails { Error } {
+    let count: i32 = 0
+    let bytes: u64 = 0
+    check(Native.future_string_array_size(f, mut count, mut bytes))?
+    let buf: Vec<u8> = Vec.filled(bytes, 0u8)
+    check(Native.future_string_array_copy(f, mut buf.items.slice_mut(0, bytes)))?
+    let b = buf.view_of()
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for _ in 0..count.to_u64() {
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        out.push(std.text.from_utf8_lossy(b[at + 4..at + 4 + len]))
+        at += 4 + len
+    }
+    out
 }
 
 /// The version string of the loaded libfdb_c; `api_function_missing` when it cannot be loaded.

@@ -38,7 +38,7 @@ pub fn run_unit_tests(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fat
     test_timeouts(db)?
     test_db_timeouts(db)?
     test_combinations(db)?
-    // test_locality needs get_boundary_keys, which the client does not have.
+    test_locality(db)?
     test_predicates()?
     test_size_limit_option(db)?
     test_get_approximate_size(db)?
@@ -1069,6 +1069,50 @@ priv fn test_get_client_status(db: fdb.Database) needs { fdb.Sys } fails { fdb.E
     let status = std.text.from_utf8_lossy(f.wait()?.view_of())
     let compact = status.replace(" ", "").replace("\n", "").replace("\t", "")
     check(compact.contains("\"Healthy\":true"), "unit test failed: client status is not healthy: $status")?
+}
+
+/// The shard map read by `get_boundary_keys` agrees with `get_addresses_for_key`: the first and
+/// the last key of each shard have the same storage servers.
+priv fn test_locality(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    retry(db) { tr =>
+        try {
+            locality_step(db, tr)?
+            .Done(())
+        } catch {
+            fdb.Error { code } => retry_on(code),
+            Fatal { msg } => .Failed(msg),
+        }
+    }?
+}
+
+priv fn locality_step(db: fdb.Database, tr: fdb.Transaction) needs { fdb.Sys } fails { fdb.Error, Fatal } {
+    set_tr_int(tr, fdb.TR_OPTION_TIMEOUT, DEFAULT_TIMEOUT_MS)?
+    // The last shard is in the system keys.
+    tr.set_option(fdb.TR_OPTION_READ_SYSTEM_KEYS, [])?
+    let end: Vec<u8> = [0xffu8, 0xff]
+    // Not transactional, as in Python, but the test database is small.
+    let keys = db.get_boundary_keys([], end.view_of())?
+    // Checks beyond Python's: with one storage server every shard has the same addresses, so
+    // the comparison below alone would pass on a wrong shard map or empty address lists.
+    check(keys.len() > 0 && keys[0].len() == 0, "the first shard does not start at the empty key")?
+    keys.push(end)
+    for i in 0..keys.len() - 1 {
+        check(std.bytes.cmp(keys[i].view_of(), keys[i + 1].view_of()) is .Less, "shard boundaries out of order")?
+        let last = tr.get_key(fdb.KeySelector.last_less_than(keys[i + 1].view_of()), false)?
+        let first_at = sorted_addresses(tr.get_addresses_for_key(keys[i].view_of())?)
+        let last_at = sorted_addresses(tr.get_addresses_for_key(last.view_of())?)
+        check(first_at.len() > 0, "a shard has no storage server address")?
+        for a in first_at {
+            check(a.contains(":"), "address without a port: $a")?
+        }
+        check(first_at == last_at, "locality not internally consistent")?
+    }
+}
+
+/// The addresses as a set: sorted.
+priv fn sorted_addresses(move v: Vec<str>) -> Vec<str> {
+    v.sort_by { a, b => std.bytes.cmp(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of()) }
+    v
 }
 
 priv fn test_range_split_points(db: fdb.Database) needs { fdb.Sys } fails { fdb.Error, Fatal } {
