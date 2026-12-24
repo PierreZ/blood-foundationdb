@@ -34,7 +34,8 @@
 #include <sys/eventfd.h>
 #endif
 
-#define AS_DB(h) ((FDBDatabase*)(uintptr_t)(h))
+// A database handle points to a `struct bfdb_database` (see "Database"), not to the FDBDatabase.
+#define AS_DB(h) (((struct bfdb_database*)(uintptr_t)(h))->db)
 #define AS_TR(h) ((FDBTransaction*)(uintptr_t)(h))
 #define AS_F(h) ((FDBFuture*)(uintptr_t)(h))
 #define HANDLE(p) ((uint64_t)(uintptr_t)(p))
@@ -494,12 +495,21 @@ int bfdb_error_predicate(int predicate, int code) {
 // Database
 // ---------------------------------------------------------------------------------------------
 
+// A database handle is reference counted, so that tasks can share one FDBDatabase: each one
+// holds its own linear `Database` (`Database.share` takes another reference) and closes it, and
+// the last close destroys the FDBDatabase. An FDBDatabase is thread-safe in the C API.
+struct bfdb_database {
+    FDBDatabase* db;
+    atomic_uint_fast64_t refs;
+};
+
 // Open the database of the cluster file at `path`, or of the default cluster file when `path`
 // is empty.
 int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db) {
     char buf[4096];
     const char* cpath = NULL;
     FDBDatabase* db = NULL;
+    *out_db = 0;
     if (path_len > 0) {
         if (path_len >= sizeof buf || memchr(path, 0, path_len) != NULL) {
             return ERR_CLIENT_INVALID_OPERATION;
@@ -508,13 +518,34 @@ int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db)
         buf[path_len] = 0;
         cpath = buf;
     }
+    struct bfdb_database* h = malloc(sizeof *h);
+    if (h == NULL) {
+        return ERR_INTERNAL;
+    }
     int err = fdb_create_database(cpath, &db);
-    *out_db = HANDLE(db);
-    return err;
+    if (err != 0) {
+        free(h);
+        return err;
+    }
+    h->db = db;
+    atomic_init(&h->refs, 1);
+    *out_db = HANDLE(h);
+    return 0;
 }
 
+// Take another reference to the database.
+void bfdb_database_share(uint64_t db) {
+    struct bfdb_database* h = (struct bfdb_database*)(uintptr_t)db;
+    atomic_fetch_add_explicit(&h->refs, 1, memory_order_relaxed);
+}
+
+// Drop a reference; the last one destroys the database.
 void bfdb_database_destroy(uint64_t db) {
-    fdb_database_destroy(AS_DB(db));
+    struct bfdb_database* h = (struct bfdb_database*)(uintptr_t)db;
+    if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) == 1) {
+        fdb_database_destroy(h->db);
+        free(h);
+    }
 }
 
 int bfdb_database_set_option(uint64_t db, int option, const uint8_t* value, size_t value_len) {

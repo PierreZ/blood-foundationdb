@@ -1,0 +1,90 @@
+/// Put a time limit on a transaction, and run transactions in parallel tasks, with one database.
+///
+/// `with_timeout`, `all`, `race` and `fork` start tasks, and Blood lets no `linear` value of a
+/// user type into them: they cannot borrow a `fdb.Database`. They can reach a shareable service,
+/// so `provide { fdb.Db.Open("") }` holds the database and each task takes its own handle with
+/// `fdb.Db.database()`: the same connection, used by every task at once, with no mutex and no
+/// second database. The database closes once the `provide` ends and every handle is closed.
+///
+/// Three workers write in parallel. Then a task waits for a key that nothing writes, with a watch,
+/// under a time limit of 300 ms: the limit cancels it, and its watch with it. A last write shows
+/// that the database is still open.
+///
+/// Run it in the dev shell, with a cluster up: `blood run timeout.main`.
+namespace timeout
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, fdb.Cluster, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // `fdb.Db.Open` opens the database, so it can fail like `Database.open`.
+        let report = try { provide { fdb.Db.Open("") } { demo()? } } catch {
+            fdb.Error { code } => {
+                std.sys.Stdio.eprintln("FoundationDB error $code: ${fdb.Error { code }.message()}")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(report) ?? ()
+        fdb.stop() ?? ()
+    }
+    0
+}
+
+priv fn space() -> fdb.tuple.Subspace {
+    fdb.tuple.Subspace.from_tuple([fdb.tuple.Element.str("examples"), fdb.tuple.Element.str("timeout")])
+}
+
+priv fn demo() -> str needs { fdb.Sys, fdb.Db, std.tasks.Tasks } fails { fdb.Error } {
+    let db = fdb.Db.database()
+    defer db.close()
+    let (b, e) = space().range([])
+    db.write { mut tr => tr.clear_range(b.view_of(), e.view_of()) }?
+
+    let (x, y, z) = all { record("a"), record("b"), record("c") }
+    let report = "three workers in parallel: ${outcome(x)}, ${outcome(y)}, ${outcome(z)}\n"
+
+    let waited = try {
+        with_timeout(std.time.millis(300)) { outcome(wait_for("never")) }
+    } catch {
+        std.tasks.Timeout { .. } => "timed out after 300 ms",
+    }
+    let after = outcome(record("after"))
+    let n = db.run { mut tr => try { tr.get_range_keys(b.view_of(), e.view_of(), fdb.RangeOptions {})?.len() } }?
+    "${report}waiting for a key nothing writes: $waited\na write after the time limit: $after\nkeys written: $n\n"
+}
+
+/// Write one key, from a task, with its own handle to the shared database.
+priv fn record(name: str) -> i32 needs { fdb.Sys, fdb.Db } {
+    try {
+        let db = fdb.Db.database()
+        defer db.close()
+        let k = space().pack([fdb.tuple.Element.str(name)])
+        db.write { mut tr => tr.set(k.view_of(), std.bytes.of_str(name).view_of()) }?
+        0
+    } catch {
+        fdb.Error { code } => code,
+    }
+}
+
+/// Wait until the key `name` changes. A cancelled task ends the wait with `operation_cancelled`,
+/// and the `defer`s close the transaction and the handle.
+priv fn wait_for(name: str) -> i32 needs { fdb.Sys, fdb.Db } {
+    try {
+        let db = fdb.Db.database()
+        defer db.close()
+        let tr = db.create_transaction()?
+        defer tr.close()
+        let w = tr.watch(space().pack([fdb.tuple.Element.str(name)]).view_of())
+        let committed = try { tr.commit()?; 0 } catch { fdb.Error { code } => code }
+        if committed != 0 {
+            w.cancel()
+            return committed
+        }
+        w.wait()?
+        0
+    } catch {
+        fdb.Error { code } => code,
+    }
+}
+
+priv fn outcome(code: i32) -> str needs { fdb.Sys } {
+    if code == 0 { "committed" } else { "failed with ${fdb.Error { code }.message()} ($code)" }
+}
