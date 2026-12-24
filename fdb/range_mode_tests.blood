@@ -152,17 +152,29 @@ test "range pages join up and exact mode keeps to its limit (memory)" { provide 
 test "range pages join up and exact mode keeps to its limit (cluster)" { provide { Cluster } { pages_continue()? } }
 
 /// The rows a page with a byte target of `target` returns: rows cost their key and value lengths
-/// plus 8, and the page ends with the row that reaches the target.
+/// plus 24 on a storage server, and the page ends with the row that reaches the target.
 priv fn rows_for_bytes(s: fdb.tuple.Subspace, target: u64, reverse: bool) -> u64 {
     let filler: u64 = 1000
     let left: i64 = target.to_i64()
     let n: u64 = 0
     while n < RANGE_ROWS && left > 0 {
         let i: u64 = if reverse { RANGE_ROWS - 1 - n } else { n }
-        left -= (s.pack([.Int(i.to_i64())]).len() + filler + 8).to_i64()
+        left -= (s.pack([.Int(i.to_i64())]).len() + filler + 24).to_i64()
         n += 1
     }
     n
+}
+
+/// The keys and values of the page's first `rows` rows, plus `extra` bytes: targets that pin
+/// the storage server's row cost of 24. Two rows plus 40 tell it from the client's 8 (two rows
+/// would stay under the target), one row plus 28 from 32 (one row would reach it).
+priv fn cost_probe_target(s: fdb.tuple.Subspace, reverse: bool, rows: u64, extra: u64) -> u64 {
+    let total = extra
+    for n in 0..rows {
+        let i: u64 = if reverse { RANGE_ROWS - 1 - n } else { n }
+        total += s.pack([.Int(i.to_i64())]).len() + 1000
+    }
+    total
 }
 
 priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
@@ -176,7 +188,7 @@ priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
     // Modes whose own byte budget is above these targets, so the target alone bounds the page.
     for mode in [StreamingMode.WantAll, StreamingMode.Iterator, StreamingMode.Exact, StreamingMode.Large, StreamingMode.Serial] {
         for reverse in [false, true] {
-            for target in [1u64, 2500, 3500] {
+            for target in [1u64, cost_probe_target(s, reverse, 1, 28), cost_probe_target(s, reverse, 2, 40), 2500, 3500] {
                 let page = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions { target_bytes: target, reverse, mode }, 1).wait()? } }?
                 let m = mode_name(mode)
                 let want = rows_for_bytes(s, target, reverse)

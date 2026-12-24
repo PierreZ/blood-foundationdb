@@ -1,0 +1,12 @@
+/// Read a log in batches of a chosen size, with the segmented range reads design recipe.
+Package {
+    name: "segmented"
+    version: "0.1.0"
+    src: "."
+    entry: "segmented.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}
