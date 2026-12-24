@@ -1,0 +1,13 @@
+/// Replace a whole data set at once, with the subspace indirection design recipe.
+Package {
+    name: "indirection"
+    version: "0.1.0"
+    src: "."
+    entry: "indirection.main"
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.directory", allow_ffi: true }
+        Dep { name: "fdb.recipes", allow_ffi: true }
+    ]
+}

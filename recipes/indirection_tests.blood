@@ -1,0 +1,226 @@
+namespace fdb.recipes
+
+// The workspace bodies run twice: on `fdb.Sys.Memory` (no cluster) and on a cluster
+// (`fdb.Cluster`).
+
+priv fn ind_expect(ok: bool, what: str) fails { Error } {
+    if !ok {
+        dbg("expected: $what")
+        fail .InvalidData
+    }
+}
+
+priv fn ind_open() -> fdb.Database needs { fdb.Sys } fails { Error } {
+    fdb.Database.open_default() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
+}
+
+/// The directory path of one test's workspace.
+priv fn ind_path(name: str) -> Vec<str> {
+    ["blood-tests", "indirection", name.clone()]
+}
+
+/// A fresh workspace for one test: its directory is removed, then created again.
+priv fn ind_fresh(db: fdb.Database, name: str) -> Workspace needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let path = ind_path(name)
+    let dir = run(db) { mut tr => try {
+        let dl = fdb.directory.DirectoryLayer.default()
+        let removed: Result<bool, fdb.directory.Error> = try dl.remove_if_exists(tr, path.view_of())
+        indirection_check(removed)?
+        let r: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try dl.create(tr, path.view_of(), [])
+        match r {
+            .Ok(o) => o,
+            .Err(e) => fail indirection_error(e),
+        }
+    } }?
+    Workspace.new(dir)
+}
+
+/// Write `(i,) = value` for each value, in one transaction.
+priv fn ind_fill(db: fdb.Database, d: fdb.directory.DirectorySubspace, values: [str]) needs { fdb.Sys } fails { Error } {
+    run(db) { mut tr =>
+        let i: i64 = 0
+        for v in values {
+            tr.set(d.pack([.Int(i)]).view_of(), std.bytes.of_str(v).view_of())
+            i = i + 1
+        }
+        .Ok(())
+    }?
+}
+
+/// The values under the prefix `key`, in key order, joined with spaces.
+priv fn ind_values_at(db: fdb.Database, key: [u8]) -> str needs { fdb.Sys } fails { Error } {
+    let space = fdb.tuple.Subspace { prefix: key.to_vec() }
+    let (b, e) = space.range([])
+    let rows = run(db) { mut tr => try { range(tr, fdb.KeySelector.first_greater_or_equal(b.view_of()), fdb.KeySelector.first_greater_or_equal(e.view_of()), fdb.RangeOptions { mode: .WantAll })? } }?
+    let out: str = ""
+    for kv in rows.view_of() {
+        if out.len() > 0 { out.push(" ") }
+        out.push(std.text.from_utf8_lossy(kv.value.view_of()))
+    }
+    out
+}
+
+/// The values of the workspace's data, opened in a transaction of its own.
+priv fn ind_current(db: fdb.Database, w: Workspace) -> str needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let cur = run(db) { mut tr => try { w.current(tr)? } }?
+    ind_values_at(db, cur.key().view_of())?
+}
+
+/// Whether the directory `sub` exists under the test's workspace directory.
+priv fn ind_exists(db: fdb.Database, name: str, sub: str) -> bool needs { fdb.Sys } fails { Error } {
+    let path = ind_path(name)
+    path.push(sub.clone())
+    run(db) { mut tr => try {
+        let r: Result<bool, fdb.directory.Error> = try fdb.directory.DirectoryLayer.default().exists(tr, path.view_of())
+        match r {
+            .Ok(b) => b,
+            .Err(e) => fail indirection_error(e),
+        }
+    } }?
+}
+
+/// A `fill` for `rebuild` that writes "c" and "d" in two transactions.
+priv fn ind_fill_cd(db: fdb.Database, next: fdb.directory.DirectorySubspace) -> Result<(), Error> needs { fdb.Sys } {
+    try {
+        ind_fill(db, next, ["c"])?
+        run(db) { mut tr =>
+            tr.set(next.pack([.Int(1)]).view_of(), b"d")
+            .Ok(())
+        }?
+    }
+}
+
+priv fn ind_swap_body() needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = ind_open()?
+    defer db.close()
+    let w = ind_fresh(db, "swap")?
+    ind_expect(ind_current(db, w)? == "", "an empty workspace at first")?
+    let old = run(db) { mut tr => try { w.current(tr)? } }?
+    ind_fill(db, old, ["a", "b"])?
+    ind_expect(ind_current(db, w)? == "a b", "a and b in current")?
+
+    let next = run(db) { mut tr => try { w.start(tr)? } }?
+    ind_expect(next.key() != old.key(), "new has a prefix of its own")?
+    ind_fill(db, next, ["c", "d"])?
+    // Until the swap, readers still see the old data.
+    ind_expect(ind_current(db, w)? == "a b", "still a and b before the swap")?
+    let swapped = run(db) { mut tr => try { w.swap(tr, next)? } }?
+    ind_expect(swapped.key() == next.key(), "current took the prefix of new")?
+    ind_expect(ind_current(db, w)? == "c d", "c and d after the swap")?
+    // The old data went with the old directory, and `new` is gone.
+    ind_expect(ind_values_at(db, old.key().view_of())? == "", "the old prefix is cleared")?
+    ind_expect(!ind_exists(db, "swap", "new")?, "no new directory after the swap")?
+    // Swapping the same replacement twice is refused.
+    let again: Result<fdb.directory.DirectorySubspace, Error> = try run(db) { mut tr => try { w.swap(tr, next)? } }
+    ind_expect(again is .Err(.Superseded), "a second swap of the same replacement is superseded")?
+    ind_expect(ind_current(db, w)? == "c d", "the refused swap changed nothing")?
+}
+
+test "subspace indirection: start, fill and swap (memory)" { provide { fdb.Sys.Memory, std.sys.Random.Live } { ind_swap_body()? } }
+test "subspace indirection: start, fill and swap (cluster)" { provide { fdb.Cluster, std.sys.Random.Live } { ind_swap_body()? } }
+
+priv fn ind_rebuild_body() needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = ind_open()?
+    defer db.close()
+    let w = ind_fresh(db, "rebuild")?
+    let first = run(db) { mut tr => try { w.current(tr)? } }?
+    ind_fill(db, first, ["a", "b"])?
+    let cur = w.rebuild(db) { db, next => ind_fill_cd(db, next) }?
+    ind_expect(ind_current(db, w)? == "c d", "rebuild swapped in c and d")?
+    ind_expect(ind_values_at(db, cur.key().view_of())? == "c d", "rebuild returned the new current")?
+    // A fill that fails swaps nothing: the data stays, and the half-filled `new` stays behind
+    // until the next `start` removes it.
+    let failed: Result<fdb.directory.DirectorySubspace, Error> = try w.rebuild(db) { db, next =>
+        try {
+            ind_fill(db, next, ["x"])?
+            fail .OutOfRange
+        }
+    }
+    ind_expect(failed is .Err(.OutOfRange), "rebuild fails with the error of fill")?
+    ind_expect(ind_current(db, w)? == "c d", "a failed rebuild changes nothing")?
+    ind_expect(ind_exists(db, "rebuild", "new")?, "the abandoned new is still there")?
+    w.rebuild(db) { db, next => ind_fill_cd(db, next) }?
+    ind_expect(ind_current(db, w)? == "c d", "start cleared the abandoned x")?
+}
+
+test "subspace indirection: rebuild with a closure (memory)" { provide { fdb.Sys.Memory, std.sys.Random.Live } { ind_rebuild_body()? } }
+test "subspace indirection: rebuild with a closure (cluster)" { provide { fdb.Cluster, std.sys.Random.Live } { ind_rebuild_body()? } }
+
+priv fn ind_superseded_body() needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = ind_open()?
+    defer db.close()
+    let w = ind_fresh(db, "superseded")?
+    let first = run(db) { mut tr => try { w.start(tr)? } }?
+    ind_fill(db, first, ["first"])?
+    // A second replacement starts while the first is being filled: the first may no longer
+    // swap, since `new` is not the directory it filled.
+    let second = run(db) { mut tr => try { w.start(tr)? } }?
+    ind_fill(db, second, ["second"])?
+    let late: Result<fdb.directory.DirectorySubspace, Error> = try run(db) { mut tr => try { w.swap(tr, first)? } }
+    ind_expect(late is .Err(.Superseded), "the first replacement is superseded")?
+    ind_expect(ind_current(db, w)? == "", "nothing swapped in")?
+    ind_expect(ind_values_at(db, first.key().view_of())? == "", "start removed the first replacement")?
+    run(db) { mut tr => try { w.swap(tr, second)? } }?
+    ind_expect(ind_current(db, w)? == "second", "the second replacement swaps in")?
+}
+
+test "subspace indirection: a replacement started later supersedes (memory)" { provide { fdb.Sys.Memory, std.sys.Random.Live } { ind_superseded_body()? } }
+test "subspace indirection: a replacement started later supersedes (cluster)" { provide { fdb.Cluster, std.sys.Random.Live } { ind_superseded_body()? } }
+
+priv fn ind_partition_body() needs { fdb.Sys, std.sys.Random } fails { Error } {
+    let db = ind_open()?
+    defer db.close()
+    let path = ind_path("partition")
+    let part = run(db) { mut tr => try {
+        let dl = fdb.directory.DirectoryLayer.default()
+        let removed: Result<bool, fdb.directory.Error> = try dl.remove_if_exists(tr, path.view_of())
+        indirection_check(removed)?
+        let r: Result<fdb.directory.DirectoryOutput, fdb.directory.Error> = try dl.create(tr, path.view_of(), b"partition")
+        match r {
+            .Ok(o) => o,
+            .Err(e) => fail indirection_error(e),
+        }
+    } }?
+    ind_expect(part.is_partition(), "a partition")?
+    let w = Workspace.new(part)
+    w.rebuild(db) { db, next => ind_fill_cd(db, next) }?
+    ind_expect(ind_current(db, w)? == "c d", "a workspace works inside a partition")?
+}
+
+test "subspace indirection: a workspace in a directory partition (memory)" { provide { fdb.Sys.Memory, std.sys.Random.Live } { ind_partition_body()? } }
+test "subspace indirection: a workspace in a directory partition (cluster)" { provide { fdb.Cluster, std.sys.Random.Live } { ind_partition_body()? } }
+
+test "subspace indirection: the stored layout matches the other bindings" {
+    provide { fdb.Cluster, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        let w = ind_fresh(db, "layout")?
+        w.rebuild(db) { db, next => ind_fill_cd(db, next) }?
+        // Python (micro_indirect.py): self.dir.move(tr, (u'new'), (u'current')), so the data is in
+        // the directory `current` under the workspace's directory, and `new` is gone.
+        let path = ind_path("layout")
+        path.push("current")
+        let opened = fdb.directory.run(db) { mut tr => try { fdb.directory.DirectoryLayer.default().open(tr, path.view_of(), [])? } }?
+        let key = opened.key()?
+        assert ind_values_at(db, key.view_of())? == "c d"
+        assert !ind_exists(db, "layout", "new")?
+    }
+}
+
+test "subspace indirection: a directory error is not retried" {
+    provide { fdb.Cluster, std.sys.Random.Live } {
+        let db = fdb.Database.open_default()?
+        defer db.close()
+        // `current` made by hand as a partition, which has no subspace for the data.
+        let path = ind_path("layer")
+        let made = fdb.directory.run(db) { mut tr => try {
+            let dl = fdb.directory.DirectoryLayer.default()
+            dl.remove_if_exists(tr, path.view_of())?
+            dl.create(tr, path.view_of(), [])?
+        } }?
+        let w = Workspace.new(made)
+        fdb.directory.run(db) { mut tr => try { made.create(tr, ["current"], b"partition")? } }?
+        let r: Result<fdb.directory.DirectorySubspace, Error> = try run(db) { mut tr => try { w.current(tr)? } }
+        assert r is .Err(.Directory(.CannotUsePartitionAsSubspace))
+    }
+}
