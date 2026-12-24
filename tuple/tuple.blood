@@ -214,6 +214,9 @@ priv const ESCAPE: u8 = 0xff
 /// The deepest nesting `unpack` accepts, so malformed input cannot exhaust the stack.
 priv const MAX_DEPTH: u64 = 128
 
+/// How deep `decode` is in nested tuples: `decode` fails before it would pass `MAX_DEPTH`.
+priv type Depth = u64 where self <= MAX_DEPTH
+
 // ---------------------------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------------------------
@@ -407,8 +410,9 @@ priv fn byte_len(n: u64) -> u64 {
     len
 }
 
-/// The low `len` bytes of `n`, big-endian.
-priv fn push_be_n(mut out: Vec<u8>, n: u64, len: u64) {
+/// The low `len` bytes of `n`, big-endian. A u64 has 8 bytes: a longer `len` is a bug here
+/// (the shift would pass 64), so the contract traps on it.
+priv fn push_be_n(mut out: Vec<u8>, n: u64, len: u64) requires len <= 8 {
     for i in 0..len {
         let shift = (len - 1 - i) * 8
         out.push(((n >> shift) & 0xff).to_u8())
@@ -496,7 +500,7 @@ priv fn need(b: [u8], at: u64, n: u64) fails { Error } {
 }
 
 /// Decode the element at `at`: the element and the position after it.
-priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
+priv fn decode(b: [u8], at: u64, depth: Depth) -> (Element, u64) fails { Error } {
     let nested = depth > 0
     let code = b[at]
     let p = at + 1
@@ -519,7 +523,7 @@ priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
         return (.String(s), next)
     }
     if code == NESTED {
-        if depth >= MAX_DEPTH { fail Error { msg: "tuple nested deeper than $MAX_DEPTH" } }
+        let .Some(inner) = Depth.check(depth + 1) else { fail Error { msg: "tuple nested deeper than $MAX_DEPTH" } }
         let items: Vec<Element> = []
         let q = p
         loop {
@@ -533,7 +537,7 @@ priv fn decode(b: [u8], at: u64, depth: u64) -> (Element, u64) fails { Error } {
                 }
                 return (.Nested(items), q + 1)
             }
-            let (e, next) = decode(b, q, depth + 1)?
+            let (e, next) = decode(b, q, inner)?
             items.push(e)
             q = next
         }
@@ -598,7 +602,9 @@ priv fn neg_element(a: u64) -> Element {
     else { .NegInt(NegInt { abs_minus_one: a - 1 }) }
 }
 
-priv fn load_be_n(b: [u8], at: u64, len: u64) -> u64 {
+/// The big-endian integer of `b[at..at + len]`. More than 8 bytes would push the first ones out
+/// of the u64, so the contract traps on it.
+priv fn load_be_n(b: [u8], at: u64, len: u64) -> u64 requires len <= 8 {
     let v: u64 = 0
     for i in 0..len {
         v = (v << 8) | b[at + i].to_u64()

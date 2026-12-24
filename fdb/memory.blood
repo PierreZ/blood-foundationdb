@@ -845,6 +845,13 @@ pub layer Sys.Memory: Sys, MemoryControl {
     }
     fn database_set_option(db: u64, option: i32, value: [u8]) fails { Error } {}
     fn database_get_client_status(db: u64) -> u64 fails { Error } { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
+    fn create_database_from_connection_string(cs: [u8]) -> u64 fails { Error } {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(1); out = m.databases.len() } })
+        out
+    }
+    fn database_get_main_thread_busyness(db: u64) -> f64 { 0.0 }
+    fn client_version() -> str fails { Error } { "memory" }
     fn database_create_transaction(db: u64) -> u64 fails { Error } {
         let out: u64 = 0
         std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.txs.push(tx_new()); out = m.txs.len() } })
@@ -979,6 +986,24 @@ pub layer Sys.Memory: Sys, MemoryControl {
         } })
         out
     }
+    fn transaction_get_mapped_range(
+        tr: u64,
+        begin: [u8],
+        begin_or_equal: bool,
+        begin_offset: i32,
+        end: [u8],
+        end_or_equal: bool,
+        end_offset: i32,
+        mapper: [u8],
+        limit: i32,
+        target_bytes: i32,
+        mode: i32,
+        iteration: i32,
+        snapshot: bool,
+        reverse: bool,
+    ) -> u64 {
+        self_future(state, .Failed(UNSUPPORTED_OPERATION))
+    }
     fn transaction_add_conflict_range(tr: u64, begin: [u8], end: [u8], kind: i32) fails { Error } {
         if kind != 0 && kind != 1 { fail Error { code: INVALID_OPTION_VALUE } }
         if lt(end, begin) { fail Error { code: INVERTED_RANGE } }
@@ -1042,6 +1067,9 @@ pub layer Sys.Memory: Sys, MemoryControl {
             .Keys(ks) => ks,
             r => fail Error { code: wrong_kind(r) },
         }
+    }
+    fn wait_mapped_range(f: u64) -> MappedRangePage fails { Error } {
+        fail Error { code: wrong_kind(take_shared(state, f)) }
     }
 
     fn fail_commits(codes: [i32]) {

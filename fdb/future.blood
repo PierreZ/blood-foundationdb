@@ -96,6 +96,25 @@ pub struct RangePage {
     pub more: bool
 }
 
+/// One page of `get_mapped_range`. `linear`: end it with `wait` or `cancel`.
+pub linear struct MappedRangeFuture { priv raw: u64 }
+
+/// One row of a mapped range read: the key-value pair the range read found, the selectors of the
+/// secondary range read its mapper made of it, and the rows that read returned.
+pub struct MappedKeyValue {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+    pub begin: KeySelector
+    pub end: KeySelector
+    pub rows: Vec<KeyValue>
+}
+
+/// One page of a mapped range read, and whether more rows remain past it.
+pub struct MappedRangePage {
+    pub items: Vec<MappedKeyValue>
+    pub more: bool
+}
+
 /// Wait until `f` is ready and destroy it, failing with its error.
 pub fn UnitFuture.wait(move f: UnitFuture) needs { Sys } fails { Error } {
     let UnitFuture { raw } = f
@@ -137,6 +156,12 @@ pub fn RangeFuture.wait(move f: RangeFuture) -> RangePage needs { Sys } fails { 
 pub fn KeyArrayFuture.wait(move f: KeyArrayFuture) -> Vec<Vec<u8>> needs { Sys } fails { Error } {
     let KeyArrayFuture { raw } = f
     Sys.wait_key_array(raw)?
+}
+
+/// Wait until `f` is ready: one page of mapped rows.
+pub fn MappedRangeFuture.wait(move f: MappedRangeFuture) -> MappedRangePage needs { Sys } fails { Error } {
+    let MappedRangeFuture { raw } = f
+    Sys.wait_mapped_range(raw)?
 }
 
 /// Whether `f` is ready, without blocking.
@@ -192,6 +217,12 @@ pub fn I64Future.cancel(move f: I64Future) needs { Sys } {
 /// Cancel `f` and destroy it.
 pub fn RangeFuture.cancel(move f: RangeFuture) needs { Sys } {
     let RangeFuture { raw } = f
+    cancel_raw(raw)
+}
+
+/// Cancel `f` and destroy it.
+pub fn MappedRangeFuture.cancel(move f: MappedRangeFuture) needs { Sys } {
+    let MappedRangeFuture { raw } = f
     cancel_raw(raw)
 }
 

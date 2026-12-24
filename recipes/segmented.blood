@@ -35,11 +35,11 @@ pub struct Segments {
     /// Where the range ends (excluded).
     pub end: fdb.KeySelector
     /// The most rows in one segment; 0 for no row limit.
-    pub limit: u64 = 0
+    pub limit: fdb.RangeLimit = fdb.NO_LIMIT
     /// About how many bytes one segment holds; 0 for no byte limit. A row costs its key and value
     /// lengths plus 24, and a segment ends with the row that reaches the target, so it holds at
     /// least one row (`fdb.RangeOptions.target_bytes`).
-    pub target_bytes: u64 = 0
+    pub target_bytes: fdb.RangeLimit = fdb.NO_LIMIT
     /// Segments from the end of the range first, each one in reverse order.
     pub reverse: bool = false
     /// Read without read conflicts.
@@ -55,7 +55,7 @@ pub struct Segment {
 }
 
 /// The keys from `begin` (included) to `end` (excluded), in segments of at most `limit` rows.
-pub fn Segments.between(begin: [u8], end: [u8], limit: u64) -> Segments {
+pub fn Segments.between(begin: [u8], end: [u8], limit: fdb.RangeLimit) -> Segments {
     Segments {
         begin: fdb.KeySelector.first_greater_or_equal(begin),
         end: fdb.KeySelector.first_greater_or_equal(end),
@@ -64,7 +64,7 @@ pub fn Segments.between(begin: [u8], end: [u8], limit: u64) -> Segments {
 }
 
 /// Every key of `space`, in segments of at most `limit` rows.
-pub fn Segments.of(space: fdb.tuple.Subspace, limit: u64) -> Segments {
+pub fn Segments.of(space: fdb.tuple.Subspace, limit: fdb.RangeLimit) -> Segments {
     let (b, e) = space.range([])
     Segments.between(b.view_of(), e.view_of(), limit)
 }

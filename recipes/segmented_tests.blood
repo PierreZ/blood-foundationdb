@@ -113,7 +113,7 @@ priv fn seg_forward() needs { fdb.Sys } fails { Error } {
     for (n, limit) in [(25u64, 10u64), (20, 10), (5, 10), (7, 1), (1, 1), (0, 3)] {
         let numbers = seg_numbers(0, n.to_i64(), 1)
         seg_fill(db, space, numbers.view_of(), 4)?
-        let segments = seg_read_all(db, Segments.of(space, limit))?
+        let segments = seg_read_all(db, Segments.of(space, fdb.RangeLimit(limit)))?
         seg_expect(seg_sizes(segments.view_of()) == seg_expected_sizes(n, limit), "$n rows by $limit: segment sizes")?
         let rows = seg_flatten(segments.view_of())
         seg_expect(seg_show(space, rows.view_of())? == seg_show_numbers(numbers.view_of()), "$n rows by $limit: every row once, in order")?
@@ -193,8 +193,9 @@ priv fn seg_bytes() needs { fdb.Sys } fails { Error } {
     let space = seg_space("bytes")
     seg_fill(db, space, seg_numbers(0, 25, 1).view_of(), 100)?
     for reverse in [false, true] {
-        for target in [1u64, 300, 1000] {
-            let segments = seg_read_all(db, Segments { begin: Segments.of(space, 0).begin, end: Segments.of(space, 0).end, target_bytes: target, reverse })?
+        let targets: [fdb.RangeLimit; 3] = [1, 300, 1000]
+        for target in targets {
+            let segments = seg_read_all(db, Segments { target_bytes: target, reverse, ..Segments.of(space, 0) })?
             let rows = seg_flatten(segments.view_of())
             seg_expect(rows.len() == 25, "reverse=$reverse target=$target: every row")?
             for i in 0..segments.len() {

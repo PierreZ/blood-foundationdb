@@ -69,7 +69,8 @@ priv fn every_mode() needs { Sys } fails { Error } {
     // are around the end of the range.
     for mode in all_modes() {
         for reverse in [false, true] {
-            for limit in [0u64, 1, 99, 100, 101, 299, 300, 301] {
+            let limits: [RangeLimit; 8] = [0, 1, 99, 100, 101, 299, 300, 301]
+            for limit in limits {
                 if mode == .Exact && limit == 0 { continue }
                 let rows = db.run { mut tr =>
                     try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit, reverse, mode })? }
@@ -95,7 +96,7 @@ priv fn read_pages(db: Database, b: Vec<u8>, e: Vec<u8>, mode: StreamingMode, re
             let pages: u64 = 0
             loop {
                 pages += 1
-                let page = tr.get_range_page(begin, end, RangeOptions { mode, reverse }, pages).wait()?
+                let page = tr.get_range_page(begin, end, RangeOptions { mode, reverse }, Iteration(pages)).wait()?
                 let n = page.items.len()
                 if n > 0 {
                     let last = page.items[n - 1].key.clone()
@@ -130,7 +131,8 @@ priv fn pages_continue() needs { Sys } fails { Error } {
     }
     // Exact returns its limit in one page and says whether more is left.
     for reverse in [false, true] {
-        for limit in [10u64, 300, 301] {
+        let limits: [RangeLimit; 3] = [10, 300, 301]
+        for limit in limits {
             let page = db.run { mut tr =>
                 try {
                     tr.get_range_page(KeySelector.first_greater_or_equal(b.view_of()), KeySelector.first_greater_or_equal(e.view_of()), RangeOptions { limit, reverse, mode: .Exact }, 1).wait()?
@@ -168,13 +170,13 @@ priv fn rows_for_bytes(s: fdb.tuple.Subspace, target: u64, reverse: bool) -> u64
 /// The keys and values of the page's first `rows` rows, plus `extra` bytes: targets that pin
 /// the storage server's row cost of 24. Two rows plus 40 tell it from the client's 8 (two rows
 /// would stay under the target), one row plus 28 from 32 (one row would reach it).
-priv fn cost_probe_target(s: fdb.tuple.Subspace, reverse: bool, rows: u64, extra: u64) -> u64 {
+priv fn cost_probe_target(s: fdb.tuple.Subspace, reverse: bool, rows: u64, extra: u64) -> RangeLimit {
     let total = extra
     for n in 0..rows {
         let i: u64 = if reverse { RANGE_ROWS - 1 - n } else { n }
         total += s.pack([.Int(i.to_i64())]).len() + 1000
     }
-    total
+    RangeLimit(total)
 }
 
 priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
@@ -188,7 +190,8 @@ priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
     // Modes whose own byte budget is above these targets, so the target alone bounds the page.
     for mode in [StreamingMode.WantAll, StreamingMode.Iterator, StreamingMode.Exact, StreamingMode.Large, StreamingMode.Serial] {
         for reverse in [false, true] {
-            for target in [1u64, cost_probe_target(s, reverse, 1, 28), cost_probe_target(s, reverse, 2, 40), 2500, 3500] {
+            let targets: [RangeLimit; 5] = [1, cost_probe_target(s, reverse, 1, 28), cost_probe_target(s, reverse, 2, 40), 2500, 3500]
+            for target in targets {
                 let page = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions { target_bytes: target, reverse, mode }, 1).wait()? } }?
                 let m = mode_name(mode)
                 let want = rows_for_bytes(s, target, reverse)
@@ -209,3 +212,29 @@ priv fn target_bytes_bound_pages() needs { Sys } fails { Error } {
 
 test "target_bytes bounds a range page (memory)" { provide { Sys.Memory } { target_bytes_bound_pages()? } }
 test "target_bytes bounds a range page (cluster)" { provide { Cluster } { target_bytes_bound_pages()? } }
+
+/// The largest `RangeLimit` and a late `Iteration` reach the C API as they are: the limit is the
+/// C `int` maximum, and pages from 10 on all have the size of page 10.
+priv fn type_edges() needs { Sys } fails { Error } {
+    expect(RangeLimit.check(MAX_RANGE_LIMIT + 1).is_none(), "a limit past the C int is refused")?
+    let db = Database.open_default()?
+    defer db.close()
+    let s = fresh(db, "range-edges")?
+    seed_range(db, s)?
+    let (b, e) = s.range([])
+    let biggest = RangeLimit(MAX_RANGE_LIMIT)
+    for mode in all_modes() {
+        let rows = db.run { mut tr =>
+            try { tr.get_range_keys(b.view_of(), e.view_of(), RangeOptions { limit: biggest, target_bytes: biggest, mode })? }
+        }?
+        expect(row_numbers(s, rows.view_of())? == expected_rows(0, false), "${mode_name(mode)}: the largest limits read every row")?
+    }
+    let begin = KeySelector.first_greater_or_equal(b.view_of())
+    let end = KeySelector.first_greater_or_equal(e.view_of())
+    let late = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions {}, 1000000).wait()? } }?
+    let tenth = db.run { mut tr => try { tr.get_range_page(begin, end, RangeOptions {}, 10).wait()? } }?
+    expect(late.items.len() == tenth.items.len(), "page 1000000 has the size of page 10")?
+}
+
+test "range limits at the edge of their types (memory)" { provide { Sys.Memory } { type_edges()? } }
+test "range limits at the edge of their types (cluster)" { provide { Cluster } { type_edges()? } }

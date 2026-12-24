@@ -55,7 +55,7 @@ priv fn show(rows: [fdb.KeyValue]) -> str fails { fdb.recipes.Error } {
 }
 
 /// A range read, failing with the recipes' error.
-priv fn page(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions, iteration: u64) -> fdb.RangePage needs { fdb.Sys } fails { fdb.recipes.Error } {
+priv fn page(tr: fdb.Transaction, begin: fdb.KeySelector, end: fdb.KeySelector, opts: fdb.RangeOptions, iteration: fdb.Iteration) -> fdb.RangePage needs { fdb.Sys } fails { fdb.recipes.Error } {
     tr.get_range_page(begin, end, opts, iteration).wait() catch { fdb.Error { code } => fail .Fdb(fdb.Error { code }) }
 }
 
@@ -66,17 +66,19 @@ priv fn find_from(tr: fdb.Transaction, wanted: i64) -> (i64, u64) needs { fdb.Sy
     let (b, e) = space().range([])
     let begin = fdb.KeySelector.first_greater_or_equal(b.view_of())
     let end = fdb.KeySelector.first_greater_or_equal(e.view_of())
-    let iteration: u64 = 1
+    let iteration: fdb.Iteration = 1
     loop {
         let p = page(tr, begin, end, fdb.RangeOptions { mode: .Small }, iteration)?
         for kv in p.items {
             let key = space().unpack(kv.key.view_of()) catch { fdb.tuple.Error { msg: _ } => fail .InvalidData }
-            if key[0] is .Int(n) && n >= wanted { return (n, iteration) }
+            let pages: u64 = iteration
+            if key[0] is .Int(n) && n >= wanted { return (n, pages) }
         }
         let n = p.items.len()
-        if !p.more || n == 0 { return (-1, iteration) }
+        let pages: u64 = iteration
+        if !p.more || n == 0 { return (-1, pages) }
         begin = fdb.KeySelector.first_greater_than(p.items[n - 1].key.view_of())
-        iteration += 1
+        iteration = fdb.Iteration(iteration + 1)
     }
 }
 

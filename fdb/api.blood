@@ -19,6 +19,13 @@ pub fn default_api_version() -> i32 needs { Sys } {
     if max < API_VERSION { max } else { API_VERSION }
 }
 
+/// The version of the loaded libfdb_c, such as "7.4.11,<git hash>,<protocol>". Boots the network
+/// first, like `Database.open`. `"memory"` on `Sys.Memory`.
+pub fn client_version() -> str needs { Sys } fails { Error } {
+    boot()?
+    Sys.client_version()?
+}
+
 /// Select `default_api_version()` unless a version is selected already,
 /// set up the network and run it on its own thread. Safe to call more than once; `Database.open`
 /// calls it.

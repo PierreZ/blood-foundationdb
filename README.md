@@ -38,7 +38,7 @@ selects `v`, from `fdb.MIN_API_VERSION` (520) to that same maximum.
 | 7.4 | tested in CI (tests, bindingtester) | |
 | 7.3 | tested in CI (tests) | |
 | 7.2 | not tested (no cluster packaged) | `Database.get_client_status` |
-| 7.1 | tested in CI (tests) | `Database.get_client_status` |
+| 7.1 | tested in CI (tests) | `Database.get_client_status`, `Database.open_connection_string` |
 
 An operation whose C function the library lacks fails with `UNSUPPORTED_OPERATION` (2108).
 A cluster of another release than the library's is reached through the multi-version client
@@ -176,6 +176,22 @@ the `defer`s close its transaction and its handle, and a commit already sent is 
 `commit_unknown_result`, as above. `fdb.Db.Open("")` opens the default cluster file and fails
 like `Database.open`. `examples/timeout` runs workers in parallel and cuts a wait short.
 
+## Range limits are refined types
+
+The row limit and byte target of a range read are `fdb.RangeLimit`, a `u64` the type keeps at
+most 2^31 - 1, since the C API takes an `int`. The page number of `get_range_page` is
+`fdb.Iteration`, which is never 0. A literal passes as is; the checker refuses a value it cannot
+prove in range and names the fix:
+
+```blood
+let opts = fdb.RangeOptions { limit: 10 }           // a literal: checked when compiling
+if n <= fdb.MAX_RANGE_LIMIT {
+    let o = fdb.RangeOptions { limit: n }           // proven by the guard
+}
+let r = fdb.RangeLimit.check(n)                     // .None past the limit
+let t = fdb.RangeLimit(n)                           // traps past the limit
+```
+
 ## Testing without a cluster
 
 `fdb.Sys.Memory` is FoundationDB in memory, in one process: provide it instead of `fdb.Cluster`
@@ -205,7 +221,8 @@ test "increments" {
 check that a transaction body is idempotent.
 
 Futures in memory are ready at once, and only the newest version is kept. Watches, the client
-status, estimated range sizes and split points fail with `unsupported_operation` (2108). The top
+status, estimated range sizes, split points and mapped ranges fail with `unsupported_operation`
+(2108). The top
 of `fdb/memory.blood` lists every difference. The client's own tests run each body on both
 layers (`fdb/database_tests.blood`), so a divergence shows up as a failing pair.
 
