@@ -18,12 +18,14 @@ priv enum Read {
     /// the first key left out, the second one in.
     RangeAfter(Vec<u8>, Vec<u8>)
     /// A range read of at most this many rows.
-    RangeLimit(Vec<u8>, Vec<u8>, u64)
-    ReverseRangeLimit(Vec<u8>, Vec<u8>, u64)
+    RangeLimit(Vec<u8>, Vec<u8>, fdb.RangeLimit)
+    ReverseRangeLimit(Vec<u8>, Vec<u8>, fdb.RangeLimit)
     /// `get_key` of `first_greater_or_equal`.
     GetKey(Vec<u8>)
     SnapshotGetKey(Vec<u8>)
     ReadConflict(Vec<u8>, Vec<u8>)
+    /// `add_read_conflict_key`.
+    ReadConflictKey(Vec<u8>)
     /// A write conflict range only: it never makes the reader conflict.
     WriteConflict(Vec<u8>, Vec<u8>)
     /// An atomic add: no read, so no read conflict.
@@ -41,6 +43,8 @@ priv enum Write {
     Stamped(Vec<u8>)
     /// An explicit write conflict range and no mutation in it.
     WriteConflict(Vec<u8>, Vec<u8>)
+    /// `add_write_conflict_key` and no mutation.
+    WriteConflictKey(Vec<u8>)
     /// A read conflict range: never a reason for others to conflict.
     ReadConflict(Vec<u8>, Vec<u8>)
     /// `NEXT_WRITE_NO_WRITE_CONFLICT_RANGE`, then a set of the key.
@@ -63,6 +67,7 @@ priv fn do_read(tr: Transaction, r: Read) needs { Sys } fails { Error } {
         .GetKey(k) => { let _ = tr.get_key(KeySelector.first_greater_or_equal(k.view_of()), false)? }
         .SnapshotGetKey(k) => { let _ = tr.get_key(KeySelector.first_greater_or_equal(k.view_of()), true)? }
         .ReadConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Read)?,
+        .ReadConflictKey(k) => tr.add_read_conflict_key(k.view_of())?,
         .WriteConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Write)?,
         .Add(k) => tr.atomic_op(k.view_of(), [1u8], .Add),
     }
@@ -82,6 +87,7 @@ priv fn do_write(tr: Transaction, w: Write) needs { Sys } fails { Error } {
             tr.atomic_op(key.view_of(), bytes("w").view_of(), .SetVersionstampedKey)
         }
         .WriteConflict(b, e) => tr.add_conflict_range(b.view_of(), e.view_of(), .Write)?,
+        .WriteConflictKey(k) => tr.add_write_conflict_key(k.view_of())?,
         .ReadConflict(b, e) => {
             let _ = tr.get_read_version()?
             tr.add_conflict_range(b.view_of(), e.view_of(), .Read)?

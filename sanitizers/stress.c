@@ -36,6 +36,7 @@ int bfdb_boot(int api_version, const uint8_t* options, size_t options_len);
 int bfdb_stop(void);
 size_t bfdb_error_message(int code, uint8_t* out, size_t cap);
 int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db);
+void bfdb_database_share(uint64_t db);
 void bfdb_database_destroy(uint64_t db);
 int bfdb_database_create_transaction(uint64_t db, uint64_t* out_tr);
 void bfdb_transaction_destroy(uint64_t tr);
@@ -102,6 +103,10 @@ static const uint8_t PREFIX[] = "\x02sanitizer_stress\x00";
 #define PREFIX_LEN (sizeof PREFIX - 1)
 
 static uint64_t db;
+// A second database, shared by every worker (#82): main takes one reference per worker before
+// starting it and drops its own at once, each worker drops its reference when it is done, so
+// the last close runs on whichever worker ends last.
+static uint64_t shared_db;
 static int waits_per_thread;
 static atomic_long completed;
 static atomic_long given_up;
@@ -222,7 +227,7 @@ static void one_operation(unsigned* rng) {
     // Most waits are patient, some give up at once or after a millisecond or two.
     int patience = next(rng) % 4 == 0 ? (int)(next(rng) % 3) : -1;
     uint64_t f = 0;
-    int op = (int)(next(rng) % 7);
+    int op = (int)(next(rng) % 8);
     switch (op) {
     case 0:
         f = bfdb_transaction_get(tr, key, key_len, (int)(next(rng) % 2));
@@ -292,6 +297,30 @@ static void one_operation(unsigned* rng) {
             check_error("read version", bfdb_future_get_int64(f, &version));
         }
         break;
+    case 6:
+        // Another reference to the shared database, used and dropped while the other workers do
+        // the same and drop theirs.
+        {
+            bfdb_database_share(shared_db);
+            uint64_t other = 0;
+            check_error("shared create_transaction", bfdb_database_create_transaction(shared_db, &other));
+            if (other != 0) {
+                uint64_t v = bfdb_transaction_get_read_version(other);
+                if (wait_for(v, patience, rng) == 1) {
+                    int64_t version = 0;
+                    check_error("shared read version", bfdb_future_get_int64(v, &version));
+                }
+                bfdb_future_destroy(v);
+                bfdb_transaction_destroy(other);
+            }
+            bfdb_database_destroy(shared_db);
+        }
+        f = bfdb_transaction_get_read_version(tr);
+        if (wait_for(f, patience, rng) == 1) {
+            int64_t version = 0;
+            check_error("read version", bfdb_future_get_int64(f, &version));
+        }
+        break;
     case 5:
         // A watch fires when another thread writes the key; most of them are given up.
         f = bfdb_transaction_watch(tr, key, key_len);
@@ -330,6 +359,7 @@ static void* worker(void* arg) {
     for (int i = 0; i < waits_per_thread; i++) {
         one_operation(&rng);
     }
+    bfdb_database_destroy(shared_db);
     return NULL;
 }
 
@@ -425,12 +455,17 @@ int main(int argc, char** argv) {
         bfdb_transaction_destroy(tr);
     }
 
+    if ((err = bfdb_create_database(NULL, 0, &shared_db)) != 0) {
+        die("create shared database", err);
+    }
     pthread_t* ids = calloc((size_t)threads, sizeof *ids);
     for (int i = 0; i < threads; i++) {
+        bfdb_database_share(shared_db);
         if (pthread_create(&ids[i], NULL, worker, (void*)(uintptr_t)(i + 1)) != 0) {
             die("pthread_create", errno);
         }
     }
+    bfdb_database_destroy(shared_db);
     for (int i = 0; i < threads; i++) {
         pthread_join(ids[i], NULL);
     }
