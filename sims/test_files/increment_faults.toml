@@ -1,0 +1,33 @@
+# Exactly-once increments under faults: the simulator clogs the network, reboots machines and
+# rolls back proxies and logs while the clients increment, so commits fail, conflict, and land
+# with `commit_unknown_result`. The check still finds one increment per marker.
+[[test]]
+testTitle = 'BloodIncrementFaults'
+
+  [[test.workload]]
+    testName = 'External'
+    useCAPI = true
+    libraryName = 'fdb_sims'
+    libraryPath = './target/sims'
+    workloadName = 'Increment'
+    increments = 100
+
+  [[test.workload]]
+    # Introduce network partitions
+    testName = 'RandomClogging'
+    testDuration = 30.0
+    # Unclog them in reversed order
+    swizzle = 1
+
+  [[test.workload]]
+    # Reboot processes
+    testName = 'Attrition'
+    machinesToKill = 10
+    machinesToLeave = 3
+    reboot = true
+    testDuration = 30.0
+
+  [[test.workload]]
+    # Introduce specific network partitions errors between proxies and tLogs
+    testName = 'Rollback'
+    testDuration = 30.0

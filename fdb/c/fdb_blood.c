@@ -51,6 +51,45 @@
 #define ERR_SHUTDOWN_IN_PROGRESS 1043
 
 // ---------------------------------------------------------------------------------------------
+// Inside FoundationDB's simulator
+// ---------------------------------------------------------------------------------------------
+
+// A Blood workload loaded by `fdbserver -r simulation` (package fdb.sim, sim/c/fdb_sim.c) runs
+// this client on the simulator's thread. fdbserver owns the network there, and nothing may block
+// that thread. fdb.sim installs these hooks when the simulator creates its first workload, and
+// from then on the shim changes in four places:
+//
+// - a boot selects the API version and goes no further: no network setup, no network thread, no
+//   exit hook (network options fail with network_already_setup), and a stop does nothing;
+// - bfdb_create_database with no path gives the database of the running stage, which belongs to
+//   the simulator: closing the last handle frees the handle, not the database;
+// - a wait never parks on a descriptor: bfdb_future_wait_start hands no descriptor out, and
+//   bfdb_future_wait_blocking suspends the stage (its coroutine) instead of the thread, until the
+//   future's callback resumes it on the simulator's thread;
+// - a connection string cannot open a database (client_invalid_operation).
+//
+// sim/c/fdb_sim.c declares the same struct.
+struct bfdb_sim_hooks {
+    // The database of the running stage.
+    FDBDatabase* (*database)(void);
+    // The running stage, to resume later.
+    void* (*current)(void);
+    // Give the thread back to the simulator until `resume` is called on the running stage.
+    void (*suspend)(void);
+    void (*resume)(void* stage);
+    // A handle to the database of `stage` was opened, or closed: a stage must close its handles
+    // before it ends, since the next stage may get another database.
+    void (*opened)(void* stage);
+    void (*closed)(void* stage);
+};
+
+static const struct bfdb_sim_hooks* sim = NULL;
+
+void bfdb_sim_install(const struct bfdb_sim_hooks* hooks) {
+    sim = hooks;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Loading libfdb_c
 // ---------------------------------------------------------------------------------------------
 
@@ -419,6 +458,10 @@ static int boot_locked(int api_version, const uint8_t* options, size_t options_l
         }
         selected_version = api_version;
     }
+    if (sim != NULL) {
+        // The simulator runs the network.
+        return options_len != 0 ? ERR_NETWORK_ALREADY_SETUP : 0;
+    }
     if (network_set_up) {
         if (options_len != 0) {
             return ERR_NETWORK_ALREADY_SETUP;
@@ -469,6 +512,9 @@ static void wake_waiters_after_stop(void);
 // no longer become ready). Final for the process.
 int bfdb_stop(void) {
     int err = 0;
+    if (sim != NULL) {
+        return 0;
+    }
     pthread_mutex_lock(&network_lock);
     if (network_state == 1) {
         err = fdb_stop_network();
@@ -514,6 +560,8 @@ int bfdb_error_predicate(int predicate, int code) {
 struct bfdb_database {
     FDBDatabase* db;
     atomic_uint_fast64_t refs;
+    // The stage whose database this is, in the simulator (never destroyed here); else NULL.
+    void* stage;
 };
 
 // Open the database of the cluster file at `path`, or of the default cluster file when `path`
@@ -535,6 +583,20 @@ int bfdb_create_database(const uint8_t* path, size_t path_len, uint64_t* out_db)
     if (h == NULL) {
         return ERR_INTERNAL;
     }
+    if (sim != NULL) {
+        // A cluster file, or no stage to take the database of (in the factory).
+        if (cpath != NULL || sim->current() == NULL) {
+            free(h);
+            return ERR_CLIENT_INVALID_OPERATION;
+        }
+        h->db = sim->database();
+        h->stage = sim->current();
+        atomic_init(&h->refs, 1);
+        sim->opened(h->stage);
+        *out_db = HANDLE(h);
+        return 0;
+    }
+    h->stage = NULL;
     int err = fdb_create_database(cpath, &db);
     if (err != 0) {
         free(h);
@@ -556,7 +618,11 @@ void bfdb_database_share(uint64_t db) {
 void bfdb_database_destroy(uint64_t db) {
     struct bfdb_database* h = (struct bfdb_database*)(uintptr_t)db;
     if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) == 1) {
-        fdb_database_destroy(h->db);
+        if (h->stage != NULL) {
+            sim->closed(h->stage);
+        } else {
+            fdb_database_destroy(h->db);
+        }
         free(h);
     }
 }
@@ -770,6 +836,8 @@ typedef struct bfdb_handoff {
     // waiters_lock. Listed implies that the waiter's reference is held.
     struct bfdb_handoff* prev;
     struct bfdb_handoff* next;
+    // In the simulator: the stage suspended in bfdb_future_wait_blocking, NULL when none is.
+    void* stage;
 } bfdb_handoff;
 
 static pthread_mutex_t waiters_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -811,7 +879,11 @@ static void handoff_signal_once(bfdb_handoff* h) {
     if (atomic_exchange_explicit(&h->fired, 1, memory_order_acq_rel) != 0) {
         return;
     }
-    if (h->read_fd < 0) {
+    if (h->stage != NULL) {
+        // In the simulator, on its thread: run the stage until it waits again or ends. It drops
+        // the waiter's reference, not this one.
+        sim->resume(h->stage);
+    } else if (h->read_fd < 0) {
         // The waiter checks `fired` under the lock, so it cannot miss this broadcast.
         pthread_mutex_lock(&h->lock);
         pthread_cond_broadcast(&h->cond);
@@ -880,7 +952,8 @@ static int handoff_signal(bfdb_handoff* h) {
 // it as the parameter. On success, the waiter parks on `*out_fd` until it is readable, then drops
 // its reference with bfdb_future_wait_release(*out_handoff). The callback (or the stop) may
 // already have signalled. Fails with shutdown_in_progress (1043) once the network is stopped.
-// Out of descriptors, `*out_fd` is -1: the waiter blocks in bfdb_future_wait_blocking instead.
+// Out of descriptors, and in the simulator, `*out_fd` is -1: the waiter blocks in
+// bfdb_future_wait_blocking instead.
 int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
     *out_handoff = 0;
     *out_fd = -1;
@@ -888,7 +961,9 @@ int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
     if (h == NULL) {
         return ERR_INTERNAL;
     }
-    if (handoff_signal(h) != 0) {
+    h->stage = NULL;
+    // In the simulator, the stage suspends in bfdb_future_wait_blocking: no descriptor.
+    if (sim != NULL || handoff_signal(h) != 0) {
         h->read_fd = -1;
         h->write_fd = -1;
         if (pthread_mutex_init(&h->lock, NULL) != 0) {
@@ -934,8 +1009,21 @@ int bfdb_future_wait_start(uint64_t f, uint64_t* out_handoff, int* out_fd) {
 
 // The park of a waiter that cannot poll (step 3 without a poller): block the thread until the
 // callback or the stop signals the handoff. Needs no new descriptor and cannot be cancelled.
+//
+// In the simulator, suspend the stage instead: the callback runs on the simulator's thread and
+// resumes it (handoff_signal_once).
 void bfdb_future_wait_blocking(uint64_t handoff) {
     bfdb_handoff* h = (bfdb_handoff*)(uintptr_t)handoff;
+    if (sim != NULL) {
+        if (atomic_load_explicit(&h->fired, memory_order_acquire) == 0) {
+            h->stage = sim->current();
+            while (atomic_load_explicit(&h->fired, memory_order_acquire) == 0) {
+                sim->suspend();
+            }
+            h->stage = NULL;
+        }
+        return;
+    }
     if (h->read_fd < 0) {
         pthread_mutex_lock(&h->lock);
         while (atomic_load_explicit(&h->fired, memory_order_acquire) == 0) {
@@ -1184,6 +1272,9 @@ int bfdb_future_string_array_copy(uint64_t f, uint8_t* out, size_t cap) {
 // or unsupported_operation with a libfdb_c 7.1 (a late function).
 int bfdb_create_database_from_connection_string(const uint8_t* cs, size_t cs_len, uint64_t* out_db) {
     *out_db = 0;
+    if (sim != NULL) {
+        return ERR_CLIENT_INVALID_OPERATION;
+    }
     if (p_fdb_create_database_from_connection_string == NULL) {
         return ERR_UNSUPPORTED_OPERATION;
     }
@@ -1208,6 +1299,7 @@ int bfdb_create_database_from_connection_string(const uint8_t* cs, size_t cs_len
     }
     // A reference-counted handle, like bfdb_create_database's.
     h->db = db;
+    h->stage = NULL;
     atomic_init(&h->refs, 1);
     *out_db = HANDLE(h);
     return 0;

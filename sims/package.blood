@@ -1,0 +1,16 @@
+/// `fdb.sims`: workloads that run the client inside FoundationDB's simulator (`namespace sims`),
+/// in one library that picks the workload by the test file's `workloadName`.
+///
+/// Build it with `scripts/sim.sh`, which also runs the test files of `test_files/`.
+Package {
+    name: "fdb.sims"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "fdb", allow_ffi: true }
+        Dep { name: "fdb.tuple" }
+        Dep { name: "fdb.directory", allow_ffi: true }
+        Dep { name: "fdb.sim", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["workloadCFactory", "bfdb_sim_run"] }
+}

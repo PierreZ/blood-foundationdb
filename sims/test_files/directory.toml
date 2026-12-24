@@ -1,0 +1,11 @@
+# Concurrent directory creation, with no faults (sims/directory.blood).
+[[test]]
+testTitle = 'BloodDirectory'
+
+  [[test.workload]]
+    testName = 'External'
+    useCAPI = true
+    libraryName = 'fdb_sims'
+    libraryPath = './target/sims'
+    workloadName = 'Directory'
+    directories = 10

@@ -1,0 +1,11 @@
+# Must fail: client 0 traps in its start stage while the others wait (sims/trap.blood).
+# scripts/sim.sh expects a BloodWorkloadTrap event and no crash.
+[[test]]
+testTitle = 'BloodTrap'
+
+  [[test.workload]]
+    testName = 'External'
+    useCAPI = true
+    libraryName = 'fdb_sims'
+    libraryPath = './target/sims'
+    workloadName = 'Trap'

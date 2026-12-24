@@ -1,0 +1,23 @@
+/// `fdb.sim`: Blood workloads inside FoundationDB's simulator (`namespace fdb.sim`).
+///
+/// `fdbserver -r simulation` loads a workload library through its C workload interface. The
+/// library is a Blood package built with `--emit cdylib` that depends on this one and defines
+/// two exports (see `sim.blood`). Each stage of a workload runs on a stack of its own in the C
+/// layer (`c/fdb_sim.c`), so the client's blocking waits suspend the stage instead of the
+/// simulator's thread. Linux only. Trust boundary: `ffi` runs trusted native code with the
+/// privileges of the process.
+Package {
+    name: "fdb.sim"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "fdb", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bfdb_sim_*"]
+        linux: Link {
+            c_sources: ["c/fdb_sim.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: []
+        }
+    }
+}

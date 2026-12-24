@@ -1,0 +1,255 @@
+/// Blood workloads inside FoundationDB's simulator.
+///
+/// A workload library is a package built with `blood build PKG --emit cdylib`. It depends on
+/// `fdb.sim` and defines two exports, the factory that the simulator calls once per client, and
+/// the stage runner that the C layer calls for setup, start and check:
+///
+/// ```
+/// @export("workloadCFactory")
+/// pub fn factory(name: u64, move context: fdb.sim.Context) -> fdb.sim.Workload {
+///     provide { fdb.sim.Host } {
+///         let w = fdb.sim.create(name, context)
+///         // Read the test file's options here: the simulator fails a test whose options are
+///         // not all read once the workload is created.
+///         w
+///     }
+/// }
+///
+/// @export("bfdb_sim_run")
+/// pub fn run(stage: i32) -> i32 {
+///     provide { fdb.sim.Simulation } {
+///         match fdb.sim.Stage.of(stage) { .Setup => setup(), .Start => start(), .Check => check() }
+///     }
+/// }
+/// ```
+///
+/// with `ffi: Ffi { symbols: ["workloadCFactory", "bfdb_sim_run"] }` in its manifest.
+///
+/// A stage returns 0 when it succeeds; anything else, a trap, or a trace at `Severity.Error`
+/// fails the test. Inside a stage the client works as anywhere else: `fdb.Database.open()` with
+/// no cluster file gives the simulator's database (the stage must close it before it returns),
+/// `boot` only selects the API version, and every wait suspends the stage until the simulator
+/// has the answer. Time and randomness come from the simulator, through `delay`, `now` and `rnd`,
+/// and through `std.sys.Clock` and `std.sys.Random`, whose layers in `Simulation` are the
+/// simulator's: the same seed gives the same run. `Simulation` provides no file system, network,
+/// process or task pool, so a workload that reaches for one does not compile.
+namespace fdb.sim
+
+/// The simulator's context of one client (`FDBWorkloadContext`), as the factory receives it.
+@repr(C) @derive(Copy)
+pub struct Context {
+    priv api_version: i32
+    priv inner: u64
+    priv vt: u64
+}
+
+/// A workload (`FDBWorkload`), as the factory returns it.
+@repr(C) @derive(Copy)
+pub struct Workload {
+    priv api_version: i32
+    priv inner: u64
+    priv vt: u64
+}
+
+/// The three stages of a workload, in their order. Every client runs each stage, and a stage
+/// starts once every client finished the previous one.
+@derive(Copy)
+pub enum Stage {
+    /// Populate the database.
+    Setup
+    /// Run the test, concurrently with the other workloads of the test file (faults included).
+    Start
+    /// Check the database once everything else stopped.
+    Check
+}
+
+/// The stage of `code`, as `bfdb_sim_run` receives it.
+pub fn Stage.of(code: i32) -> Stage {
+    if code == 0 { .Setup } else if code == 1 { .Start } else { .Check }
+}
+
+/// The severity of a trace event. `Error` stops the simulation and fails the test.
+@derive(Copy)
+pub enum Severity {
+    Debug
+    Info
+    Warn
+    WarnAlways
+    Error
+}
+
+priv fn Severity.code(s: Severity) -> i32 {
+    match s { .Debug => 0, .Info => 1, .Warn => 2, .WarnAlways => 3, .Error => 4 }
+}
+
+/// The simulator, through the C layer (`c/fdb_sim.c`). Its ops act on the workload of the stage
+/// that runs, or on the one the factory creates.
+pub shareable extern service Host {
+    priv fn create(name: u64, api_version: i32, inner: u64, vt: u64, mut err: i32) -> u64 = "bfdb_sim_create";
+    priv fn vtable() -> u64 = "bfdb_sim_vtable";
+    priv fn name(mut out: [u8]) -> u64 = "bfdb_sim_name";
+    priv fn trace(severity: i32, name: [u8], details: [u8]) = "bfdb_sim_trace";
+    priv fn now() -> f64 = "bfdb_sim_now";
+    priv fn rnd() -> u32 = "bfdb_sim_rnd";
+    priv fn shared_random_number() -> i64 = "bfdb_sim_shared_random_number";
+    priv fn client_id() -> i32 = "bfdb_sim_client_id";
+    priv fn client_count() -> i32 = "bfdb_sim_client_count";
+    priv fn option(name: [u8], fallback: [u8]) -> u64 = "bfdb_sim_option";
+    priv fn option_read(mut out: [u8]) -> u64 = "bfdb_sim_option_read";
+    priv fn set_state(state: [u8]) = "bfdb_sim_set_state";
+    priv fn state(mut out: [u8]) -> u64 = "bfdb_sim_state";
+    priv fn set_check_timeout(seconds: f64) = "bfdb_sim_set_check_timeout";
+    priv fn metric(name: [u8], value: f64, avg: i32) = "bfdb_sim_metric";
+    priv fn delay(seconds: f64) -> i32 = "bfdb_sim_delay";
+}
+
+/// What a stage runs on: the client over the simulator's database, the simulator's clock and
+/// randomness, and a poller that refuses everything.
+pub bundle Simulation = { Host, fdb.Sys.Live, fdb.Native, NoPoll, SimClock, SimRandom }
+
+/// Create the workload of one client, for the factory. It selects the API version (7.4, capped
+/// by the simulator's libfdb_c). When libfdb_c cannot be loaded (FDB_LIBRARY_PATH must name the
+/// libfdb_c of the running fdbserver), it traces `BloodWorkloadBootFailed` at `Severity.Error`.
+pub fn create(name: u64, move context: Context) -> Workload needs { Host } {
+    let err: i32 = 0
+    let inner = Host.create(name, context.api_version, context.inner, context.vt, mut err)
+    Workload { api_version: 1, inner, vt: Host.vtable() }
+}
+
+/// The `workloadName` of the test file.
+pub fn name() -> str needs { Host } {
+    let empty: Vec<u8> = []
+    let n = Host.name(mut empty.items.slice_mut(0, 0))
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Host.name(mut buf.items.slice_mut(0, n))
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+/// Trace an event named `name` to the simulator's trace files, with `details` as key, value,
+/// key, value... (at most 32 pairs; a key or value with a NUL byte is cut there).
+pub fn trace(severity: Severity, name: str, details: [str]) needs { Host } {
+    let d: Vec<u8> = []
+    for s in details {
+        for b in std.bytes.of_str(s) { d.push(b) }
+        d.push(0u8)
+    }
+    Host.trace(severity.code(), std.bytes.of_str(name), d.view_of())
+}
+
+/// Trace `name` at `Severity.Error`, which fails the test, and return 1 for the stage to return.
+pub fn fail(name: str, details: [str]) -> i32 needs { Host } {
+    trace(.Error, name, details)
+    1
+}
+
+/// The simulated time in seconds (0 at the start of the simulation).
+pub fn now() -> f64 needs { Host } { Host.now() }
+
+/// A random number from the simulator, different at every call and in every client.
+pub fn rnd() -> u32 needs { Host } { Host.rnd() }
+
+/// A random number below `n` (0 when `n` is 0).
+pub fn random_below(n: u32) -> u32 needs { Host } {
+    if n == 0 { 0 } else { Host.rnd() % n }
+}
+
+/// A random number that is the same at every call and in every client of the test.
+pub fn shared_random_number() -> i64 needs { Host } { Host.shared_random_number() }
+
+/// This client's number, from 0 to `client_count() - 1`.
+pub fn client_id() -> i32 needs { Host } { Host.client_id() }
+
+/// How many clients run the workload.
+pub fn client_count() -> i32 needs { Host } { Host.client_count() }
+
+/// Option `name` of the test file, or `fallback` when the file has none. Reading an option
+/// consumes it: a second read gives "". Read every option in the factory.
+pub fn option(name: str, fallback: str) -> str needs { Host } {
+    let n = Host.option(std.bytes.of_str(name), std.bytes.of_str(fallback))
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Host.option_read(mut buf.items.slice_mut(0, n))
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? fallback
+}
+
+/// Option `name` as an integer, or `fallback` when the file has none or it is not a decimal
+/// integer.
+pub fn option_int(name: str, fallback: i64) -> i64 needs { Host } {
+    let s = option(name, "")
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() == 0 { return fallback }
+    let at: u64 = 0
+    let v = try { std.bytes.parse_i64(bytes, 10u8, mut at)? } catch {
+        std.Malformed { .. } => return fallback,
+        std.Overflow { .. } => return fallback,
+    }
+    if at != bytes.len() { fallback } else { v }
+}
+
+/// Keep `state` until the next stage of this client (`state()` reads it).
+pub fn set_state(state: [u8]) needs { Host } { Host.set_state(state) }
+
+/// The bytes the last `set_state` of this client kept (empty before the first).
+pub fn state() -> Vec<u8> needs { Host } {
+    let empty: Vec<u8> = []
+    let n = Host.state(mut empty.items.slice_mut(0, 0))
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Host.state(mut buf.items.slice_mut(0, n))
+    buf
+}
+
+/// How long, in simulated seconds, the check stage may take (3000 unless set).
+pub fn set_check_timeout(seconds: f64) needs { Host } { Host.set_check_timeout(seconds) }
+
+/// Report metric `name` at the end of the test: summed over the clients, or averaged when `avg`.
+/// Setting it again replaces the value.
+pub fn metric(name: str, value: f64, avg: bool) needs { Host } {
+    Host.metric(std.bytes.of_str(name), value, if avg { 1 } else { 0 })
+}
+
+/// Wait `seconds` of simulated time. Only a stage can wait.
+pub fn delay(seconds: f64) needs { Host } fails { fdb.Error } {
+    let code = Host.delay(seconds)
+    if code != 0 { fail fdb.Error { code } }
+}
+
+/// `std.sys.Clock` on simulated time: `now` and `wall` read the simulator's clock (in
+/// nanoseconds), and `sleep` waits through `delay`.
+pub layer SimClock: std.sys.Clock needs { Host } {
+    fn now() -> u64 { (Host.now() * 1000000000.0).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (Host.now() * 1000000000.0).to_i64() } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let _ = Host.delay(d.ns.to_f64() / 1000000000.0)
+    }
+}
+
+/// `std.sys.Random` from the simulator's `rnd`.
+pub layer SimRandom: std.sys.Random needs { Host } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        while out.len() < n {
+            let r = Host.rnd()
+            let i: u32 = 0
+            while i < 4 && out.len() < n {
+                out.push(((r >> (i * 8)) & 255).to_u8())
+                i = i + 1
+            }
+        }
+        out
+    }
+}
+
+/// `std.sys.Poll` that refuses every op: the simulator's thread must never wait on a descriptor.
+pub layer NoPoll: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { fail refused() }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { fail refused() }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { fail refused() }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { fail refused() }
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } { fail refused() }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { fail refused() }
+    fn batch_capacity() -> u64 { 1 }
+}
+
+priv fn refused() -> std.sys.IoError {
+    std.sys.IoError { kind: .Denied, path: "fdb.sim: no polling in the simulator" }
+}
