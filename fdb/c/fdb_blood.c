@@ -1136,16 +1136,26 @@ int bfdb_create_database_from_connection_string(const uint8_t* cs, size_t cs_len
         return ERR_CLIENT_INVALID_OPERATION;
     }
     char* buf = malloc(cs_len + 1);
-    if (buf == NULL) {
-        return ERR_CLIENT_INVALID_OPERATION;
+    struct bfdb_database* h = malloc(sizeof *h);
+    if (buf == NULL || h == NULL) {
+        free(buf);
+        free(h);
+        return ERR_INTERNAL;
     }
     memcpy(buf, cs, cs_len);
     buf[cs_len] = 0;
     FDBDatabase* db = NULL;
     int err = p_fdb_create_database_from_connection_string(buf, &db);
     free(buf);
-    *out_db = HANDLE(db);
-    return err;
+    if (err != 0) {
+        free(h);
+        return err;
+    }
+    // A reference-counted handle, like bfdb_create_database's.
+    h->db = db;
+    atomic_init(&h->refs, 1);
+    *out_db = HANDLE(h);
+    return 0;
 }
 
 // How busy the client's network thread is, from 0 (idle) to 1 (saturated), as the bits of a

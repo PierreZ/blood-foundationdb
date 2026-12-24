@@ -840,7 +840,7 @@ pub layer Sys.Memory: Sys, MemoryControl {
     fn database_get_client_status(db: u64) -> u64 fails { Error } { self_future(state, .Failed(UNSUPPORTED_OPERATION)) }
     fn create_database_from_connection_string(cs: [u8]) -> u64 fails { Error } {
         let out: u64 = 0
-        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(true); out = m.databases.len() } })
+        std.sync.Shared.with_mutex<Mem, ()>(state, { mut m: Mem => { m.databases.push(1); out = m.databases.len() } })
         out
     }
     fn database_get_main_thread_busyness(db: u64) -> f64 { 0.0 }
