@@ -1,14 +1,14 @@
 name: Correctness
 
 # A long bindingtester run: the regression seeds, then a few hundred random rounds, in three
-# parallel jobs. Runs every night, on pull requests labelled `correctness`, and by hand.
+# parallel jobs. Runs every week, on pull requests labelled `correctness`, and by hand.
 # A failed run uploads its output, the client traces of the harness and the tester, and
 # failures.txt with the command that reproduces each failure from the repository root.
 
 on:
   schedule:
-    # https://crontab.guru/#23_1_*_*_* (01:23 UTC)
-    - cron: "23 1 * * *"
+    # https://crontab.guru/#23_1_*_*_0 (Sundays, 01:23 UTC)
+    - cron: "23 1 * * 0"
   pull_request:
     types: [labeled, opened, synchronize, reopened]
   workflow_dispatch:
