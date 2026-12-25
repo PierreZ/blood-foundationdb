@@ -1,5 +1,5 @@
 # Regression seeds: scripts/run_bindingtester.sh runs these before its random rounds, in every
-# run (each push, the nightly job, by hand). One run per line: the harness arguments without the
+# run (each push, the weekly job, by hand). One run per line: the harness arguments without the
 # tester name, as a failing run prints them. When a seed finds a bug, add its line here with
 # the issue above it, and keep it once fixed.
 

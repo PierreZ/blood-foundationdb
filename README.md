@@ -349,7 +349,7 @@ runs. A failure prints the command that replays it; pass the same arguments to
 `scripts/bisect_bindingtester.sh` to shrink it to its smallest failing test.
 
 CI runs two rounds on every push. The `Correctness` workflow runs a few hundred rounds every
-night, on pull requests labelled `correctness`, and by hand, and uploads the logs of the runs
+week, on pull requests labelled `correctness`, and by hand, and uploads the logs of the runs
 that failed.
 
 ## Roadmap
